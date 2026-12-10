@@ -430,3 +430,107 @@ fn a_question_written_to_the_transcript_late_gets_its_lead_in_from_the_follow_up
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+fn run_args(home: &Home, args: &[&str], stdin: &[u8], extra: &[(&str, &str)]) -> (i32, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sonara-hook"));
+    cmd.args(args)
+        .env("SONARA_HOME", &home.dir)
+        .env_remove("SONARA_SUMMARIZER")
+        .env_remove("SONARA_CAPTURE")
+        .env_remove("SONARA_HOST_TAB")
+        .env_remove("FLARE_TAB_ID")
+        .env("SONARA_NO_START", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn agy_host_emits_empty_json_object_and_delivers_stop_reply_from_transcript() {
+    let home = Home::new("agy-stop");
+    let rx = fake_runtime(&home);
+    let transcript = home.dir.join("transcript.jsonl");
+    let rows = [
+        json!({"step_index": 1, "type": "USER_INPUT", "content": "check build"}),
+        json!({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "content": "Running cargo test now.",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cargo test"}}]
+        }),
+        json!({"step_index": 3, "type": "GENERIC", "content": "ok"}),
+        json!({
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "thinking": "all green",
+            "content": "All tests passed."
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&transcript, rows).unwrap();
+
+    // PreInvocation invocationNum=0 opens the channel and starts the turn.
+    let pre = json!({
+        "conversationId": "agy-conv-1",
+        "cwd": "C:\\work\\sonara",
+        "invocationNum": 0
+    });
+    let (code, stdout) = run_args(
+        &home,
+        &["--host", "agy", "PreInvocation"],
+        pre.to_string().as_bytes(),
+        &[("FLARE_TAB_ID", "t-9")],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "{}");
+    let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let kinds: Vec<&str> = got.iter().map(|m| m["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["hello", "channel_open", "focus", "turn_start"]);
+    assert_eq!(got[1]["channel"], "agy-conv-1");
+    assert_eq!(got[1]["host_tab"], "t-9");
+
+    // PreInvocation invocationNum=1 sends nothing but still writes {} on stdout.
+    let pre1 = json!({"conversationId": "agy-conv-1", "invocationNum": 1});
+    let (code, stdout) = run_args(
+        &home,
+        &["--host", "agy", "PreInvocation"],
+        pre1.to_string().as_bytes(),
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "{}");
+
+    // Stop extracts reply and before_reply from AGY's transcript.jsonl.
+    let stop = json!({
+        "conversationId": "agy-conv-1",
+        "cwd": "C:\\work\\sonara",
+        "transcriptPath": transcript,
+        "terminationReason": "NO_TOOL_CALL"
+    });
+    let (code, stdout) = run_args(
+        &home,
+        &["--host", "agy", "Stop"],
+        stop.to_string().as_bytes(),
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "{}");
+    let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let kinds: Vec<&str> = got.iter().map(|m| m["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["hello", "turn_end"]);
+    assert_eq!(got[1]["reply"], "All tests passed.");
+    assert_eq!(got[1]["before_reply"], "Running cargo test now.");
+}

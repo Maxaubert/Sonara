@@ -296,3 +296,30 @@ def test_hooks_json_has_no_redundant_registrations():
     hooks = _load(HOOKS_JSON)["hooks"]
     assert [e["matcher"] for e in hooks["PreToolUse"]] == [""]
     assert [e["matcher"] for e in hooks["Notification"]] == ["permission_prompt"]
+
+
+def test_antigravity_plugin_manifest_and_root_hooks_are_valid():
+    agy_manifest = REPO_ROOT / ".antigravity-plugin" / "plugin.json"
+    data = _load(agy_manifest)
+    assert data.get("name") == "sonara"
+    assert data.get("version") == _release_version()
+    assert "\u2014" not in json.dumps(data, ensure_ascii=False)
+
+    root_hooks = _load(REPO_ROOT / "hooks.json")
+    assert "sonara" in root_hooks and isinstance(root_hooks["sonara"], dict)
+    sonara = root_hooks["sonara"]
+    required = {"SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"}
+    assert required <= set(sonara.keys())
+    for event in required:
+        cmds = list(_iter_hook_commands(sonara[event]))
+        assert cmds == [f'"bin/sonara-hook-launch" --host agy {event}'], (event, cmds)
+
+    assert (REPO_ROOT / "bin" / "sonara-hook-launch.cmd").is_file()
+    assert (REPO_ROOT / "bin" / "sonara.cmd").is_file()
+    for verb in ("start", "doctor", "settings", "uninstall"):
+        skill = REPO_ROOT / "skills" / f"sonara-cmd-{verb}" / "SKILL.md"
+        assert skill.is_file(), skill
+        text = skill.read_text(encoding="utf-8")
+        assert f"name: sonara-cmd-{verb}" in text
+        assert "description:" in text
+        assert "\u2014" not in text

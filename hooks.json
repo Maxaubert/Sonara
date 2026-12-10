@@ -1,0 +1,49 @@
+{
+  "sonara": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"bin/sonara-hook-launch\" --host agy SessionStart",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"bin/sonara-hook-launch\" --host agy PreInvocation",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"bin/sonara-hook-launch\" --host agy PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"bin/sonara-hook-launch\" --host agy PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"bin/sonara-hook-launch\" --host agy Stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

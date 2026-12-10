@@ -1,0 +1,11 @@
+{
+  "name": "sonara",
+  "version": "0.38.5",
+  "description": "Text-to-speech for Claude Code and Antigravity CLI on Windows and macOS.",
+  "author": {
+    "name": "Max Aubert"
+  },
+  "homepage": "https://github.com/Maxaubert/Sonara",
+  "repository": "https://github.com/Maxaubert/Sonara",
+  "logo": "assets/sonara-logo-minimal-02.png"
+}
