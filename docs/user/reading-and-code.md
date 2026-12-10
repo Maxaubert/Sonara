@@ -16,10 +16,11 @@ This page explains how Claude's text becomes speech: what is read, how dates, nu
 
 ### When the reply is read
 
-The **Reading** setting (Summary page, under *Live reading*) sets when the words are spoken.
+The **Result only** and **Reading** settings (Summary page, under *No AI*) control what is spoken and when.
 
-| Value | Meaning |
+| Setting | Meaning |
 |---|---|
+| Result only | Skips mid-turn narration between tools and speaks only the final reply at the end of the turn (also works with AI summaries) |
 | Immediately | Each sentence is read as it arrives |
 | Queue | Held until enough sentences are waiting (**Queue size**, default 5), or the turn ends |
 | When done | Held until the agent has finished the turn. **This is the default** |

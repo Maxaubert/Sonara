@@ -263,6 +263,7 @@ const SUMMARY_MODELS = [
 ];
 
 const SUMMARY_GATED = new Set(["prompt-card", "model-row", "timeout-row", "settle-row", "read-row", "minqueue-row"]);
+let lastNonFinalReadMode = "done";
 
 function voiceOptions(engine, withDefault) {
   const own = voices.filter(v => v.engine === engine);
@@ -350,10 +351,13 @@ function render() {
     setSegments("codestep-seg", s.code_step);
     setSegments("questionstep-seg", s.question_step);
     setSegments("background-seg", s.background_policy);
-    renderSummary(s.summaries);
-    setSegments("readmode-seg", s.read_mode);
-    $("minqueue-row").hidden = s.read_mode !== "queue";
+    const resultOnly = s.read_mode === "final";
+    if (!resultOnly && s.read_mode) lastNonFinalReadMode = s.read_mode;
+    $("resultonly-switch").setAttribute("aria-checked", String(resultOnly));
+    setSegments("readmode-seg", resultOnly ? lastNonFinalReadMode : s.read_mode);
+    $("minqueue-row").hidden = resultOnly || s.read_mode !== "queue";
     setText("minqueue-out", String(s.minqueue));
+    renderSummary(s.summaries);
     setSegments("flushscope-seg", s.flush_scope);
   }
 
@@ -472,7 +476,9 @@ function renderSummary(sm) {
   gate($("model-row"), active === "off");
   gate($("timeout-row"), active === "off");
   gate($("settle-row"), active === "off");
-  gate($("read-row"), active !== "off");
+  const resultOnly = state.read_mode === "final";
+  gate($("read-row"), active !== "off" || resultOnly);
+  gate($("minqueue-row"), active !== "off" || resultOnly);
   gate($("minqueue-row"), active !== "off");
   setVal("timeout", sm.timeout);
   setVal("settle", sm.settle_ms);
@@ -2009,6 +2015,10 @@ wireSegments("audio-seg", v => change("audio_mode", v, "Audio mode"));
 wireSegments("mute-seg", v => change("mute_level", Number(v), "Mute"));
 wireSegments("verbosity-seg", v => change("verbosity", v, "Verbosity"));
 wireSegments("background-seg", v => change("background_policy", v, "Background sessions"));
+$("resultonly-switch").addEventListener("click", () => {
+  const next = state.read_mode === "final" ? lastNonFinalReadMode : "final";
+  change("read_mode", next, "Result only");
+});
 wireSegments("readmode-seg", v => change("read_mode", v, "Reading"));
 wireSegments("flushscope-seg", v => change("flush_scope", v, "Flush skips"));
 wireSegments("summary-seg", v => change("summaries", v === "off" ? {enabled: false} : {enabled: true, style: v}, "Summary mode"));

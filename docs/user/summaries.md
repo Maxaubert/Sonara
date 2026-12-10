@@ -20,7 +20,8 @@ Summary mode makes Sonara speak a short recap of each finished reply instead of 
 - Every chime still plays.
 - A new prompt drops the previous reply, as always.
 - Hold **Ctrl+Alt+Up** (half a second) to hear the last summary again.
-- The **Live reading** controls (Immediately, Queue, When done) do not apply while summaries are on. They come back when you switch to Off.
+- Turn on **Result only** (under *No AI*) to skip mid-turn chatter between tools and summarize only the final reply.
+- The **Reading** timing options (Immediately, Queue, When done) do not apply while summaries or Result only are on. They come back when both are off.
 
 ## The three styles
 

@@ -57,6 +57,18 @@ Lists the engines you added, with status and buttons to use, test, edit or remov
 
 ## Summary page
 
+Split into **No AI** (direct reading without a summarizer call) and **AI** (optional spoken recaps, stored under the `summaries` object).
+
+### No AI
+
+| Label | Key | Default | Range or choices | Effect |
+|---|---|---|---|---|
+| Result only | `read_mode` | off (`done`) | Off, On (`final`) | Skips mid-turn narration between tools ("Let me look at that") and keeps only the final reply after the last tool. Works both with AI Summary Off and with AI Summary On (feeding only the final reply to the summarizer). When the final reply is a short closing line after a long report, the report is kept too. A question still reads the text just before it, a plan reads only the plan and a permission prompt only the prompt |
+| Reading | `read_mode` | `done` | `immediate` (Immediately), `queue` (Queue), `done` (When done) | Immediately: each sentence as it arrives. Queue: sentences are held until the queue size is reached, the turn ends, a tool runs or a question arrives. When done: held until the turn ends or a question, permission or plan arrives. Greyed out while Result only or AI Summary is on |
+| Queue size | `minqueue` | 5 | 0 to 10 | Shown only in Queue. 0 and 1 read at once |
+
+### AI
+
 The whole group is one key, `summaries`, an object. Only the fields you set are stored.
 
 | Label | Field in `summaries` | Default | Range or choices | Effect |
@@ -67,14 +79,7 @@ The whole group is one key, `summaries`, an object. Only the fields you set are 
 | Summary timeout | `timeout` | 60 | 15 to 300 seconds | How long the call may take before it is stopped. A failed or empty recap falls back to the reply's own text |
 | Settle time | `settle_ms` | 600 | 0 to 5000 ms, step 100 | How long the reply must go quiet before the recap is made |
 
-Live reading (page group "Live reading"). These apply while Summary is Off, and are greyed out while a style is on.
-
-| Label | Key | Default | Range or choices | Effect |
-|---|---|---|---|---|
-| Reading | `read_mode` | `done` | `immediate` (Immediately), `queue` (Queue), `done` (When done), `final` (Final reply) | Immediately: each sentence as it arrives. Queue: sentences are held until the queue size is reached, the turn ends, a tool runs or a question arrives. When done: held until the turn ends or a question, permission or plan arrives. Final reply: only the reply after Claude's last tool is read, at the turn end; the text written between tools ("Let me look at that") is skipped. When the reply is a short closing line after a long report, the report is read too. A question still reads the text just before it, a plan reads only the plan and a permission prompt only the prompt |
-| Queue size | `minqueue` | 5 | 0 to 10 | Shown only in Queue. 0 and 1 read at once |
-
-Each finished reply costs one small call on your Claude or Codex login. See [summaries.md](summaries.md) and [PRIVACY.md](../../PRIVACY.md).
+Each finished AI summary costs one small call on your Claude or Codex login. See [summaries.md](summaries.md) and [PRIVACY.md](../../PRIVACY.md).
 
 ## Audio page
 
