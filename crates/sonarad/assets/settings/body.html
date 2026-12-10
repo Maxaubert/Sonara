@@ -61,15 +61,17 @@
       <section class="page" id="summary" aria-labelledby="h-summary">
         <h1 id="h-summary">Summary</h1>
         <p class="notice agent-off" hidden>Needs an agent app, such as the Claude Code plugin, connected.</p>
+        <h2 class="gl" style="margin-top:0">No AI</h2>
+        <div class="group">
+          <div class="row agent-pref" id="resultonly-row"><div class="l"><span class="n" id="resultonly-label">Result only</span></div><div class="c"><button class="switch" id="resultonly-switch" type="button" role="switch" aria-checked="false" aria-labelledby="resultonly-label"></button></div></div>
+          <div class="row agent-pref" id="read-row"><div class="l"><span class="n" id="readmode-label">Reading</span></div><div class="c"><div class="seg" id="readmode-seg" role="radiogroup" aria-labelledby="readmode-label"><button type="button" role="radio" data-value="immediate">Immediately</button><button type="button" role="radio" data-value="queue">Queue</button><button type="button" role="radio" data-value="done">When done</button></div></div></div>
+          <div class="row agent-pref" id="minqueue-row" hidden><div class="l"><span class="n" id="mq-label">Queue size</span></div><div class="c"><div class="stepper" role="group" aria-labelledby="mq-label"><button id="mq-minus" type="button" aria-label="Fewer sentences">&minus;</button><output id="minqueue-out" aria-live="polite"></output><button id="mq-plus" type="button" aria-label="More sentences">+</button></div></div></div>
+        </div>
+        <h2 class="gl">AI</h2>
         <div class="group">
           <div class="row agent-pref"><div class="l"><span class="n" id="mode-label">Summary</span></div><div class="c"><div class="seg" id="summary-seg" role="radiogroup" aria-labelledby="mode-label"><button type="button" role="radio" data-value="off">Off</button><button type="button" role="radio" data-value="tidy">Tidy</button><button type="button" role="radio" data-value="natural">Natural</button><button type="button" role="radio" data-value="brief">Brief</button></div></div></div>
           <div class="row agent-pref" id="model-row"><div class="l"><label class="n" for="model-select">Model</label></div><div class="c"><select id="model-select"></select></div></div>
           <div class="row block agent-pref" id="prompt-card"><div class="prompt-head"><div class="n"><label for="prompt-text">Prompt</label> <span class="tag" id="prompt-state"></span></div><button class="btn ghost" id="prompt-reset" type="button">Reset</button></div><textarea class="fld" id="prompt-text" spellcheck="false"></textarea></div>
-        </div>
-        <h2 class="gl">Live reading</h2>
-        <div class="group">
-          <div class="row agent-pref" id="read-row"><div class="l"><span class="n" id="readmode-label">Reading</span></div><div class="c"><div class="seg" id="readmode-seg" role="radiogroup" aria-labelledby="readmode-label"><button type="button" role="radio" data-value="immediate">Immediately</button><button type="button" role="radio" data-value="queue">Queue</button><button type="button" role="radio" data-value="done">When done</button><button type="button" role="radio" data-value="final">Final reply</button></div></div></div>
-          <div class="row agent-pref" id="minqueue-row" hidden><div class="l"><span class="n" id="mq-label">Queue size</span></div><div class="c"><div class="stepper" role="group" aria-labelledby="mq-label"><button id="mq-minus" type="button" aria-label="Fewer sentences">&minus;</button><output id="minqueue-out" aria-live="polite"></output><button id="mq-plus" type="button" aria-label="More sentences">+</button></div></div></div>
         </div>
         <h2 class="gl">Advanced</h2>
         <div class="group">

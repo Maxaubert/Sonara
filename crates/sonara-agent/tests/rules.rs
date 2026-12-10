@@ -711,6 +711,29 @@ fn a_new_turn_forgets_the_last_reply() {
     );
 }
 
+#[test]
+fn read_mode_final_with_summaries_summarizes_only_the_final_reply() {
+    let mut r = summary_rules();
+    r.settings.read_mode = ReadMode::Final;
+    prose(&mut r, "fg", "Checking the files now. ", 0, true);
+    r.tool("fg", "Bash", "cargo test");
+    prose(&mut r, "fg", "Fixing one failure. ", 0, true);
+    let final_reply = format!("Fixed the bug and verified everything. {}", PAD.repeat(4));
+    r.reply("fg", None, &final_reply, None, None).unwrap();
+    let actions = end_and_settle(&mut r, "fg", Some("fg"));
+    let jobs: Vec<&str> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Summarize(j) => Some(j.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(jobs.len(), 1, "expected one summary job: {actions:?}");
+    assert!(jobs[0].contains("Fixed the bug"), "got: {}", jobs[0]);
+    assert!(!jobs[0].contains("Checking the files"), "got: {}", jobs[0]);
+    assert!(!jobs[0].contains("Fixing one failure"), "got: {}", jobs[0]);
+}
+
 // -- decisions ---------------------------------------------------------------
 
 #[test]
