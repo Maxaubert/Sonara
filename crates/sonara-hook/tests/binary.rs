@@ -570,7 +570,9 @@ fn agy_host_emits_empty_json_object_and_delivers_stop_reply_from_transcript() {
     assert_eq!(stdout.trim(), "{}");
     let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let kinds: Vec<&str> = got.iter().map(|m| m["type"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["hello", "turn_end"]);
-    assert_eq!(got[1]["reply"], "All tests passed.");
-    assert_eq!(got[1]["before_reply"], "Running cargo test now.");
+    assert_eq!(kinds, ["hello", "stream", "turn_end"]);
+    assert_eq!(got[1]["delta"], "All tests passed.");
+    assert_eq!(got[1]["final"], true);
+    assert_eq!(got[2]["reply"], "All tests passed.");
+    assert_eq!(got[2]["before_reply"], "Running cargo test now.");
 }

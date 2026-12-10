@@ -184,6 +184,7 @@ fn map_unlabelled(
             }
         }
         "Stop" => {
+            let mut out = Vec::new();
             let mut m = msg("turn_end", channel);
             let reason = text(payload, "terminationReason");
             if reason != "USER_CANCELED" {
@@ -191,6 +192,16 @@ fn map_unlabelled(
                 if !path.is_empty() {
                     let st = stop_text(Path::new(path));
                     if let Some(reply) = st.reply {
+                        // AGY has no MessageDisplay streaming hook. Emit the
+                        // final reply as a stream block before turn_end so
+                        // non-final read modes (including the default `done`
+                        // mode) speak it, while `read_mode: final` drops held
+                        // stream blocks and reads `turn_end.reply` once.
+                        let mut s = msg("stream", channel);
+                        s.insert("delta".into(), json!(reply));
+                        s.insert("index".into(), json!(0));
+                        s.insert("final".into(), json!(true));
+                        out.push(Value::Object(s));
                         m.insert("reply".into(), json!(reply));
                         if let Some(before) = st.before_reply {
                             m.insert("before_reply".into(), json!(before));
@@ -198,7 +209,8 @@ fn map_unlabelled(
                     }
                 }
             }
-            vec![Value::Object(m)]
+            out.push(Value::Object(m));
+            out
         }
         _ => Vec::new(),
     }
@@ -315,9 +327,13 @@ mod tests {
             reply: Some("All done.".into()),
             before_reply: Some("Ran the suite.".into()),
         });
-        assert_eq!(msgs[0]["type"], "turn_end");
-        assert_eq!(msgs[0]["reply"], "All done.");
-        assert_eq!(msgs[0]["before_reply"], "Ran the suite.");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["type"], "stream");
+        assert_eq!(msgs[0]["delta"], "All done.");
+        assert_eq!(msgs[0]["final"], true);
+        assert_eq!(msgs[1]["type"], "turn_end");
+        assert_eq!(msgs[1]["reply"], "All done.");
+        assert_eq!(msgs[1]["before_reply"], "Ran the suite.");
 
         let canceled = json!({
             "conversationId": "c",
@@ -328,6 +344,7 @@ mod tests {
             reply: Some("Should not speak".into()),
             before_reply: None,
         });
+        assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["type"], "turn_end");
         assert!(msgs[0].get("reply").is_none());
     }
