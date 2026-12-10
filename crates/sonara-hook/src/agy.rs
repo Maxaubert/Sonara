@@ -169,10 +169,18 @@ fn map_unlabelled(
         }
         "PostToolUse" => {
             let tool_call = payload.get("toolCall").unwrap_or(&empty);
-            if text(tool_call, "name") == "ask_question" {
+            let tool = text(tool_call, "name");
+            if tool.is_empty() {
+                return Vec::new();
+            }
+            if tool == "ask_question" {
                 vec![Value::Object(msg("answered", channel))]
             } else {
-                Vec::new()
+                let args = tool_call.get("args").unwrap_or(&empty);
+                let mut m = msg("tool", channel);
+                m.insert("name".into(), json!(tool));
+                m.insert("summary".into(), json!(tool_summary(tool, args)));
+                vec![Value::Object(m)]
             }
         }
         "Stop" => {
@@ -279,14 +287,21 @@ mod tests {
     }
 
     #[test]
-    fn post_tool_use_answers_only_ask_question() {
+    fn post_tool_use_answers_ask_question_and_summarizes_other_tools() {
         let ask = json!({"conversationId": "c", "toolCall": {"name": "ask_question"}});
         let msgs = map_event("PostToolUse", &ask, &no_env);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["type"], "answered");
 
-        let other = json!({"conversationId": "c", "toolCall": {"name": "run_command"}});
-        assert!(map_event("PostToolUse", &other, &no_env).is_empty());
+        let other = json!({
+            "conversationId": "c",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}
+        });
+        let msgs = map_event("PostToolUse", &other, &no_env);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["type"], "tool");
+        assert_eq!(msgs[0]["name"], "run_command");
+        assert_eq!(msgs[0]["summary"], "cargo test");
     }
 
     #[test]

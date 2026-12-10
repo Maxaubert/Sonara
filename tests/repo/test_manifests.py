@@ -313,6 +313,10 @@ def test_antigravity_plugin_manifest_and_root_hooks_are_valid():
     for event in required:
         cmds = list(_iter_hook_commands(sonara[event]))
         assert cmds == [f'"bin/sonara-hook-launch" --host agy {event}'], (event, cmds)
+    # PreToolUse only matches ask_question so an observer hook never touches
+    # permission prompts for command or file tools.
+    assert [e["matcher"] for e in sonara["PreToolUse"]] == ["ask_question"]
+    assert [e["matcher"] for e in sonara["PostToolUse"]] == ["*"]
 
     assert (REPO_ROOT / "bin" / "sonara-hook-launch.cmd").is_file()
     assert (REPO_ROOT / "bin" / "sonara.cmd").is_file()

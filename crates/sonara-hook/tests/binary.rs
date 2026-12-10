@@ -513,6 +513,46 @@ fn agy_host_emits_empty_json_object_and_delivers_stop_reply_from_transcript() {
     assert_eq!(code, 0);
     assert_eq!(stdout.trim(), "{}");
 
+    // PreToolUse for ask_question must emit {"decision":"allow"} so AGY does
+    // not treat an empty object as a tool denial.
+    let ask = json!({
+        "conversationId": "agy-conv-1",
+        "cwd": "C:\\work\\sonara",
+        "toolCall": {
+            "id": "call-ask-1",
+            "name": "ask_question",
+            "args": {"questions": [{"question": "Continue?", "options": ["Yes", "No"]}]}
+        }
+    });
+    let (code, stdout) = run_args(
+        &home,
+        &["--host", "agy", "PreToolUse"],
+        ask.to_string().as_bytes(),
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), r#"{"decision":"allow"}"#);
+    let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let kinds: Vec<&str> = got.iter().map(|m| m["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["hello", "ask"]);
+
+    // PostToolUse for ask_question emits answered and {}.
+    let post = json!({
+        "conversationId": "agy-conv-1",
+        "toolCall": {"name": "ask_question"}
+    });
+    let (code, stdout) = run_args(
+        &home,
+        &["--host", "agy", "PostToolUse"],
+        post.to_string().as_bytes(),
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "{}");
+    let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let kinds: Vec<&str> = got.iter().map(|m| m["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["hello", "answered"]);
+
     // Stop extracts reply and before_reply from AGY's transcript.jsonl.
     let stop = json!({
         "conversationId": "agy-conv-1",

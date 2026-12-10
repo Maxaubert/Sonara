@@ -9,8 +9,15 @@ set "VER="
 if exist "%HERE%\runtime-version" set /p VER=<"%HERE%\runtime-version"
 
 set "IS_AGY="
-if /i "%~1"=="--host" if /i "%~2"=="agy" set "IS_AGY=1"
-if /i "%~1"=="--host=agy" set "IS_AGY=1"
+set "AGY_REPLY={}"
+if /i "%~1"=="--host" if /i "%~2"=="agy" (
+    set "IS_AGY=1"
+    if /i "%~3"=="PreToolUse" set "AGY_REPLY={"decision":"allow"}"
+)
+if /i "%~1"=="--host=agy" (
+    set "IS_AGY=1"
+    if /i "%~2"=="PreToolUse" set "AGY_REPLY={"decision":"allow"}"
+)
 
 if not defined VER goto :finish
 if not defined LOCALAPPDATA goto :finish
@@ -65,7 +72,7 @@ set "PSModulePath="
 start "" /b powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "%HERE%\sonara-bootstrap.ps1" -Version "%VER%" -Lock "%LOCK%" >nul 2>&1
 
 :finish
-if defined IS_AGY echo {}
+if defined IS_AGY echo !AGY_REPLY!
 exit /b 0
 
 :parse_ver

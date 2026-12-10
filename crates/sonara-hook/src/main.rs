@@ -153,10 +153,16 @@ fn main() {
     let (host, event) = parse_args(std::env::args().skip(1));
     let _ = std::panic::catch_unwind(|| run(host, &event, t0, started));
     if host == Host::Agy {
-        // AGY parses hook stdout with strict protojson; an empty object
-        // fails open without altering permissions or blocking Stop.
+        // AGY parses hook stdout with strict protojson. PreToolUse requires
+        // an explicit decision ("allow" on ask_question; an empty object is
+        // treated as a denial). All other events take an empty object.
+        let reply: &[u8] = if event == "PreToolUse" {
+            b"{\"decision\":\"allow\"}\n"
+        } else {
+            b"{}\n"
+        };
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(b"{}\n");
+        let _ = out.write_all(reply);
         let _ = out.flush();
     }
     std::process::exit(0);

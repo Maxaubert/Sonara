@@ -42,13 +42,16 @@ darwin*)
     ;;
 esac
 is_agy=""
+agy_reply="{}"
 if [ "$1" = "--host" ] && [ "$2" = "agy" ]; then
     is_agy=1
+    [ "$3" = "PreToolUse" ] && agy_reply='{"decision":"allow"}'
 elif [ "$1" = "--host=agy" ]; then
     is_agy=1
+    [ "$2" = "PreToolUse" ] && agy_reply='{"decision":"allow"}'
 fi
 agy_exit() {
-    [ -n "$is_agy" ] && printf '{}\n'
+    [ -n "$is_agy" ] && printf '%s\n' "$agy_reply"
     exit 0
 }
 [ -n "$ver" ] && [ -n "$base" ] || agy_exit
@@ -66,7 +69,7 @@ if [ -n "$sonara_rt" ]; then
 fi
 
 # --- not installed: start the bootstrap once, in the background ----------
-[ -n "$is_agy" ] && printf '{}\n'
+[ -n "$is_agy" ] && printf '%s\n' "$agy_reply"
 exec </dev/null >/dev/null 2>&1
 home="${SONARA_HOME//\\//}"
 [ -n "$home" ] || home="$base"
