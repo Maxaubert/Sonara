@@ -7,10 +7,10 @@
 use serde_json::Value;
 use sonara_client::{deliver, home, runtime_args, runtime_exe, spawn_detached, Delivery};
 use sonara_hook::{
-    debug_log, follow_job, follow_message, log, log_line, map_event_full, outcome, stamp,
-    transcript, FOLLOW_ARG, FOLLOW_FOR, HELLO, START_BUDGET,
+    agy, agy_transcript, debug_log, follow_job, follow_message, log, log_line, map_event_full,
+    outcome, parse_args, stamp, transcript, Host, FOLLOW_ARG, FOLLOW_FOR, HELLO, START_BUDGET,
 };
-use std::io::Read;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long one hook may spend reaching the runtime and hearing back.
@@ -20,14 +20,13 @@ fn env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-fn run(t0: f64, started: Instant) {
+fn run(host: Host, event: &str, t0: f64, started: Instant) {
     // Hooks fired inside the summarizer's own headless session (it sets
     // SONARA_SUMMARIZER) are not a user session: send nothing, or the
     // runtime would summarize its own summarizer.
     if env("SONARA_SUMMARIZER").is_some_and(|v| !v.is_empty()) {
         return;
     }
-    let event = std::env::args().nth(1).unwrap_or_default();
     if event == FOLLOW_ARG {
         follow(&std::env::args().nth(2).unwrap_or_default(), started);
         return;
@@ -38,7 +37,7 @@ fn run(t0: f64, started: Instant) {
     // other work.
     if let Some(dir) = env("SONARA_CAPTURE").filter(|d| !d.is_empty()) {
         let dir = std::path::PathBuf::from(dir);
-        let name = if event.is_empty() { "unknown" } else { &event };
+        let name = if event.is_empty() { "unknown" } else { event };
         let _ = std::fs::create_dir_all(&dir).and_then(|_| {
             std::fs::write(
                 dir.join(format!("{name}-{}.json", std::process::id())),
@@ -53,11 +52,20 @@ fn run(t0: f64, started: Instant) {
         .and_then(|t| serde_json::from_str(t).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| Value::Object(Default::default()));
-    // A question's lead-in (#283): one look; a question not on disk yet
-    // gets its lead-in from the follow-up (#360).
-    let lead_in = |path: &std::path::Path, id: &str| transcript::look(path, id);
-    let before_reply = |path: &std::path::Path| transcript::before_reply(path);
-    let mut msgs = map_event_full(&event, &payload, &env, &lead_in, &before_reply);
+    let mut msgs = match host {
+        Host::Claude => {
+            // A question's lead-in (#283): one look; a question not on disk yet
+            // gets its lead-in from the follow-up (#360).
+            let lead_in = |path: &std::path::Path, id: &str| transcript::look(path, id);
+            let before_reply = |path: &std::path::Path| transcript::before_reply(path);
+            map_event_full(event, &payload, &env, &lead_in, &before_reply)
+        }
+        Host::Agy => {
+            let lead_in = |path: &std::path::Path| agy_transcript::look_question_lead_in(path);
+            let stop_text = |path: &std::path::Path| agy_transcript::stop_text(path);
+            agy::map_event_full(event, &payload, &env, &lead_in, &stop_text)
+        }
+    };
     stamp(&mut msgs, t0);
     let Some(home) = home(&env) else {
         return;
@@ -81,14 +89,16 @@ fn run(t0: f64, started: Instant) {
         ))
     };
     let delivered = matches!(delivery, Some(Delivery::Sent | Delivery::Started));
-    if let Some(job) = follow_job(&payload, &msgs).filter(|_| delivered) {
-        if let Ok(me) = std::env::current_exe() {
-            let _ = spawn_detached(&me, &[FOLLOW_ARG.to_string(), job.to_string()]);
+    if host == Host::Claude {
+        if let Some(job) = follow_job(&payload, &msgs).filter(|_| delivered) {
+            if let Ok(me) = std::env::current_exe() {
+                let _ = spawn_detached(&me, &[FOLLOW_ARG.to_string(), job.to_string()]);
+            }
         }
     }
     // The troubleshooting log (#219), last, so it never delays delivery.
     let line = log_line(
-        &event,
+        event,
         &raw,
         &msgs,
         outcome(delivery),
@@ -140,6 +150,20 @@ fn main() {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
     let started = Instant::now();
-    let _ = std::panic::catch_unwind(|| run(t0, started));
+    let (host, event) = parse_args(std::env::args().skip(1));
+    let _ = std::panic::catch_unwind(|| run(host, &event, t0, started));
+    if host == Host::Agy {
+        // AGY parses hook stdout with strict protojson. PreToolUse requires
+        // an explicit decision ("allow" on ask_question; an empty object is
+        // treated as a denial). All other events take an empty object.
+        let reply: &[u8] = if event == "PreToolUse" {
+            b"{\"decision\":\"allow\"}\n"
+        } else {
+            b"{}\n"
+        };
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(reply);
+        let _ = out.flush();
+    }
     std::process::exit(0);
 }

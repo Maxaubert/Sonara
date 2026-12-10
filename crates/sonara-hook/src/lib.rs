@@ -77,10 +77,47 @@ pub use sonara_log::{scrub, FIELD_MAX};
 use std::path::Path;
 use std::time::Duration;
 
+pub mod agy;
+pub mod agy_transcript;
 mod project;
 pub mod transcript;
 pub use project::{basename, project_label};
 pub use transcript::Lead;
+
+/// Which agent host invoked `sonara-hook`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Host {
+    Claude,
+    Agy,
+}
+
+/// Parse CLI arguments after argv[0]: optional `--host <claude|agy>` plus `<Event>`.
+pub fn parse_args<I, S>(args: I) -> (Host, String)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut host = Host::Claude;
+    let mut event = String::new();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        let s = arg.as_ref();
+        if s == "--host" {
+            if let Some(val) = it.next() {
+                if val.as_ref().eq_ignore_ascii_case("agy") {
+                    host = Host::Agy;
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--host=") {
+            if val.eq_ignore_ascii_case("agy") {
+                host = Host::Agy;
+            }
+        } else if event.is_empty() {
+            event = s.to_string();
+        }
+    }
+    (host, event)
+}
 
 /// How long a hook may spend starting the runtime and waiting for it.
 pub const START_BUDGET: Duration = Duration::from_secs(1);
@@ -112,11 +149,11 @@ pub const LOG_WAIT: Duration = Duration::from_millis(50);
 /// channel.
 pub const DEFAULT_CHANNEL: &str = "default";
 
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+pub(crate) fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-fn msg(kind: &str, channel: &str) -> Map<String, Value> {
+pub(crate) fn msg(kind: &str, channel: &str) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("type".into(), json!(kind));
     m.insert("channel".into(), json!(channel));
@@ -150,7 +187,7 @@ pub fn tool_summary(tool: &str, input: &Value) -> String {
 
 /// The embedding host's tab (`SONARA_HOST_TAB`, or Flare's
 /// `FLARE_TAB_ID`), if the hook runs inside one.
-fn host_tab(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn host_tab(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     ["SONARA_HOST_TAB", "FLARE_TAB_ID"]
         .iter()
         .filter_map(|k| env(k))
@@ -160,7 +197,7 @@ fn host_tab(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
 /// The session's label: the project it works in (`project_label`, #245;
 /// the walk to `.git` ends at the user's home: `USERPROFILE` on Windows,
 /// `HOME` where that is unset or empty, as on macOS).
-fn label(payload: &Value, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn label(payload: &Value, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let home = env("USERPROFILE")
         .filter(|h| !h.is_empty())
         .or_else(|| env("HOME").filter(|h| !h.is_empty()));
@@ -172,7 +209,7 @@ fn label(payload: &Value, env: &dyn Fn(&str) -> Option<String>) -> Option<String
 pub const LABELLED: &[&str] = &["stream", "tool", "ask", "answered", "turn_end"];
 
 /// Add the session's label to each message in `LABELLED`.
-fn with_label(mut msgs: Vec<Value>, label: Option<&str>) -> Vec<Value> {
+pub(crate) fn with_label(mut msgs: Vec<Value>, label: Option<&str>) -> Vec<Value> {
     if let Some(l) = label {
         for m in &mut msgs {
             if let Value::Object(o) = m {
@@ -190,7 +227,11 @@ fn with_label(mut msgs: Vec<Value>, label: Option<&str>) -> Vec<Value> {
 
 /// `channel_open` with the session's project as its label, kept when the
 /// channel already has one (`keep_label`, #245: a session keeps its name).
-fn open(channel: &str, label: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Value {
+pub(crate) fn open(
+    channel: &str,
+    label: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Value {
     let mut m = msg("channel_open", channel);
     if let Some(project) = label {
         m.insert("label".into(), json!(project));
@@ -208,7 +249,7 @@ fn with_hints(mut m: Map<String, Value>) -> Map<String, Value> {
     m
 }
 
-fn questions(channel: &str, input: &Value) -> Vec<Value> {
+pub(crate) fn questions(channel: &str, input: &Value) -> Vec<Value> {
     let qs: Vec<Value> = input
         .get("questions")
         .and_then(Value::as_array)
@@ -321,7 +362,7 @@ fn question_lead_in(payload: &Value, lead_in: LeadIn) -> Lead {
 
 /// The `stream` that carries a question's lead-in (`lead_in`); an empty
 /// `delta` says there is none (#360).
-fn lead_in_stream(channel: &str, delta: &str) -> Map<String, Value> {
+pub(crate) fn lead_in_stream(channel: &str, delta: &str) -> Map<String, Value> {
     let mut m = msg("stream", channel);
     m.insert("delta".into(), json!(delta));
     m.insert("index".into(), json!(0));
@@ -543,15 +584,21 @@ pub fn debug_log(home: &Path) -> bool {
 }
 
 /// Tools whose input Sonara reads, so the log keeps it whole.
-const READ_TOOLS: &[&str] = &["AskUserQuestion"];
+const READ_TOOLS: &[&str] = &["AskUserQuestion", "ask_question"];
 
-/// Every tool fires `PreToolUse`, so its `tool_input` may be a shell
-/// command or a whole file: for a tool Sonara does not read, only the
-/// input's field names are kept.
+/// Every tool fires `PreToolUse`, so its `tool_input` (or AGY `toolCall.args`)
+/// may be a shell command or a whole file: for a tool Sonara does not read,
+/// only the input's field names are kept.
 pub fn slim_tool_input(payload: &mut Value) {
     let tool = payload
         .get("tool_name")
         .and_then(Value::as_str)
+        .or_else(|| {
+            payload
+                .get("toolCall")
+                .and_then(|tc| tc.get("name"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("");
     if READ_TOOLS.contains(&tool) {
         return;
@@ -561,6 +608,16 @@ pub fn slim_tool_input(payload: &mut Value) {
             *input = json!({ "fields": o.keys().collect::<Vec<_>>() });
         } else if !input.is_null() {
             *input = json!("[omitted]");
+        }
+    }
+    if let Some(args) = payload
+        .get_mut("toolCall")
+        .and_then(|tc| tc.get_mut("args"))
+    {
+        if let Value::Object(o) = args {
+            *args = json!({ "fields": o.keys().collect::<Vec<_>>() });
+        } else if !args.is_null() {
+            *args = json!("[omitted]");
         }
     }
     if let Some(out) = payload.get_mut("tool_response") {
@@ -593,13 +650,23 @@ pub fn log_line(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    if let Some(sid) = field("session_id") {
+    if let Some(sid) = field("session_id").or_else(|| field("conversationId")) {
         line.push_str(&format!(" session={sid}"));
     }
-    for (key, name) in [("tool_name", "tool"), ("notification_type", "notification")] {
-        if let Some(v) = field(key) {
-            line.push_str(&format!(" {name}={}", Value::String(v)));
-        }
+    let tool = field("tool_name").or_else(|| {
+        payload
+            .as_ref()
+            .and_then(|p| p.get("toolCall"))
+            .and_then(|tc| tc.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    if let Some(v) = tool {
+        line.push_str(&format!(" tool={}", Value::String(v)));
+    }
+    if let Some(v) = field("notification_type") {
+        line.push_str(&format!(" notification={}", Value::String(v)));
     }
     if debug {
         let mut sent = Value::Array(msgs.to_vec());

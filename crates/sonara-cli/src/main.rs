@@ -305,9 +305,15 @@ fn file_row(dir: &Path, name: &str, missing: Status, why: &str) -> Row {
     }
 }
 
-/// The plugin's hooks, when run from the plugin (`CLAUDE_PLUGIN_ROOT`).
+/// The plugin's hooks, when run from the plugin (`PLUGIN_ROOT` in AGY,
+/// `CLAUDE_PLUGIN_ROOT` in Claude Code).
 fn hooks_row() -> Row {
-    let Some(root) = env("CLAUDE_PLUGIN_ROOT").filter(|r| !r.is_empty()) else {
+    let agy_root = env("PLUGIN_ROOT").filter(|r| !r.is_empty());
+    let claude_root = env("CLAUDE_PLUGIN_ROOT").filter(|r| !r.is_empty());
+    let Some((root, prefer_root_hooks)) = agy_root
+        .map(|r| (r, true))
+        .or_else(|| claude_root.map(|r| (r, false)))
+    else {
         return Row::new(
             Status::Info,
             "hooks",
@@ -315,7 +321,17 @@ fn hooks_row() -> Row {
         );
     };
     let root = Path::new(&root);
-    let hooks = root.join("hooks").join("hooks.json");
+    let root_hooks = root.join("hooks.json");
+    let claude_hooks = root.join("hooks").join("hooks.json");
+    let hooks = if prefer_root_hooks && root_hooks.is_file() {
+        root_hooks
+    } else if claude_hooks.is_file() {
+        claude_hooks
+    } else if root_hooks.is_file() {
+        root_hooks
+    } else {
+        claude_hooks
+    };
     let text = std::fs::read_to_string(&hooks).unwrap_or_default();
     if !text.contains("sonara-hook-launch") {
         return Row::new(
@@ -331,7 +347,7 @@ fn hooks_row() -> Row {
         return Row::new(
             Status::Warn,
             "hooks",
-            format!("the plugin needs runtime {wanted}, this is {VERSION}; start a new Claude Code session to install it"),
+            format!("the plugin needs runtime {wanted}, this is {VERSION}; start a new session to install it"),
         );
     }
     Row::new(
