@@ -48,7 +48,9 @@
 //!   drops the prose held before it (a question with none drops it at
 //!   the question), as does a plan; a permission prompt is read on its
 //!   own and keeps the held prose for the turn end. A flushed reply stays
-//!   skipped.
+//!   skipped. The same holds for the prose kept for a summary. A reply
+//!   woken after the turn end that is prose only is read as it comes; its
+//!   own `turn_end` reads only what is left of it.
 //! - **Whole messages** (#235, `set_whole_messages`, which the driver sets
 //!   from the reader's engine: send mode `message`): every release of prose
 //!   is ONE `Speak`, the chunks joined with a space and paragraphs (a blank
@@ -67,7 +69,8 @@
 //!   awaiting an answer; the permission prompt that the same question also
 //!   fires is then dropped, earcon and text, and consumes the mark (#11).
 //!   A permission otherwise plays `permission`; a plan has no earcon (the
-//!   user removed it). A tool running, an answer or a new turn clears the
+//!   user removed it). A tool running (not a subagent's, nor one that started
+//!   before the decision, `late_tool`), an answer or a new turn clears the
 //!   mark. An `ask` with a `tool_use_id` whose question (that id and its
 //!   place in the set) was applied already this turn is dropped, earcon
 //!   and text (a batch delivered twice).
@@ -112,7 +115,8 @@
 //!   decisions. The rest of the flushed reply is skipped too: prose and
 //!   tool announcements arriving before the session's next turn (a
 //!   `turn_start`, or a tool or decision after its `turn_end`) are dropped (`dropped: flushed reply`); its decisions are still
-//!   spoken. With flush scope `all` the driver also calls `flush_ready`
+//!   spoken. A later `turn_end` that names another `reply` is a woken turn
+//!   of prose only (#343): that reply is read, in every read mode. With flush scope `all` the driver also calls `flush_ready`
 //!   on every other session whose turn ended (the late prose of a reply it
 //!   flushed is skipped the same way); a session still writing its reply
 //!   (no `turn_end` yet) is untouched in both scopes.
@@ -192,6 +196,9 @@ pub enum Action {
     },
     /// Mute: drop everything unread and cut the item playing.
     Silence,
+    /// The channel's batch is over: what follows is a new latest message (a
+    /// woken reply that came without a `turn_start`, #343).
+    EndBatch { channel: String },
     /// Run the summarizer on a job; answer with `Rules::digest_done`.
     Summarize(Job),
     /// Call `Rules::fire(timer)` after `after`.
@@ -282,6 +289,9 @@ struct DeltaOrder {
     skipped: BTreeSet<u32>,
 }
 
+/// The most missing indices of a block remembered as given up.
+const MISSING_MAX: usize = 64;
+
 /// A delta ready for the assembler: (text, index, final).
 type Delta = (String, u32, bool);
 
@@ -329,12 +339,12 @@ impl DeltaOrder {
     }
 
     fn advance(&mut self, index: u32, fin: bool) {
-        self.next = if fin { 0 } else { index + 1 };
+        self.next = if fin { 0 } else { index.saturating_add(1) };
     }
 
     /// Everything held, in index order (the missing ones skipped).
     fn release(&mut self) -> Vec<Delta> {
-        self.skipped.extend(self.missing());
+        self.skipped.extend(self.missing().0);
         let held = std::mem::take(&mut self.ahead);
         let mut out = Vec::with_capacity(held.len());
         for (i, (t, f)) in held {
@@ -347,12 +357,29 @@ impl DeltaOrder {
         out
     }
 
-    /// The missing indices below the highest held one.
-    fn missing(&self) -> Vec<u32> {
+    /// The missing indices below the highest held one, at most
+    /// `MISSING_MAX` of them (a sender may number its deltas sparsely),
+    /// and how many there are.
+    fn missing(&self) -> (Vec<u32>, usize) {
         let top = self.ahead.keys().next_back().copied().unwrap_or(0);
-        (self.next..top)
+        let first = (self.next..top)
             .filter(|i| !self.ahead.contains_key(i))
-            .collect()
+            .take(MISSING_MAX)
+            .collect();
+        // Every held delta but the highest lies in between.
+        let held = self.ahead.len().saturating_sub(1);
+        let total = (top.saturating_sub(self.next) as usize).saturating_sub(held);
+        (first, total)
+    }
+
+    /// `missing` for a note.
+    fn missing_text(&self) -> String {
+        match self.missing() {
+            (first, total) if total > first.len() => {
+                format!("{first:?} and more ({total} in all)")
+            }
+            (first, _) => format!("{first:?}"),
+        }
     }
 }
 
@@ -364,7 +391,11 @@ pub struct Job {
     /// The channel's cancel generation at dispatch.
     pub gen: u64,
     pub text: String,
-    /// A lead-in before decisions (dropped when it comes back empty).
+    /// What is read when the call fails: `text` without the code that
+    /// verbosity `skip_code` leaves out.
+    pub raw: String,
+    /// A lead-in before decisions (dropped when the model has nothing to
+    /// say about it).
     pub leadin: bool,
     /// Its slot in the reorder buffer (turn-end summaries only).
     pub seq: Option<u64>,
@@ -383,12 +414,18 @@ pub struct Note {
     pub text: Option<String>,
 }
 
+/// A tool that started less than this (seconds) after a decision or a
+/// `turn_end` still counts as one from before it (`Rules::late_tool`): a
+/// tool's hook process and the next one's start in any order, and no agent
+/// goes on with a new tool that soon after an answer.
+const TOOL_SLACK: f64 = 1.0;
+
 /// The message came from an earlier turn and was dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stale;
 
 /// An `ask`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Ask {
     pub kind: AskKind,
     pub text: String,
@@ -415,6 +452,9 @@ pub struct Ask {
     /// The tool use that asked it (the hook: `AskUserQuestion`'s id): the
     /// same question of the same tool use again in the turn is dropped.
     pub tool_use_id: Option<String>,
+    /// The sender's start time: a tool that started before it is not its
+    /// answer (`Rules::late_tool`).
+    pub t: Option<f64>,
 }
 
 impl Ask {
@@ -431,6 +471,7 @@ impl Ask {
             lead_in_pending: false,
             lead_in_id: None,
             tool_use_id: None,
+            t: None,
         }
     }
 
@@ -544,6 +585,15 @@ fn fold(s: &str) -> String {
 /// short "OK." is never taken for a part of a longer text by chance.
 const ECHO_MIN: usize = 20;
 
+/// `text` marked as spoken form already (the text rules ran on it), so the
+/// reader only cuts it into sentences (#294). Empty text stays empty.
+fn as_spoken(text: &str) -> String {
+    match text.trim() {
+        "" => String::new(),
+        t => format!("{SPOKEN}{t}"),
+    }
+}
+
 /// The parts of a lead-in: the hook joins the text blocks of the
 /// question's message with a blank line (`sonara-hook` `transcript.rs`).
 fn paragraphs(text: &str) -> Vec<String> {
@@ -592,9 +642,8 @@ fn said_prefix(said: &[String], open: bool, part: &str) -> Option<usize> {
         .max()
 }
 
-/// The raw `text` after its first `n` folded characters, without the
-/// spaces and sentence marks that start it.
-fn rest_after(text: &str, n: usize) -> &str {
+/// The raw `text` after its first `n` folded characters.
+fn tail_after(text: &str, n: usize) -> &str {
     let mut count = 0;
     let mut cut = text.len();
     for (i, c) in text.char_indices() {
@@ -604,7 +653,46 @@ fn rest_after(text: &str, n: usize) -> &str {
         }
         count += c.to_lowercase().filter(|c| c.is_alphanumeric()).count();
     }
-    text[cut..].trim_start_matches(|c: char| c.is_whitespace() || ".,;:!?".contains(c))
+    &text[cut..]
+}
+
+/// `tail_after` without the spaces and sentence marks that start it.
+fn rest_after(text: &str, n: usize) -> &str {
+    tail_after(text, n).trim_start_matches(|c: char| c.is_whitespace() || ".,;:!?".contains(c))
+}
+
+/// What is left of `reply` once the blocks `fresh` (folded) were read:
+/// empty when all of it was, `None` when they are not its beginning. With
+/// whether it goes on in the last of them (`open`: that one has not
+/// ended), whose last sentence can be cut anywhere, also inside a word.
+/// `raw`: that last block as it came, for an exact cut (`fold` keeps no
+/// markup, such as the end of a code block).
+fn left_of(reply: &str, fresh: &[String], raw: &str, open: bool) -> Option<(String, bool)> {
+    let folded = fold(reply);
+    let all = fresh.concat();
+    if all.is_empty() || folded.is_empty() {
+        return None;
+    }
+    if all.ends_with(&folded) || (folded.len() >= ECHO_MIN && all.contains(&folded)) {
+        return Some((String::new(), false));
+    }
+    let raw = raw.trim_start();
+    if let Some(rest) = reply.strip_prefix(raw).filter(|_| open && !raw.is_empty()) {
+        return Some((rest.to_string(), true));
+    }
+    // Its first blocks, after late text of the last reply maybe.
+    (0..fresh.len())
+        .map(|i| fresh[i..].concat())
+        .find(|s| !s.is_empty() && folded.starts_with(s.as_str()))
+        .map(|s| {
+            let n = s.chars().count();
+            let (tail, rest) = (tail_after(reply, n), rest_after(reply, n));
+            if open && !rest.is_empty() && tail.trim_start() == rest {
+                (tail.to_string(), true)
+            } else {
+                (rest.to_string(), false)
+            }
+        })
 }
 
 /// A lead-in the lead-in path read, folded: whole and by part.
@@ -659,6 +747,40 @@ struct Echo {
     dropped: bool,
 }
 
+/// The block streamed after a turn end in which the reply was read
+/// (`Turn::replied`): its deltas are dropped while they repeat that reply,
+/// and go on in full once one does not (a woken reply can begin with the
+/// same words).
+#[derive(Debug, Default)]
+struct ReplyEcho {
+    /// Its deltas dropped so far, by index.
+    dropped: BTreeMap<u32, (String, bool)>,
+    /// Not a repeat: its deltas go on.
+    passing: bool,
+}
+
+impl ReplyEcho {
+    /// Index 0 came. A dropped delta that came ahead of it (#286) is of
+    /// its block, unless a dropped block began or ended before.
+    fn begin(&mut self) {
+        self.passing = false;
+        if self.dropped.contains_key(&0) || self.dropped.values().any(|(_, fin)| *fin) {
+            self.dropped.clear();
+        }
+    }
+
+    /// The block from its first delta up to `index`, folded, when every
+    /// delta before `index` was dropped here.
+    fn so_far(&self, delta: &str, index: u32) -> Option<String> {
+        let before = || self.dropped.range(..index);
+        (before().count() == index as usize).then(|| {
+            let mut s: String = before().map(|(_, (t, _))| fold(t)).collect();
+            s.push_str(&fold(delta));
+            s
+        })
+    }
+}
+
 /// Which of `texts` the screen's `shown` is: equal once folded, else the
 /// one starting with it (a cut-off screen, at least 20 characters).
 fn match_text(texts: &[Option<String>], shown: &str) -> Option<usize> {
@@ -691,9 +813,22 @@ struct Decision {
 struct Release {
     channel: String,
     gen: u64,
+    /// The raw text, read unless there is a summary.
     text: String,
     leadin: bool,
-    summary: Option<String>,
+    digest: Digest,
+}
+
+/// What came of a turn's prose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Digest {
+    /// Too short for a summary: read as it is.
+    Short,
+    Summary(String),
+    /// The model had nothing to say (the SKIP answer).
+    Skip,
+    /// The call failed, timed out or came back empty.
+    Failed,
 }
 
 /// One channel's turn state.
@@ -701,6 +836,8 @@ struct Turn {
     assembler: ProseAssembler,
     /// Start time of the last turn_start.
     t: Option<f64>,
+    /// Start time of the last decision or `turn_end` (`late_tool`).
+    settled_t: Option<f64>,
     current: Option<String>,
     retired: VecDeque<String>,
     /// A question is unanswered (suppresses its permission prompt).
@@ -716,6 +853,9 @@ struct Turn {
     /// the same text from `MessageDisplay` later in the turn is not read
     /// again (`echo`). Kept until the turn ends.
     lead_in: Vec<LeadText>,
+    /// A lead-in came for the question asked next (`read_mode` `final`: a
+    /// question without one drops the text before it).
+    lead_in_taken: bool,
     /// The `MessageDisplay` block that may repeat a lead-in (`Echo`).
     echo: Echo,
     /// The turn's text blocks taken for reading, raw text folded, one entry
@@ -739,6 +879,18 @@ struct Turn {
     /// The reply read at the turn end, folded: its blocks that come after
     /// are not read again.
     replied: Option<String>,
+    /// The block after the turn end that may be one of `replied`'s.
+    reply_echo: ReplyEcho,
+    /// The reply the last `turn_end` named, folded, in every read mode.
+    last_reply: Option<String>,
+    /// How many of `said` there were at the last `turn_end`: those after
+    /// it are late text or a woken reply (#343).
+    said_end: usize,
+    /// The last block of those as it came.
+    said_raw: String,
+    /// The text taken between the last `turn_end` and the flush, folded:
+    /// a reply with it is the one the user flushed.
+    flushed: String,
     /// Prose held by `read_mode`, each chunk with whether it starts a
     /// paragraph (joined with a blank line in whole messages).
     held_prose: Vec<(String, bool)>,
@@ -762,9 +914,14 @@ struct Turn {
     /// the next `turn_start` (or a new turn without one, `take_new_turn`),
     /// except its decisions.
     skip_reply: bool,
-    /// This turn's prose chunks, and how many were voiced by a summary.
-    prose: Vec<String>,
+    /// This turn's prose chunks, each with whether it is read as it is
+    /// (false: code that `skip_code` leaves out, for the summarizer only),
+    /// and how many were voiced by a summary.
+    prose: Vec<(String, bool)>,
     voiced: usize,
+    /// How many of `prose` `read_mode` `final` keeps for a summary when it
+    /// drops the text between tools: a finished reply, a lead-in.
+    keep: usize,
     /// Cancel generation: moved by a new turn, an answer or a stop, so a
     /// summary dispatched before is dropped when it lands (#13). Unique
     /// over all channels, so a closed and reopened channel never matches.
@@ -784,6 +941,7 @@ impl Turn {
         Turn {
             assembler: ProseAssembler::new(),
             t: None,
+            settled_t: None,
             current: None,
             retired: VecDeque::new(),
             awaiting: false,
@@ -791,6 +949,7 @@ impl Turn {
             questions: None,
             read_set: None,
             lead_in: Vec::new(),
+            lead_in_taken: false,
             echo: Echo::default(),
             said: Vec::new(),
             said_mark: 0,
@@ -799,6 +958,11 @@ impl Turn {
             lead_in_wait: None,
             reply: None,
             replied: None,
+            reply_echo: ReplyEcho::default(),
+            last_reply: None,
+            said_end: 0,
+            said_raw: String::new(),
+            flushed: String::new(),
             held_prose: Vec::new(),
             new_para: false,
             last_index: None,
@@ -809,6 +973,7 @@ impl Turn {
             skip_reply: false,
             prose: Vec::new(),
             voiced: 0,
+            keep: 0,
             gen,
             settle_gen: 0,
             settle_armed: false,
@@ -825,10 +990,35 @@ impl Turn {
     fn take_kept(&mut self) -> Vec<(String, bool)> {
         let kept = self.prose[self.voiced..]
             .iter()
-            .map(|t| (t.clone(), false))
+            .filter(|(_, read)| *read)
+            .map(|(t, _)| (t.clone(), false))
             .collect();
         self.voiced = self.prose.len();
         kept
+    }
+
+    /// The text taken since the last `turn_end`, folded.
+    fn after_end(&self) -> String {
+        match self.said.get(self.said_end..) {
+            Some(fresh) if self.ended => fresh.concat(),
+            _ => String::new(),
+        }
+    }
+
+    /// Forget the text taken but never spoken (`said_mark`).
+    fn unsay(&mut self) {
+        self.said.truncate(self.said_mark);
+        self.said_end = self.said_end.min(self.said.len());
+        self.said_raw.clear();
+        self.said_open = false;
+    }
+
+    /// A decision or `turn_end` of `t` came (`late_tool`): the latest
+    /// counts, as hook processes arrive in any order.
+    fn settle(&mut self, t: Option<f64>) {
+        if let Some(t) = t {
+            self.settled_t = Some(self.settled_t.map_or(t, |s| s.max(t)));
+        }
     }
 
     fn stale(&self, turn: Option<&str>, t: Option<f64>) -> bool {
@@ -1007,9 +1197,7 @@ impl Rules {
         let echo = std::mem::take(&mut c.echo).held.len();
         if n > 0 {
             // Never spoken: a lead-in with the same text is read.
-            let mark = c.said_mark;
-            c.said.truncate(mark);
-            c.said_open = false;
+            c.unsay();
         }
         if echo > 0 {
             self.note(
@@ -1037,6 +1225,24 @@ impl Rules {
             );
         }
         n + deltas
+    }
+
+    /// `read_mode` `final`: drop the text between tools, the held prose and
+    /// what is kept of it for a summary.
+    fn drop_chatter(&mut self, channel: &str, why: &str) {
+        self.drop_held(channel, why);
+        let c = self.turn(channel);
+        let keep = c.keep.max(c.voiced);
+        let n = c.prose.len().saturating_sub(keep);
+        c.prose.truncate(keep);
+        if n > 0 {
+            self.note(
+                Some(channel),
+                "prose",
+                format!("dropped: {n} chunk(s) kept for the summary ({why}, read_mode final)"),
+                None,
+            );
+        }
     }
 
     /// Summaries are off: the prose kept for a summary while they were on
@@ -1068,8 +1274,7 @@ impl Rules {
         self.flush_prose_upto(out, channel, n);
     }
 
-    /// Speak the first `n` chunks of the held prose: one `Speak` in whole
-    /// messages (module docs), else one per chunk.
+    /// Speak the first `n` chunks of the held prose (`speak_chunks`).
     fn flush_prose_upto(&mut self, out: &mut Vec<Action>, channel: &str, n: usize) {
         let c = self.turn(channel);
         let n = n.min(c.held_prose.len());
@@ -1081,22 +1286,28 @@ impl Rules {
             // Spoken up to here (a flush of nothing moves nothing).
             c.said_mark = c.said.len();
         }
+        self.speak_chunks(out, channel, held);
+    }
+
+    /// Speak chunks of prose, each with whether it starts a paragraph: one
+    /// `Speak` in whole messages (module docs), else one per chunk.
+    fn speak_chunks(&self, out: &mut Vec<Action>, channel: &str, held: Vec<(String, bool)>) {
         // The prose is in its spoken form already (the text rules ran in
-        // the assembler): the reader only cuts it into sentences (#294).
+        // the assembler).
         if !self.whole {
             for (text, _) in held {
-                self.speak(out, channel, format!("{SPOKEN}{text}"), false, "prose");
+                self.speak(out, channel, as_spoken(&text), false, "prose");
             }
             return;
         }
-        let mut text = String::from(SPOKEN);
+        let mut text = String::new();
         for (t, para) in held {
-            if text.len() > SPOKEN.len_utf8() {
+            if !text.is_empty() {
                 text.push_str(if para { "\n\n" } else { " " });
             }
             text.push_str(&t);
         }
-        self.speak(out, channel, text, false, "prose");
+        self.speak(out, channel, as_spoken(&text), false, "prose");
     }
 
     // -- messages ---------------------------------------------------------
@@ -1170,14 +1381,12 @@ impl Rules {
                 // First: the held text was never spoken, so the lead-in
                 // that repeats it is read in its place. So is the end of
                 // the open block the assembler holds.
-                self.drop_held(channel, "text before the question");
+                self.drop_chatter(channel, "text before the question");
                 let c = self.turn(channel);
                 c.assembler = ProseAssembler::new();
                 // Nothing after the last flush was spoken, held prose or
                 // not (the end of the block was in the assembler).
-                let mark = c.said_mark;
-                c.said.truncate(mark);
-                c.said_open = false;
+                c.unsay();
             }
             match self.unread(channel, delta) {
                 None => {
@@ -1205,10 +1414,17 @@ impl Rules {
                     // It belongs to its question: read even in a flushed
                     // reply, whose other text stays skipped (Spectra,
                     // 2026-10-26).
-                    let skip = std::mem::take(&mut self.turn(channel).skip_reply);
+                    let c = self.turn(channel);
+                    let skip = std::mem::take(&mut c.skip_reply);
+                    if skip {
+                        // The end of the skipped block it holds stays unread.
+                        c.assembler = ProseAssembler::new();
+                    }
                     let streamed = self.stream_as(channel, turn, &text, 0, true, t, true);
                     self.turn(channel).skip_reply = skip;
                     out = streamed?;
+                    let c = self.turn(channel);
+                    c.keep = c.prose.len();
                     // The whole lead-in, its parts read before included:
                     // a block that repeats it later is dropped.
                     let c = self.turn(channel);
@@ -1220,6 +1436,10 @@ impl Rules {
                     }
                 }
             }
+        }
+        if id.is_none() && !delta.trim().is_empty() {
+            // Its question comes next (a late one was asked already).
+            self.turn(channel).lead_in_taken = true;
         }
         if waiting {
             self.release_lead_in_wait(&mut out, channel);
@@ -1333,17 +1553,48 @@ impl Rules {
     }
 
     /// `read_mode` `final` at the turn end: the held prose (the text
-    /// between tools) goes and the reply is assembled in its place.
+    /// between tools) goes and the reply is assembled in its place. After a
+    /// flush, a reply other than the flushed one is a woken turn that wrote
+    /// prose only (#343): it is read in every read mode, as a new message.
     fn take_reply(&mut self, channel: &str) -> Vec<Action> {
         let final_mode = self.settings.read_mode == ReadMode::Final;
         let c = self.turn(channel);
-        let Some((reply, before)) = c.reply.take().filter(|_| final_mode) else {
+        let Some((reply, mut before)) = c.reply.take() else {
             return Vec::new();
         };
+        let folded = fold(&reply);
+        let last = c.last_reply.replace(folded.clone()).unwrap_or_default();
+        let cut = std::mem::take(&mut c.flushed);
+        let mut out = Vec::new();
         if c.skip_reply {
-            return Vec::new();
+            // The text cut by the flush is of this reply: not a late piece
+            // of the last one, nor a few letters found by chance.
+            let flushed = last == folded
+                || (!cut.is_empty()
+                    && !last.contains(&cut)
+                    && (folded.starts_with(&cut)
+                        || (cut.len() >= ECHO_MIN && folded.contains(&cut))));
+            if !c.ended || flushed {
+                return Vec::new();
+            }
+            c.skip_reply = false;
+            out.push(Action::EndBatch {
+                channel: channel.to_string(),
+            });
+        } else if !final_mode {
+            // Read as it came. But after a woken reply read here, the next
+            // one can be a text found in it, dropped as its repeat.
+            let unheard =
+                c.ended && c.replied.is_some() && c.said.len() <= c.said_end && last != folded;
+            if !unheard {
+                return Vec::new();
+            }
         }
-        self.drop_held(channel, "text between tools");
+        if c.ended {
+            // No tool ran since the last turn end: the text before a tool
+            // is that turn's.
+            before = None;
+        }
         let words = |s: &str| s.split_whitespace().count();
         let reply = match before {
             Some(b) if words(&reply) < SHORT_REPLY && words(&b) >= LONG_BEFORE => {
@@ -1363,17 +1614,35 @@ impl Rules {
             _ => reply,
         };
         let c = self.turn(channel);
-        // The reply restarts the text: the assembler and the prose kept
-        // for a summary forget the text between tools.
-        c.assembler = ProseAssembler::new();
-        c.new_para = false;
+        // Prose after the turn end was read as it came, or waits for its
+        // summary: a woken reply of prose only reads what is left of it.
+        // It goes on in the open block, else the assembler ends that one's
+        // last sentence at the next index 0.
+        let left = c
+            .ended
+            .then(|| c.said.get(c.said_end..))
+            .flatten()
+            .and_then(|fresh| left_of(&reply, fresh, &c.said_raw, c.said_open));
+        if left.is_none() {
+            // The reply restarts the text: the assembler forgets the text
+            // between tools.
+            self.drop_chatter(channel, "text between tools");
+        }
+        let c = self.turn(channel);
+        if left.is_none() {
+            c.assembler = ProseAssembler::new();
+            c.new_para = false;
+        }
         c.last_index = None;
         c.order.next = 0;
         c.order.skipped.clear();
-        c.prose.truncate(c.voiced);
         c.replied = Some(fold(&reply));
+        c.reply_echo = ReplyEcho::default();
         c.released = true;
-        let out = self.assemble(channel, vec![(reply, 0, true)]);
+        let (text, goes_on) = left.unwrap_or((reply, false));
+        // Past every index the open block can have had.
+        let index = if goes_on { u32::MAX } else { 0 };
+        out.extend(self.assemble(channel, vec![(text, index, true)]));
         let c = self.turn(channel);
         c.assembler = ProseAssembler::new();
         c.last_index = None;
@@ -1413,19 +1682,57 @@ impl Rules {
         }
         let mut out = Vec::new();
         let c = self.turn(channel);
-        if c.ended
-            && c.replied
-                .as_deref()
-                .is_some_and(|r| r.contains(fold(delta).as_str()))
-        {
-            // A block of the reply read at the turn end (read_mode final).
-            self.note(
-                Some(channel),
-                "prose",
-                "dropped: the final reply again (read_mode final)".into(),
-                Some(delta.to_string()),
-            );
-            return Ok(out);
+        // Index 0 of a block whose later deltas are known to be no repeat
+        // and wait for it (#286).
+        let awaited = index == 0
+            && !lead
+            && c.reply_echo.passing
+            && c.order.next == 0
+            && !c.order.ahead.is_empty();
+        if awaited {
+            c.reply_echo.passing = false;
+        } else if index == 0 && !lead {
+            c.reply_echo.begin();
+        }
+        if let Some(replied) = c.replied.as_deref().filter(|_| c.ended && !c.skip_reply) {
+            let echo = &mut c.reply_echo;
+            let repeat = !awaited
+                && replied.contains(&fold(delta))
+                && (lead
+                    || !echo.passing
+                        && echo
+                            .so_far(delta, index)
+                            .is_none_or(|s| replied.contains(&s)));
+            if repeat {
+                // A block of the reply read at the turn end.
+                if !lead {
+                    echo.dropped.insert(index, (delta.to_string(), is_final));
+                }
+                self.note(
+                    Some(channel),
+                    "prose",
+                    "dropped: the final reply again (read_mode final)".into(),
+                    Some(delta.to_string()),
+                );
+                return Ok(out);
+            }
+            if !lead && !echo.passing {
+                // Another reply: its first deltas are read after all.
+                echo.passing = true;
+                // Those after a missing index 0 wait for it (`begin`).
+                if index == 0 || echo.dropped.contains_key(&0) {
+                    let dropped = std::mem::take(&mut echo.dropped);
+                    if index == 0 {
+                        out.extend(self.stream_ordered(channel, delta, 0, is_final, false));
+                    }
+                    for (i, (d, fin)) in dropped {
+                        out.extend(self.stream_ordered(channel, &d, i, fin, false));
+                    }
+                    if index == 0 {
+                        return Ok(out);
+                    }
+                }
+            }
         }
         let c = self.turn(channel);
         if c.skip_reply {
@@ -1450,8 +1757,23 @@ impl Rules {
             }
             return Ok(out);
         }
-        // The block's deltas in index order (#286, `DeltaOrder`). The next
-        // block starting releases what the last one held, with a note.
+        out.extend(self.stream_ordered(channel, delta, index, is_final, lead));
+        Ok(out)
+    }
+
+    /// `stream_as` for a delta to be read: the block's deltas in index
+    /// order (#286, `DeltaOrder`). The next block starting releases what
+    /// the last one held, with a note.
+    fn stream_ordered(
+        &mut self,
+        channel: &str,
+        delta: &str,
+        index: u32,
+        is_final: bool,
+        lead: bool,
+    ) -> Vec<Action> {
+        let mut out = Vec::new();
+        let c = self.turn(channel);
         if index == 0 && c.order.next > 0 && !c.order.ahead.is_empty() {
             out.extend(self.release_gap(channel, "next block"));
         }
@@ -1461,7 +1783,7 @@ impl Rules {
             let gen = self.gen();
             let c = self.turn(channel);
             c.order.gen = gen;
-            let missing = c.order.missing();
+            let missing = c.order.missing_text();
             out.push(Action::Timer {
                 after: DELTA_GAP,
                 timer: Timer::Gap {
@@ -1472,7 +1794,7 @@ impl Rules {
             self.note(
                 Some(channel),
                 "prose",
-                format!("held: delta {index} waits for delta(s) {missing:?} (out of order, #286)"),
+                format!("held: delta {index} waits for delta(s) {missing} (out of order, #286)"),
                 None,
             );
         }
@@ -1489,7 +1811,7 @@ impl Rules {
             self.echo(channel, ready)
         };
         out.extend(self.assemble(channel, ready));
-        Ok(out)
+        out
     }
 
     /// Deltas in order through the lead-in check (`Echo`): returns those to
@@ -1568,7 +1890,7 @@ impl Rules {
     /// missing ones skipped, and assemble them.
     fn release_gap(&mut self, channel: &str, why: &str) -> Vec<Action> {
         let c = self.turn(channel);
-        let missing = c.order.missing();
+        let missing = c.order.missing_text();
         let ready = c.order.release();
         if ready.is_empty() {
             return Vec::new();
@@ -1577,7 +1899,7 @@ impl Rules {
             Some(channel),
             "prose",
             format!(
-                "released: {} delta(s) held for their order without delta(s) {missing:?} ({why}, #286)",
+                "released: {} delta(s) held for their order without delta(s) {missing} ({why}, #286)",
                 ready.len()
             ),
             None,
@@ -1628,10 +1950,16 @@ impl Rules {
                 _ => c.said.push(folded),
             }
             c.said_open = !is_final;
+            if c.ended {
+                if index == 0 {
+                    c.said_raw.clear();
+                }
+                c.said_raw.push_str(&delta);
+            }
             for ch in c.assembler.feed(&delta, index, is_final) {
                 match ch {
                     Chunk::Text(t) => {
-                        c.prose.push(t.clone());
+                        c.prose.push((t.clone(), true));
                         texts.push((t, std::mem::take(&mut c.new_para)));
                     }
                     Chunk::Code {
@@ -1639,7 +1967,7 @@ impl Rules {
                         lines,
                         end,
                     } => {
-                        c.prose.push(summary.clone());
+                        c.prose.push((summary.clone(), !skip_code));
                         if skip_code {
                             skipped.push(summary);
                         } else {
@@ -1744,6 +2072,9 @@ impl Rules {
         c.assembler = ProseAssembler::new();
         if t.is_some() {
             c.t = t;
+            // `t` tells the older tools apart from here on: a prompt right
+            // after a `turn_end` does not make its own first tool late.
+            c.settled_t = None;
         }
         if let Some(old) = c.current.take() {
             if turn != Some(old.as_str()) {
@@ -1758,12 +2089,17 @@ impl Rules {
         c.questions = None;
         c.read_set = None;
         c.lead_in.clear();
+        c.lead_in_taken = false;
         c.reply = None;
         c.replied = None;
+        c.last_reply = None;
+        c.flushed.clear();
         self.drop_held(channel, "turn_start");
         let c = self.turn(channel);
         c.said.clear();
         c.said_mark = 0;
+        c.said_end = 0;
+        c.said_raw.clear();
         c.said_open = false;
         c.asked.clear();
         let c = self.turn(channel);
@@ -1776,6 +2112,7 @@ impl Rules {
         c.order.skipped.clear();
         c.prose.clear();
         c.voiced = 0;
+        c.keep = 0;
         Self::cancel(c, gen, settle);
         Ok(vec![Action::Wipe {
             channel: channel.to_string(),
@@ -1819,10 +2156,15 @@ impl Rules {
         c.released = true;
         c.ended = true;
         c.batch_cut = false;
+        c.keep = c.prose.len();
+        c.settle(t);
         if !self.summaries() {
             self.hold_kept(channel);
         }
         self.flush_prose(&mut out, channel);
+        let c = self.turn(channel);
+        c.said_end = c.said.len();
+        c.said_raw.clear();
         if self.summaries() {
             // Not yet: the turn's last prose can arrive after this (#14).
             self.arm_settle(&mut out, channel);
@@ -1847,6 +2189,7 @@ impl Rules {
             }
             c.asked.push(key);
         }
+        self.turn(channel).settle(ask.t);
         // The lead-in before the decision (context first): deltas held for
         // their order go now (#286), and a block held as a possible repeat
         // of a lead-in is judged.
@@ -1975,15 +2318,14 @@ impl Rules {
             }
             AskKind::Plan => (decision::plan_text(&ask.text), "plan"),
         };
+        let c = self.turn(channel);
+        let lead_in = kind == "question" && std::mem::take(&mut c.lead_in_taken);
         if self.settings.read_mode == ReadMode::Final {
-            let c = self.turn(channel);
-            let lead_in = !c.lead_in.is_empty();
             match kind {
-                "plan" => {
-                    self.drop_held(channel, "text before the plan");
-                }
-                "question" if !lead_in => {
-                    self.drop_held(channel, "text before the question");
+                "plan" => self.drop_chatter(channel, "text before the plan"),
+                // The later questions of a set share the first one's.
+                "question" if !lead_in && set.is_none_or(|(i, _)| i == 0) => {
+                    self.drop_chatter(channel, "text before the question");
                 }
                 _ => {}
             }
@@ -2057,17 +2399,42 @@ impl Rules {
         out
     }
 
-    /// A tool runs: the question (if any) was answered; at verbosity
-    /// `everything` the tool is announced, after the prose held so far
-    /// (read mode `done`: the prose stays held, the tool is announced).
+    /// A tool runs: the question (if any) was answered and the prose held
+    /// so far is read (not in read mode `done` or `final`); at verbosity
+    /// `everything` the tool is announced after it.
     pub fn tool(&mut self, channel: &str, name: &str, summary: &str) -> Vec<Action> {
+        self.tool_as(channel, name, summary, false)
+    }
+
+    /// A subagent's tool runs in the main agent's session: it is only
+    /// announced. The main agent did not go on, so its question still
+    /// waits, and its held prose stays held.
+    pub fn subagent_tool(&mut self, channel: &str, name: &str, summary: &str) -> Vec<Action> {
+        self.tool_as(channel, name, summary, true)
+    }
+
+    /// Whether a tool started (`t`) before the channel's last `turn_start`,
+    /// decision or `turn_end` and only arrives now: hook processes race, and
+    /// Claude Code does not wait for a tool's. It answers nothing and starts
+    /// no turn.
+    pub fn late_tool(&self, channel: &str, t: Option<f64>) -> bool {
+        let (Some(t), Some(c)) = (t, self.turns.get(channel)) else {
+            return false;
+        };
+        c.t.is_some_and(|s| t < s) || c.settled_t.is_some_and(|s| t < s + TOOL_SLACK)
+    }
+
+    fn tool_as(&mut self, channel: &str, name: &str, summary: &str, subagent: bool) -> Vec<Action> {
         // The message before the tool is over: a block held as a possible
         // repeat of a lead-in is judged.
-        let mut out = self.release_echo(channel);
-        let c = self.turn(channel);
-        c.awaiting = false;
-        c.questions = None;
-        c.read_set = None;
+        let mut out = Vec::new();
+        if !subagent {
+            out = self.release_echo(channel);
+            let c = self.turn(channel);
+            c.awaiting = false;
+            c.questions = None;
+            c.read_set = None;
+        }
         let summary = summary.trim();
         let text = if summary.is_empty() {
             format!("Running {}.", name.trim())
@@ -2083,6 +2450,16 @@ impl Rules {
             );
             return out;
         }
+        let holds = matches!(self.settings.read_mode, ReadMode::Done | ReadMode::Final);
+        if !subagent && !holds && !self.summaries() {
+            // In whole messages the tool run is one release point; the
+            // paragraph and batch rules keep holding after it (#235).
+            if !self.whole {
+                self.turn(channel).released = true;
+            }
+            out.extend(self.release_gap(channel, "tool"));
+            self.flush_prose(&mut out, channel);
+        }
         if self.settings.verbosity != Verbosity::Everything {
             self.note(
                 Some(channel),
@@ -2094,15 +2471,6 @@ impl Rules {
                 Some(text),
             );
             return out;
-        }
-        if !matches!(self.settings.read_mode, ReadMode::Done | ReadMode::Final) {
-            // In whole messages the tool run is one release point; the
-            // paragraph and batch rules keep holding after it (#235).
-            if !self.whole {
-                self.turn(channel).released = true;
-            }
-            out.extend(self.release_gap(channel, "tool"));
-            self.flush_prose(&mut out, channel);
         }
         self.speak(&mut out, channel, text, false, "tool");
         out
@@ -2117,6 +2485,7 @@ impl Rules {
         c.awaiting = false;
         c.questions = None;
         c.read_set = None;
+        c.lead_in_taken = false;
         let (decisions, _) = self.catch_up(channel, "answered");
         self.drop_decisions(channel, decisions, "answered");
         vec![Action::Wipe {
@@ -2139,8 +2508,9 @@ impl Rules {
         let c = self.turn(channel);
         let kept = c.prose.len() - c.voiced;
         let (inflight, settling, old) = (c.inflight, c.settle_armed, c.gen);
-        let mut decisions: Vec<Decision> = std::mem::take(&mut c.pending);
-        decisions.extend(c.held.take().map(|(_, v)| v).unwrap_or_default());
+        // The held ones came first.
+        let mut decisions = c.held.take().map(|(_, v)| v).unwrap_or_default();
+        decisions.append(&mut c.pending);
         c.voiced = c.prose.len();
         Self::cancel(c, gen, settle);
         if summaries && kept > 0 {
@@ -2223,7 +2593,9 @@ impl Rules {
         if !self.tracks(channel) {
             return Vec::new();
         }
-        self.turn(channel).skip_reply = true;
+        let c = self.turn(channel);
+        c.skip_reply = true;
+        c.flushed = c.after_end();
         let (decisions, _) = self.catch_up(channel, "flush");
         self.release(channel, decisions)
     }
@@ -2241,11 +2613,14 @@ impl Rules {
         if !self.tracks(channel) || self.writing(channel) {
             return None;
         }
+        let flushed = self.turn(channel).after_end();
         let (decisions, any) = self.catch_up(channel, "flush");
         if !(any || queued) {
             return None;
         }
-        self.turn(channel).skip_reply = true;
+        let c = self.turn(channel);
+        c.skip_reply = true;
+        c.flushed = flushed;
         Some(self.release(channel, decisions))
     }
 
@@ -2452,6 +2827,15 @@ impl Rules {
         c.read_set.as_ref()?.entries.iter().flatten().min().copied()
     }
 
+    /// Where a skip of the text goes in `channel`'s set read in order: the
+    /// entry of question 1, or of the question on screen when a host
+    /// follows the set (#323), its index and the set's size.
+    pub fn read_set_entry(&self, channel: &str) -> Option<(u64, usize, usize)> {
+        let r = self.turns.get(channel)?.read_set.as_ref()?;
+        let i = if r.following { r.current } else { 0 };
+        Some((r.entries.get(i).copied().flatten()?, i, r.size))
+    }
+
     /// `channel`'s question set: the current question (0-based) and the
     /// set's size (diagnostics, tests).
     pub fn question_set(&self, channel: &str) -> Option<(usize, usize)> {
@@ -2564,9 +2948,9 @@ impl Rules {
     /// work still out lands dead.
     pub fn close(&mut self, channel: &str) {
         self.turns.remove(channel);
-        // Its turn-end slots stay watched: a worker that never answers is
-        // still served by the watchdog, so the slots behind it (any
-        // session's) move on. `apply` drops the release, as its channel
+        // Its turn-end slots stay watched until `land_dead` (or the
+        // watchdog) serves them, so the slots behind them (any session's)
+        // move on. `apply` drops the release, as its channel
         // has no turn state (or a new gen) any more.
     }
 
@@ -2639,10 +3023,17 @@ impl Rules {
                     return out;
                 }
                 let items = std::mem::take(&mut c.pending);
+                // read_mode final reads a permission on its own: only a
+                // finished reply goes before it, the text between tools
+                // waits for the turn end.
+                let keep = c.keep;
+                let alone = self.settings.read_mode == ReadMode::Final
+                    && items.iter().all(|d| d.kind == "permission");
                 if items.is_empty() {
-                    self.maybe_summarize(&mut out, channel, false, focused);
+                    self.maybe_summarize(&mut out, channel, false, None, focused);
                 } else {
-                    let digesting = self.maybe_summarize(&mut out, channel, true, focused);
+                    let upto = alone.then_some(keep);
+                    let digesting = self.maybe_summarize(&mut out, channel, !alone, upto, focused);
                     for item in items {
                         self.enqueue_or_hold(&mut out, channel, item, digesting);
                     }
@@ -2704,11 +3095,13 @@ impl Rules {
     /// Recap the channel's prose not yet voiced this turn. Short turn-end
     /// prose is spoken as it is; otherwise a summarizer job goes out.
     /// Returns true when a job went out (decisions then wait for it).
+    /// `upto`: only the first chunks of the turn's prose, the rest waits.
     fn maybe_summarize(
         &mut self,
         out: &mut Vec<Action>,
         channel: &str,
         leadin: bool,
+        upto: Option<usize>,
         focused: Option<&str>,
     ) -> bool {
         if !self.summaries() {
@@ -2720,12 +3113,25 @@ impl Rules {
             return false;
         }
         let c = self.turn(channel);
-        let chunks: Vec<String> = c.prose[c.voiced..].to_vec();
-        let text = chunks.join(" ").trim().to_string();
+        let end = upto.map_or(c.prose.len(), |n| n.clamp(c.voiced, c.prose.len()));
+        let kept = &c.prose[c.voiced..end];
+        let all: Vec<&str> = kept.iter().map(|(t, _)| t.as_str()).collect();
+        let text = all.join(" ").trim().to_string();
+        let chunks: Vec<(String, bool)> = kept
+            .iter()
+            .filter(|(_, read)| *read)
+            .map(|(t, _)| (t.clone(), false))
+            .collect();
+        let raw: Vec<&str> = chunks.iter().map(|(t, _)| t.as_str()).collect();
+        let raw = raw.join(" ");
         if text.is_empty() {
             return false;
         }
-        c.voiced = c.prose.len();
+        c.voiced = end;
+        if end == c.prose.len() {
+            // Read now, as spoken prose: a reply repeating it is not.
+            c.said_mark = c.said.len();
+        }
         let gen = c.gen;
         if self.settings.mute_level > 0 {
             // Muted (#243): no summarizer run for text nobody hears now;
@@ -2739,24 +3145,12 @@ impl Rules {
                 ),
                 None,
             );
-            if self.whole {
-                self.speak(out, channel, chunks.join(" "), false, "prose");
-            } else {
-                for chunk in chunks {
-                    self.speak(out, channel, chunk, false, "prose");
-                }
-            }
+            self.speak_chunks(out, channel, chunks);
             return false;
         }
         if text.chars().count() < SUMMARY_MIN_CHARS && !leadin {
             if focused == Some(channel) {
-                if self.whole {
-                    self.speak(out, channel, chunks.join(" "), false, "prose");
-                } else {
-                    for chunk in chunks {
-                        self.speak(out, channel, chunk, false, "prose");
-                    }
-                }
+                self.speak_chunks(out, channel, chunks);
             } else {
                 // Joins the summary sequence, so a short turn finishing
                 // after a long one does not overtake its summary (#88).
@@ -2764,9 +3158,9 @@ impl Rules {
                 let release = Release {
                     channel: channel.to_string(),
                     gen,
-                    text,
+                    text: raw,
                     leadin: false,
-                    summary: None,
+                    digest: Digest::Short,
                 };
                 self.land(out, Some(seq), release);
             }
@@ -2784,9 +3178,9 @@ impl Rules {
                 Release {
                     channel: channel.to_string(),
                     gen,
-                    text: text.clone(),
+                    text: raw.clone(),
                     leadin: false,
-                    summary: None,
+                    digest: Digest::Failed,
                 },
             );
             out.push(Action::Timer {
@@ -2799,6 +3193,7 @@ impl Rules {
             channel: channel.to_string(),
             gen,
             text,
+            raw,
             leadin,
             seq,
         }));
@@ -2842,27 +3237,46 @@ impl Rules {
         }
     }
 
-    /// The summarizer answered a job (`None`: failed, empty or SKIP).
+    /// The summarizer answered a job (`None`: SKIP, it had nothing to say).
     pub fn digest_done(&mut self, job: &Job, summary: Option<String>) -> Vec<Action> {
+        let digest = match summary {
+            Some(s) if s.trim().is_empty() => Digest::Failed,
+            Some(s) => Digest::Summary(s),
+            None => Digest::Skip,
+        };
+        self.digested(job, digest)
+    }
+
+    /// The summarizer call of a job failed: its raw text is read instead,
+    /// also a lead-in's.
+    pub fn digest_failed(&mut self, job: &Job) -> Vec<Action> {
+        self.digested(job, Digest::Failed)
+    }
+
+    fn digested(&mut self, job: &Job, digest: Digest) -> Vec<Action> {
         let mut out = Vec::new();
         let mut held = Vec::new();
         if let Some(c) = self.turns.get_mut(&job.channel) {
-            if c.held
-                .as_ref()
-                .is_some_and(|(owner, _)| *owner == job.token)
-            {
-                held = c.held.take().map(|(_, v)| v).unwrap_or_default();
-            }
+            // Nothing of this turn is out any more: a decision held behind a
+            // newer job that finished first goes too.
+            let mut last = false;
             if c.gen == job.gen {
                 c.inflight = c.inflight.saturating_sub(1);
+                last = c.inflight == 0;
+            }
+            if c.held
+                .as_ref()
+                .is_some_and(|(owner, _)| last || *owner == job.token)
+            {
+                held = c.held.take().map(|(_, v)| v).unwrap_or_default();
             }
         }
         let release = Release {
             channel: job.channel.clone(),
             gen: job.gen,
-            text: job.text.clone(),
+            text: job.raw.clone(),
             leadin: job.leadin,
-            summary,
+            digest,
         };
         self.land(&mut out, job.seq, release);
         for d in held {
@@ -2897,32 +3311,61 @@ impl Rules {
         }
     }
 
+    /// Serve the slots of the summaries that were cancelled (a new turn, an
+    /// answer, a flush, a stop, a close): their late answers would be
+    /// dropped, so the ones behind them wait for nothing. The driver calls
+    /// it once everything a message cancels is cancelled.
+    pub fn land_dead(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        let mut dead: Vec<u64> = self
+            .watched
+            .iter()
+            .filter(|(_, r)| self.turns.get(&r.channel).map(|c| c.gen) != Some(r.gen))
+            .map(|(seq, _)| *seq)
+            .collect();
+        dead.sort_unstable();
+        for seq in dead {
+            if let Some(release) = self.watched.remove(&seq) {
+                self.land(&mut out, Some(seq), release);
+            }
+        }
+        out
+    }
+
     /// Speak a released summary: dropped if its channel moved on since
-    /// dispatch; an empty summary falls back to the raw text (a turn's last
-    /// message is always read), except for a lead-in, which is dropped.
+    /// dispatch. Without one the raw text is read (a turn's last message is
+    /// always read), after the `summary_failed` chime when the call failed;
+    /// only a lead-in the model had nothing to say about is dropped.
     fn apply(&mut self, out: &mut Vec<Action>, r: Release) {
         if self.turns.get(&r.channel).map(|c| c.gen) != Some(r.gen) {
             self.note(
                 Some(&r.channel),
                 "summary",
                 "dropped: the session moved on (a new turn, an answer or a stop)".into(),
-                r.summary.or(Some(r.text)),
+                Some(match r.digest {
+                    Digest::Summary(s) => s,
+                    _ => r.text,
+                }),
             );
             return;
         }
-        match r.summary.filter(|s| !s.trim().is_empty()) {
-            Some(s) => {
-                let text = normalize_for_speech(&s);
+        match r.digest {
+            Digest::Summary(s) => {
+                let text = as_spoken(&normalize_for_speech(&s));
                 self.say(out, &r.channel, text, false, true, "summary");
             }
-            None if r.leadin => self.note(
+            Digest::Skip if r.leadin => self.note(
                 Some(&r.channel),
                 "summary",
-                "lead-in dropped: the summarizer gave nothing".into(),
+                "lead-in dropped: the summarizer had nothing to say".into(),
                 None,
             ),
-            None if r.text.trim().is_empty() => self.earcon(out, Earcon::SummaryFailed),
-            None => self.say(out, &r.channel, r.text, false, true, "prose"),
+            digest => {
+                if digest == Digest::Failed {
+                    self.earcon(out, Earcon::SummaryFailed);
+                }
+                self.say(out, &r.channel, as_spoken(&r.text), false, true, "prose");
+            }
         }
     }
 

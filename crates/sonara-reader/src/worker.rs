@@ -8,7 +8,8 @@ use crate::{Error, Event, Result};
 use sonara_audio::{AudioEvent, Output, PcmChunk};
 use sonara_core::code_speech::{self, CodeKind};
 use sonara_core::reader::{
-    Chunking, Control, Effect, Event as CoreEvent, ItemId, ItemPhase, QueueMode, Reader, State,
+    split_chunks, Chunking, Control, Effect, Event as CoreEvent, ItemId, ItemPhase, QueueMode,
+    Reader, State,
 };
 use sonara_engine::{Engine, EngineStatus, InputLimit, Readiness, Registry, SendMode};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -19,8 +20,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// How often the audio forwarder looks for shutdown while the output is
-/// quiet.
-const FORWARD_POLL: Duration = Duration::from_millis(50);
+/// quiet. Nobody waits for it (`spawn`), so it may be slow.
+const FORWARD_POLL: Duration = Duration::from_millis(500);
 /// How often the worker reads the engine's status (a model download moves
 /// on its own).
 const STATUS_POLL: Duration = Duration::from_millis(250);
@@ -34,6 +35,7 @@ pub(crate) enum Msg {
         voice: Option<crate::ItemVoice>,
         reply: Sender<ItemId>,
     },
+    Prepare(Option<String>),
     Control(Control, Sender<()>),
     Set {
         key: Key,
@@ -91,13 +93,13 @@ pub(crate) fn spawn(start: Start, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<
     })
     .map_err(|e| Error::Start(e.to_string()))?;
     let stop = Arc::new(AtomicBool::new(false));
-    let forwarder = {
+    {
         let (stop, events) = (stop.clone(), start.events);
         thread::Builder::new()
             .name("sonara-audio-events".into())
             .spawn(move || forward(events, tx, &stop))
-            .map_err(|e| Error::Start(e.to_string()))?
-    };
+            .map_err(|e| Error::Start(e.to_string()))?;
+    }
     let mut l = Loop {
         reader: Reader::new(),
         registry: start.registry,
@@ -120,6 +122,10 @@ pub(crate) fn spawn(start: Start, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<
         code: CodeReading::default(),
         pause_after: HashSet::new(),
         item_voices: HashMap::new(),
+        next_text: None,
+        prepared: None,
+        next_prepared: u64::MAX,
+        adopted: HashMap::new(),
     };
     thread::Builder::new()
         .name("sonara-reader".into())
@@ -139,8 +145,9 @@ pub(crate) fn spawn(start: Start, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<
                 l.check_status();
             }
             l.close();
+            // The forwarder ends by itself within `FORWARD_POLL`: waiting
+            // for it here would hold up every shutdown.
             stop.store(true, Ordering::SeqCst);
-            let _ = forwarder.join();
         })
         .map_err(|e| Error::Start(e.to_string()))
 }
@@ -175,6 +182,34 @@ struct Waiting {
     gen: u64,
     /// A `PauseOutput` arrived meanwhile: load it on `ResumeOutput`.
     paused: bool,
+}
+
+/// A chunk synthesized ahead of its item (`ReaderHandle::prepare`), kept in
+/// `Loop::audio` under an id of its own.
+struct Prepared {
+    id: ItemId,
+    sound: Sound,
+}
+
+/// Everything that decides how a chunk sounds.
+#[derive(Clone)]
+struct Sound {
+    words: String,
+    voice: String,
+    rate: u32,
+    engine: Arc<dyn Engine>,
+    /// The silence after a code line, in milliseconds.
+    pause_ms: Option<u32>,
+}
+
+impl PartialEq for Sound {
+    fn eq(&self, o: &Sound) -> bool {
+        self.words == o.words
+            && self.voice == o.voice
+            && self.rate == o.rate
+            && self.pause_ms == o.pause_ms
+            && Arc::ptr_eq(&self.engine, &o.engine)
+    }
 }
 
 struct Loop {
@@ -218,6 +253,14 @@ struct Loop {
     pause_after: HashSet<(ItemId, usize)>,
     /// The items read in a voice of their own (`speak_as`), until they end.
     item_voices: HashMap<ItemId, (Arc<dyn Engine>, String)>,
+    /// The text to prepare, until it is spoken (`prepare_next`).
+    next_text: Option<String>,
+    prepared: Option<Prepared>,
+    /// The next prepared chunk's id, counting down (items count up).
+    next_prepared: u64,
+    /// Prepared chunks taken over while they were made: where their audio
+    /// goes.
+    adopted: HashMap<ItemId, (ItemId, usize)>,
 }
 
 impl Loop {
@@ -286,6 +329,14 @@ impl Loop {
 
     /// Handle one message; false ends the loop.
     fn handle(&mut self, msg: Msg) -> bool {
+        let go_on = self.dispatch(msg);
+        if go_on {
+            self.prepare_next();
+        }
+        go_on
+    }
+
+    fn dispatch(&mut self, msg: Msg) -> bool {
         match msg {
             Msg::Speak {
                 text,
@@ -301,11 +352,28 @@ impl Loop {
                     self.item_voices.insert(id, pick);
                 }
                 self.run(fx);
+                if self.next_text.as_ref() == Some(&text) {
+                    // Its audio was taken over, or did not fit.
+                    self.next_text = None;
+                    self.drop_prepared();
+                }
                 let _ = reply.send(id);
+            }
+            Msg::Prepare(text) => {
+                if text != self.next_text {
+                    self.drop_prepared();
+                    self.next_text = text;
+                }
             }
             Msg::Control(c, reply) => {
                 let fx = self.reader.control(c);
                 self.run(fx);
+                // A stop or skip that leaves nothing to read: the text to
+                // prepare may be dropped with it, so it is not started now
+                // (what is made already stays).
+                if self.prepared.is_none() && self.reader.state().now_playing.is_none() {
+                    self.next_text = None;
+                }
                 let _ = reply.send(());
             }
             Msg::Set { key, value, reply } => {
@@ -370,6 +438,102 @@ impl Loop {
         self.subscribers.clear();
     }
 
+    /// How a chunk of `item` sounds now. Code (#295): slower, a pause after
+    /// each line, the step hint after a block's announcement.
+    fn sound(&self, item: Option<ItemId>, text: &str) -> Sound {
+        let state = self.reader.state();
+        let kind = code_speech::kind(text);
+        let mut words = code_speech::unmarked(text).to_string();
+        let mut rate = state.rate;
+        if kind != CodeKind::Prose {
+            rate = (state.rate * u32::from(self.code.speed) / 100).max(1);
+        }
+        let pause_ms = self.code.pause_ms;
+        if kind == CodeKind::Start && self.code.step {
+            words.push_str(&format!(" Use {} for the next line.", self.code.next_key));
+        }
+        let (engine, voice) = match item.and_then(|i| self.item_voices.get(&i)) {
+            Some((e, v)) => (e.clone(), v.clone()),
+            None => (self.engine.clone(), state.voice.unwrap_or_default()),
+        };
+        Sound {
+            words,
+            voice,
+            rate,
+            engine,
+            pause_ms: (kind == CodeKind::Line && pause_ms > 0).then_some(pause_ms),
+        }
+    }
+
+    fn synthesize(&mut self, item: ItemId, chunk: usize, s: Sound) {
+        self.audio.insert((item, chunk), Slot::Pending);
+        if s.pause_ms.is_some() {
+            self.pause_after.insert((item, chunk));
+        }
+        self.synth.push_job(Job {
+            item,
+            chunk,
+            text: s.words,
+            voice: s.voice,
+            rate: s.rate,
+            engine: s.engine,
+        });
+    }
+
+    /// Synthesize the start of `next_text` (`ReaderHandle::prepare`) once it
+    /// is within the lookahead, as if it was queued: it must not take the
+    /// engine before the chunks of the item being read.
+    fn prepare_next(&mut self) {
+        let Some(text) = self.next_text.as_ref().filter(|_| self.prepared.is_none()) else {
+            return;
+        };
+        let s = self.reader.state();
+        let before = s.now_playing.map_or(0, |n| n.chunks - 1 - n.chunk);
+        if s.queued > 0 || before >= self.reader.lookahead() {
+            return;
+        }
+        let first = match self.reader.chunking() {
+            Chunking::Sentences => split_chunks(text).into_iter().next(),
+            Chunking::Message { .. } => None,
+        };
+        let Some(first) = first else {
+            return;
+        };
+        let sound = self.sound(None, &first);
+        let id = ItemId(self.next_prepared);
+        self.next_prepared -= 1;
+        self.synthesize(id, 0, sound.clone());
+        self.prepared = Some(Prepared { id, sound });
+    }
+
+    fn drop_prepared(&mut self) {
+        if let Some(p) = self.prepared.take() {
+            self.audio.remove(&(p.id, 0));
+            self.pause_after.remove(&(p.id, 0));
+            self.synth.drop_item(p.id);
+        }
+    }
+
+    /// Give the prepared audio to a chunk that sounds the same. False when
+    /// there is none.
+    fn adopt(&mut self, item: ItemId, chunk: usize, sound: &Sound) -> bool {
+        let Some(p) = self.prepared.take_if(|p| p.sound == *sound) else {
+            return false;
+        };
+        let Some(slot) = self.audio.remove(&(p.id, 0)) else {
+            return false;
+        };
+        if self.pause_after.remove(&(p.id, 0)) {
+            self.pause_after.insert((item, chunk));
+        }
+        if !matches!(slot, Slot::Ready(_)) {
+            self.synth.readdress(p.id, item, chunk);
+            self.adopted.insert(p.id, (item, chunk));
+        }
+        self.audio.insert((item, chunk), slot);
+        true
+    }
+
     /// The engine and voice id of `v`, when the registry offers them.
     fn item_voice(&self, v: &crate::ItemVoice) -> Option<(Arc<dyn Engine>, String)> {
         let engine = self.registry.get(&v.engine).ok()?;
@@ -416,6 +580,7 @@ impl Loop {
                 // voice kept.
                 let same_id = engine.id() == self.engine.id();
                 self.engine = engine;
+                self.drop_prepared();
                 self.not_ready = None;
                 self.warm_error = None;
                 let mut fx = self.reader.set_lookahead(self.engine.lookahead());
@@ -457,6 +622,7 @@ impl Loop {
     /// A piece of a chunk still being made (#235): kept, and played at once
     /// when the reader waits for that chunk (appended when it plays).
     fn part(&mut self, item: ItemId, chunk: usize, pcm: PcmChunk) {
+        let (item, chunk) = self.adopted.get(&item).copied().unwrap_or((item, chunk));
         match self.audio.get_mut(&(item, chunk)) {
             Some(Slot::Pending) => {
                 self.audio
@@ -484,6 +650,25 @@ impl Loop {
     fn synthesized(&mut self, done: Done) {
         let (item, chunk, result) = match done {
             Done::Part { item, chunk, pcm } => return self.part(item, chunk, pcm),
+            Done::Cut { item, chunk, error } => {
+                if self.prepared.as_ref().is_some_and(|p| p.id == item) {
+                    // Made ahead only: its item makes it again, in full.
+                    self.next_text = None;
+                    self.drop_prepared();
+                    return;
+                }
+                let (item, chunk) = self.adopted.get(&item).copied().unwrap_or((item, chunk));
+                // Nothing to tell once the item ended.
+                if self.audio.contains_key(&(item, chunk)) {
+                    self.broadcast(Event::Log {
+                        message: format!(
+                            "synthesis broke off for item {} chunk {chunk}: {error}",
+                            item.0
+                        ),
+                    });
+                }
+                return;
+            }
             Done::Chunk {
                 item,
                 chunk,
@@ -495,6 +680,13 @@ impl Loop {
                     self.not_ready = None;
                     self.warm_error = None;
                 }
+                if result.is_err() && self.prepared.as_ref().is_some_and(|p| p.id == item) {
+                    // Made ahead only: its item tries again and tells.
+                    self.next_text = None;
+                    self.drop_prepared();
+                    return;
+                }
+                let (item, chunk) = self.adopted.remove(&item).unwrap_or((item, chunk));
                 (item, chunk, result)
             }
             Done::WarmFailed {
@@ -685,34 +877,10 @@ impl Loop {
     fn apply(&mut self, f: Effect) {
         match f {
             Effect::Synthesize { item, chunk, text } => {
-                let state = self.reader.state();
-                self.audio.insert((item, chunk), Slot::Pending);
-                // Code (#295): slower, a pause after each line, the step
-                // hint after a block's announcement.
-                let kind = code_speech::kind(&text);
-                let mut words = code_speech::unmarked(&text).to_string();
-                let mut rate = state.rate;
-                if kind != CodeKind::Prose {
-                    rate = (state.rate * u32::from(self.code.speed) / 100).max(1);
+                let sound = self.sound(Some(item), &text);
+                if !self.adopt(item, chunk, &sound) {
+                    self.synthesize(item, chunk, sound);
                 }
-                if kind == CodeKind::Line && self.code.pause_ms > 0 {
-                    self.pause_after.insert((item, chunk));
-                }
-                if kind == CodeKind::Start && self.code.step {
-                    words.push_str(&format!(" Use {} for the next line.", self.code.next_key));
-                }
-                let (engine, voice) = match self.item_voices.get(&item) {
-                    Some((e, v)) => (e.clone(), v.clone()),
-                    None => (self.engine.clone(), state.voice.unwrap_or_default()),
-                };
-                self.synth.push_job(Job {
-                    item,
-                    chunk,
-                    text: words,
-                    voice,
-                    rate,
-                    engine,
-                });
             }
             Effect::PlayChunk { item, chunk, gen } => {
                 self.waiting = None;
@@ -766,6 +934,7 @@ impl Loop {
                         self.audio.retain(|(item, _), _| item != item_id);
                         self.pause_after.retain(|(item, _)| item != item_id);
                         self.item_voices.remove(item_id);
+                        self.adopted.retain(|_, (item, _)| item != item_id);
                         self.synth.drop_item(*item_id);
                     }
                 }

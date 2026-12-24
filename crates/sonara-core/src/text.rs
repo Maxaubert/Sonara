@@ -29,7 +29,7 @@ static TABLE_SEP: LazyLock<Regex> = LazyLock::new(|| {
 static LIST_ORDINAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^([\s\x1C-\x1F]*)(\d{1,3})\.([\s\x1C-\x1F]+)").unwrap());
 static LIST_ITEM_END: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^([\s\x1C-\x1F]*\d{1,3}: .*[^\s\x1C-\x1F.!?:;])[ \t]*\n").unwrap()
+    Regex::new(r"(?m)^([\s\x1C-\x1F]*\d{1,3}: .*[^\s\x1C-\x1F.!?:;。！？])[ \t]*\n").unwrap()
 });
 static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\s\x1C-\x1F]+").unwrap());
 static WORD_RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_]+").unwrap());

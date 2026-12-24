@@ -237,6 +237,10 @@ fn add_rules() {
         .unwrap_err()
         .message
         .contains("MY_API_KEY"));
+    env["key_ref"] = json!("env:pasted0123");
+    let e2 = e.add(&env, Some("sk-x"), false).unwrap_err();
+    assert_eq!(e2.code, Code::BadRequest);
+    assert!(!e2.message.contains("pasted0123"), "{}", e2.message);
     let mut none = local.clone();
     none["id"] = json!("n1");
     none["key_ref"] = json!("none");
@@ -523,4 +527,247 @@ fn notice_lines_follow_the_spec() {
     );
     let r = Notice { reason: None, ..n };
     assert_eq!(notice_line(&r), "engine openai recovered");
+}
+
+fn local(id: &str) -> Value {
+    json!({"id": id, "kind": "openai-compatible",
+        "url": "http://127.0.0.1:9/v1", "options": {"preset": "kokoro-fastapi"}})
+}
+
+fn cloud(id: &str) -> Value {
+    json!({"id": id, "kind": "openai-compatible", "url": "https://tts.example.com/v1"})
+}
+
+fn utf16(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xff, 0xfe];
+    for u in text.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes
+}
+
+fn write_engines(h: &Path, engines: &[Value]) {
+    std::fs::write(
+        h.join(FILE),
+        json!({"format": FORMAT, "engines": engines}).to_string(),
+    )
+    .unwrap();
+}
+
+fn ids_in_file(h: &Path) -> Vec<String> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(h.join(FILE)).unwrap()).unwrap();
+    v["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// Make the next save of engines.json fail (its temp file is a folder).
+fn block_saves(h: &Path) {
+    std::fs::create_dir_all(h.join(format!("{FILE}.tmp"))).unwrap();
+}
+
+/// Saved as UTF-16 (Windows PowerShell 5): not text, but not missing.
+#[test]
+fn a_file_that_cannot_be_read_as_text_is_copied_and_never_overwritten() {
+    let h = home();
+    let original = utf16(&json!({"format": 2, "engines": [local("mine")]}).to_string());
+    std::fs::write(h.join(FILE), &original).unwrap();
+    let (e, problems) = Engines::load(setup(&h, Arc::new(MemoryStore::new())));
+    assert!(e.ids().is_empty());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("engines.json.bad"), "{problems:?}");
+    assert_eq!(std::fs::read(h.join("engines.json.bad")).unwrap(), original);
+    let err = e.add(&local("b"), None, false).unwrap_err();
+    assert!(err.message.contains("cannot read"), "{}", err.message);
+    assert_eq!(std::fs::read(h.join(FILE)).unwrap(), original);
+    // Readable again: the user's engines are taken in before the save.
+    write_engines(&h, &[local("mine")]);
+    e.add(&local("b"), None, false).unwrap();
+    assert_eq!(ids_in_file(&h), vec!["mine", "b"]);
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn a_reload_of_a_file_that_cannot_be_read_changes_nothing() {
+    let h = home();
+    let (e, _) = Engines::load(setup(&h, Arc::new(MemoryStore::new())));
+    let reg = registry();
+    e.attach(reg.clone());
+    e.add(&local("a"), None, false).unwrap();
+    std::fs::write(h.join(FILE), utf16("{}")).unwrap();
+    assert_eq!(e.reload().unwrap_err().code, Code::BadRequest);
+    assert_eq!(e.ids(), vec!["a"]);
+    assert!(reg.get("a").is_ok(), "still registered");
+    assert!(e.remove("a", true).is_err());
+    assert_eq!(std::fs::read(h.join(FILE)).unwrap(), utf16("{}"));
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn json_that_is_not_an_engines_file_is_kept_aside_and_refused_by_a_reload() {
+    for text in [
+        json!([local("mine")]).to_string(),
+        json!({"engines": {"mine": local("mine")}}).to_string(),
+    ] {
+        let h = home();
+        std::fs::write(h.join(FILE), &text).unwrap();
+        let (e, problems) = Engines::load(setup(&h, Arc::new(MemoryStore::new())));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(std::fs::read_to_string(h.join(FILE)).unwrap(), text);
+        assert_eq!(
+            std::fs::read_to_string(h.join("engines.json.bad")).unwrap(),
+            text
+        );
+        write_engines(&h, &[local("a")]);
+        e.reload().unwrap();
+        std::fs::write(h.join(FILE), &text).unwrap();
+        assert_eq!(e.reload().unwrap_err().code, Code::BadRequest);
+        assert_eq!(e.ids(), vec!["a"]);
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}
+
+#[test]
+fn a_reload_with_a_mistyped_url_keeps_the_key() {
+    let h = home();
+    let store = Arc::new(MemoryStore::new());
+    let (e, _) = Engines::load(setup(&h, store.clone()));
+    e.add(&cloud("c"), Some("sk-c"), false).unwrap();
+    let good = std::fs::read_to_string(h.join(FILE)).unwrap();
+    std::fs::write(h.join(FILE), good.replace("https://", "https//")).unwrap();
+    e.reload().unwrap();
+    assert!(e.get("c").is_none(), "not usable meanwhile");
+    assert!(store.get("c").unwrap().is_some(), "the key is kept");
+    std::fs::write(h.join(FILE), &good).unwrap();
+    e.reload().unwrap();
+    assert!(e.get("c").unwrap().key_present());
+    // Another valid address still drops it.
+    std::fs::write(h.join(FILE), good.replace("tts.example", "b.example")).unwrap();
+    e.reload().unwrap();
+    assert!(store.get("c").unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn entries_over_the_limit_or_without_a_unique_id_survive_a_save() {
+    let h = home();
+    let mut all: Vec<Value> = (0..MAX_PROFILES).map(|i| local(&format!("p{i}"))).collect();
+    all.push(local("extra"));
+    write_engines(&h, &all);
+    let (e, problems) = Engines::load(setup(&h, Arc::new(MemoryStore::new())));
+    assert_eq!(e.ids().len(), MAX_PROFILES);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("'extra'"), "{problems:?}");
+    e.remove("p0", true).unwrap();
+    let ids = ids_in_file(&h);
+    assert_eq!(ids.len(), MAX_PROFILES);
+    assert_eq!(ids.last().unwrap(), "extra");
+
+    let mut twin = local("a");
+    twin["label"] = json!("The second a");
+    let mut unnamed = local("");
+    unnamed.as_object_mut().unwrap().remove("id");
+    write_engines(&h, &[local("a"), twin, unnamed, local("b")]);
+    let (e, _) = Engines::load(setup(&h, Arc::new(MemoryStore::new())));
+    assert_eq!(e.ids(), vec!["a", "b"]);
+    e.remove("b", true).unwrap();
+    assert!(std::fs::read_to_string(h.join(FILE))
+        .unwrap()
+        .contains("The second a"));
+    assert_eq!(ids_in_file(&h), vec!["a", "a", ""]);
+    // Removing an engine removes its duplicates: it does not come back at
+    // the next start.
+    e.remove("a", true).unwrap();
+    assert_eq!(ids_in_file(&h), vec![""]);
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn a_failed_save_leaves_the_engines_and_their_keys_as_they_were() {
+    let h = home();
+    let store = Arc::new(MemoryStore::new());
+    let (e, _) = Engines::load(setup(&h, store.clone()));
+    let reg = registry();
+    e.attach(reg.clone());
+    e.add(&cloud("c"), Some("sk-c"), false).unwrap();
+    block_saves(&h);
+    assert!(e.add(&cloud("new"), Some("sk-new"), false).is_err());
+    assert_eq!(e.ids(), vec!["c"]);
+    assert!(reg.get("new").is_err());
+    assert!(store.get("new").unwrap().is_none());
+    let mut moved = cloud("c");
+    moved["url"] = json!("https://b.example.com/v1");
+    assert!(e.add(&moved, None, true).is_err());
+    assert!(e.get("c").unwrap().key_present(), "the replace never was");
+    assert!(e.remove("c", true).is_err());
+    assert_eq!(e.ids(), vec!["c"]);
+    assert!(reg.get("c").is_ok());
+    assert!(e.get("c").unwrap().key_present());
+    // Writable again, the same requests work.
+    std::fs::remove_dir(h.join(format!("{FILE}.tmp"))).unwrap();
+    assert!(!e.add(&cloud("new"), Some("sk-new"), false).unwrap());
+    e.remove("c", true).unwrap();
+    assert!(store.get("c").unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn a_key_that_cannot_be_stored_leaves_no_new_engine() {
+    let h = home();
+    let store = Arc::new(MemoryStore::new());
+    let (e, _) = Engines::load(setup(&h, store.clone()));
+    e.add(&local("a"), None, false).unwrap();
+    // Within the limit of a key, but its address does not fit the store.
+    let mut p = cloud("new");
+    let host = vec!["a".repeat(60); 5].join(".");
+    p["url"] = json!(format!("https://{host}/v1"));
+    let err = e.add(&p, Some("sk-new"), false).unwrap_err();
+    assert!(err.message.contains("cannot store"), "{}", err.message);
+    assert_eq!(e.ids(), vec!["a"]);
+    assert_eq!(ids_in_file(&h), vec!["a"]);
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn a_key_is_stored_without_the_white_space_around_it() {
+    let h = home();
+    let store = Arc::new(MemoryStore::new());
+    let (e, _) = Engines::load(setup(&h, store.clone()));
+    e.add(&cloud("c"), Some("sk-one\r\n"), false).unwrap();
+    assert_eq!(store.get("c").unwrap().unwrap().expose(), "sk-one");
+    e.set_key("c", Some(" sk-two\n")).unwrap();
+    assert_eq!(store.get("c").unwrap().unwrap().expose(), "sk-two");
+    assert!(e.set_key("c", Some(" \n")).is_err());
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// The skipped twin stays in the file, so its address must not count.
+#[test]
+fn a_reload_keeps_the_key_of_an_engine_with_a_duplicate_at_another_address() {
+    let h = home();
+    let store = Arc::new(MemoryStore::new());
+    let (e, _) = Engines::load(setup(&h, store.clone()));
+    e.add(&cloud("c"), Some("sk-c"), false).unwrap();
+    let mut twin = cloud("c");
+    twin["url"] = json!("https://b.example.com/v1");
+    write_engines(&h, &[cloud("c"), twin]);
+    e.reload().unwrap();
+    assert!(store.get("c").unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// Windows PowerShell 5 `-Encoding UTF8` writes a byte order mark.
+#[test]
+fn a_file_with_a_byte_order_mark_is_read() {
+    let h = home();
+    let text = json!({"format": FORMAT, "engines": [local("mine")]}).to_string();
+    std::fs::write(h.join(FILE), format!("\u{feff}{text}")).unwrap();
+    let (e, problems) = Engines::load(setup(&h, Arc::new(MemoryStore::new())));
+    assert!(problems.is_empty(), "{problems:?}");
+    e.add(&local("b"), None, false).unwrap();
+    assert_eq!(ids_in_file(&h), vec!["mine", "b"]);
+    let _ = std::fs::remove_dir_all(&h);
 }

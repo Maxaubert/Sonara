@@ -11,20 +11,23 @@ const LEXICON_ORDS: &[u32] = &[
 ];
 const US_TAUS: &str = "AIOWYiuæɑəɛɪɹʊʌ";
 
-fn get_add_symbols() -> HashMap<&'static str, &'static str> {
-    let mut m = HashMap::new();
-    m.insert(".", "dot");
-    m.insert("/", "slash");
-    m
+/// The word for a symbol the tagger calls "ADD" (part of an address).
+fn add_symbol(word: &str) -> Option<&'static str> {
+    match word {
+        "." => Some("dot"),
+        "/" => Some("slash"),
+        _ => None,
+    }
 }
 
-fn get_symbols() -> HashMap<&'static str, &'static str> {
-    let mut m = HashMap::new();
-    m.insert("%", "percent");
-    m.insert("&", "and");
-    m.insert("+", "plus");
-    m.insert("@", "at");
-    m
+fn symbol(word: &str) -> Option<&'static str> {
+    match word {
+        "%" => Some("percent"),
+        "&" => Some("and"),
+        "+" => Some("plus"),
+        "@" => Some("at"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -445,25 +448,13 @@ impl Lexicon {
             base.to_string() + "e"
         } else if lower.len() > 5 {
             // Python regex: r'([bcdgklmnprstvxz])\1ing$|cking$'
-            let cut = base.char_indices().last().map_or(0, |(i, _)| i);
+            let (cut, last) = base.char_indices().last()?;
             let stem_candidate = &base[..cut];
-            if self.is_known(stem_candidate, tag) {
-                // Check for doubled consonants or 'ck'
-                let chars: Vec<char> = stem_candidate.chars().collect();
-                if chars.len() >= 2 {
-                    let last = chars[chars.len() - 1];
-                    let second_last = chars[chars.len() - 2];
-                    if (last == second_last && "bcdgklmnprstvxz".contains(last))
-                        || (last == 'k' && second_last == 'c')
-                    {
-                        return Some((
-                            self.append_ing(stem_candidate)?,
-                            self.lookup(stem_candidate, tag, stress, ctx)?.1,
-                        ));
-                    }
-                }
+            let doubled = stem_candidate.ends_with(last) && "bcdgklmnprstvxz".contains(last);
+            if !(doubled || base.ends_with("ck")) || !self.is_known(stem_candidate, tag) {
+                return None;
             }
-            return None;
+            stem_candidate.to_string()
         } else {
             return None;
         };
@@ -479,13 +470,11 @@ impl Lexicon {
         stress: Option<f64>,
         ctx: Option<&TokenContext>,
     ) -> Option<(String, i32)> {
-        let add_symbols = get_add_symbols();
-        let symbols = get_symbols();
-
-        if tag == "ADD" && add_symbols.contains_key(word) {
-            return self.lookup(add_symbols[word], "NN", Some(-0.5), ctx);
-        } else if symbols.contains_key(word) {
-            return self.lookup(symbols[word], "NN", None, ctx);
+        let address = if tag == "ADD" { add_symbol(word) } else { None };
+        if let Some(name) = address {
+            return self.lookup(name, "NN", Some(-0.5), ctx);
+        } else if let Some(name) = symbol(word) {
+            return self.lookup(name, "NN", None, ctx);
         } else if word.contains('.') && word.replace('.', "").chars().all(|c| c.is_alphabetic()) {
             let max_len = word.split('.').map(|s| s.len()).max().unwrap_or(0);
             if max_len < 3 {
@@ -574,9 +563,7 @@ impl Lexicon {
     }
 
     pub fn is_known(&self, word: &str, _tag: &str) -> bool {
-        let symbols = get_symbols();
-
-        if self.has(word) || symbols.contains_key(word) {
+        if self.has(word) || symbol(word).is_some() {
             return true;
         }
 

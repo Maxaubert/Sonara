@@ -23,7 +23,7 @@ impl Server {
                 return Err(Failure::new(Code::Auth, "wrong or missing token"));
             }
         }
-        if opt_bool(m, "takeover")? {
+        if opt_bool(m, "takeover", false)? {
             let mut retiring = self.retiring.lock().unwrap_or_else(|p| p.into_inner());
             if !*retiring && !self.is_idle() {
                 return Err(Failure::new(
@@ -79,7 +79,7 @@ impl Server {
                 self.enable(e)?;
             }
         }
-        let keep_alive = opt_bool(m, "keep_alive")?;
+        let keep_alive = opt_bool(m, "keep_alive", false)?;
         if keep_alive {
             self.lifetime.set_keep_alive();
         }
@@ -112,7 +112,7 @@ impl Server {
             Some("replace") => Some(QueueMode::Replace),
             Some(other) => return Err(bad(format!("unknown mode '{other}'"))),
         };
-        let interrupt = opt_bool(m, "interrupt")?;
+        let interrupt = opt_bool(m, "interrupt", false)?;
         let label = opt_str(m, "label")?.map(str::to_string);
         // Without the extension, `channel` is an unknown field (ignored).
         if let Some(ch) = self.channels.get() {
@@ -150,11 +150,15 @@ impl Server {
     pub(super) fn control_now(&self, m: &Map<String, Value>, action: &str) -> Handled {
         if let Some(ch) = self.channels.get() {
             if action == "flush" {
-                return self.flush(ch, m);
+                return self.flush(m);
             }
             if action == "back" {
                 let _admitted = self.admit()?;
-                return channels_ext::back(ch, self.agent.get());
+                // Channels are enabled, so there is always a `Back`.
+                return match self.controls().back()? {
+                    Some(done) => channels_ext::back(&done),
+                    None => Ok((Map::new(), After::Nothing)),
+                };
             }
             if let Some(step) = agent_ext::question_step(action) {
                 let a = self.agent.get().ok_or_else(|| {
@@ -172,23 +176,12 @@ impl Server {
                 None => return Err(bad(format!("unknown action '{action}'"))),
             };
             let _admitted = self.admit()?;
-            // With the agent on, a stop without a channel also drops the
-            // summaries cooking and the held decisions.
-            if let (Some(a), Some(Control::Stop), None) =
-                (self.agent.get(), c, opt_str(m, "channel")?)
-            {
-                a.stop().map_err(agent_ext::failure)?;
-                return Ok((Map::new(), After::Nothing));
+            match (c, opt_str(m, "channel")?) {
+                (Some(Control::Stop), None) => self.controls().stop()?,
+                (Some(Control::Restart), None) => drop(self.controls().restart()?),
+                _ => return channels_ext::control(ch, c, m),
             }
-            // With the agent on, a restart without a channel reads a
-            // message with a question set again from the top (#283).
-            if let (Some(a), Some(Control::Restart), None) =
-                (self.agent.get(), c, opt_str(m, "channel")?)
-            {
-                a.restart().map_err(agent_ext::failure)?;
-                return Ok((Map::new(), After::Nothing));
-            }
-            return channels_ext::control(ch, c, m);
+            return Ok((Map::new(), After::Nothing));
         }
         let c = match parse_control(action) {
             Some(c) => c,
@@ -440,7 +433,7 @@ impl Server {
             return engines_ext::draft_voices(engines, m);
         }
         let engine = opt_str(m, "engine")?;
-        let refresh = opt_bool(m, "refresh")?;
+        let refresh = opt_bool(m, "refresh", false)?;
         if let (Some(e), Some(id)) = (&self.engines, engine) {
             if let Some(done) = engines_ext::voices(e, &self.reader, id, refresh) {
                 return done;
@@ -489,7 +482,16 @@ impl Server {
     /// process exits once the reply went out, restoring other apps first.
     pub(super) fn shutdown(&self) -> Handled {
         *self.retiring.lock().unwrap_or_else(|p| p.into_inner()) = true;
-        let _ = self.reader.control(Control::Stop);
+        // Through the layer that feeds the reader, as `control stop`: the
+        // reader alone would be fed the next unread text at once.
+        let stopped = match (self.agent.get(), self.channels.get()) {
+            (Some(a), _) => a.stop().is_ok(),
+            (None, Some(ch)) => ch.control(Control::Stop, None).is_ok(),
+            (None, None) => false,
+        };
+        if !stopped {
+            let _ = self.reader.control(Control::Stop);
+        }
         Ok((Map::new(), After::Exit))
     }
 }

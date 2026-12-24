@@ -45,6 +45,10 @@
 //! - A failed chunk (synthesis or playback) is skipped and the item
 //!   continues. The item ends `Failed` only when it reaches its end without
 //!   any chunk having played; otherwise it ends `Finished`.
+//! - A chunk whose output device went away (`DeviceLost`) is played again
+//!   from its start, once, under a new `gen` (a one-chunk message would
+//!   else be lost whole); lost or failed again, it is skipped. Lost while
+//!   paused, it waits for `Play`.
 //! - Code (#295): a chunk marked as a code line or a block's announcement
 //!   (`code_speech`) is a chunk of its own; `now_playing` shows it without
 //!   its marker. With step mode on (`set_code_step`) the reader pauses
@@ -86,6 +90,9 @@ struct Current {
     chunk: usize,
     /// Some chunk of this item reported ChunkStarted or ChunkFinished.
     played_any: bool,
+    /// The current chunk lost its device once: it is played again, but only
+    /// once.
+    lost: bool,
 }
 
 /// The reader state machine. See the module docs for the semantics.
@@ -312,6 +319,11 @@ impl Reader {
             .map_or(CodeKind::Prose, |t| code_speech::kind(t))
     }
 
+    /// The chunk before chunk `i` is a code line.
+    fn line_before(&self, i: usize) -> bool {
+        i > 0 && self.kind_at(i - 1) == CodeKind::Line
+    }
+
     /// Play in a code block reads the rest of it through.
     fn release_code(&mut self) {
         if self.step_wait {
@@ -346,7 +358,7 @@ impl Reader {
             } else {
                 at + 1
             }
-        } else if at > 0 && self.kind_at(at - 1) == CodeKind::Line {
+        } else if self.line_before(at) {
             at - 1
         } else {
             at
@@ -367,7 +379,8 @@ impl Reader {
         let gen = match &e {
             AudioEvent::ChunkStarted { gen }
             | AudioEvent::ChunkFinished { gen }
-            | AudioEvent::Failed { gen, .. } => *gen,
+            | AudioEvent::Failed { gen, .. }
+            | AudioEvent::DeviceLost { gen, .. } => *gen,
         };
         if self.loaded != Some(gen) {
             return Vec::new();
@@ -389,6 +402,16 @@ impl Reader {
             AudioEvent::Failed { .. } => {
                 self.loaded = None;
                 self.advance(&mut fx);
+            }
+            AudioEvent::DeviceLost { .. } => {
+                self.loaded = None;
+                match &mut self.current {
+                    Some(cur) if !cur.lost => {
+                        cur.lost = true;
+                        self.begin_chunk(&mut fx);
+                    }
+                    _ => self.advance(&mut fx),
+                }
             }
         }
         self.finish(fx)
@@ -506,6 +529,7 @@ impl Reader {
         self.stop_output(fx);
         if let Some(cur) = &mut self.current {
             cur.chunk = to;
+            cur.lost = false;
         }
         // Read through only between the lines of one block.
         if self.kind_at(to) != CodeKind::Line {
@@ -524,6 +548,7 @@ impl Reader {
             let done = code_speech::kind(&cur.item.chunks[cur.chunk]);
             let next = code_speech::kind(&cur.item.chunks[cur.chunk + 1]);
             cur.chunk += 1;
+            cur.lost = false;
             let released = self.released;
             if next != CodeKind::Line {
                 self.released = false;
@@ -564,6 +589,7 @@ impl Reader {
                     item,
                     chunk: 0,
                     played_any: false,
+                    lost: false,
                 });
                 self.begin_chunk(fx);
             }
@@ -659,6 +685,7 @@ impl Reader {
                 chunk: c.chunk,
                 chunks: c.item.chunks.len(),
                 code: self.in_code(),
+                line_before: self.in_code() && self.line_before(c.chunk),
             }),
             queued: self.queue.len(),
             paused: self.paused,

@@ -182,6 +182,12 @@ class Releases:
         self.server.server_close()
 
 
+def age(path: Path, minutes: float) -> None:
+    """Make ``path`` look last changed ``minutes`` ago."""
+    t = time.time() - minutes * 60
+    os.utime(path, (t, t))
+
+
 def closed_port_url() -> str:
     """A loopback URL nothing listens on (offline)."""
     s = socket.socket()
@@ -206,7 +212,8 @@ class Box:
         env = dict(os.environ)
         for k in ("SONARA_SUMMARIZER", "SONARA_CAPTURE", "SONARA_HOST_TAB", "FLARE_TAB_ID",
                   "SONARA_NO_START", "SONARA_RUNTIME_ARGS", "SONARA_BOOTSTRAP_START",
-                  "SONARA_RELEASE_BASE_URL", "SONARA_CODESIGN_REQUIREMENT", "CLAUDE_PLUGIN_ROOT"):
+                  "SONARA_RELEASE_BASE_URL", "SONARA_CODESIGN_REQUIREMENT", "CLAUDE_PLUGIN_ROOT",
+                  "PLUGIN_ROOT"):
             env.pop(k, None)
         bash = find_bash()
         if bash is not None and WINDOWS:
@@ -252,6 +259,14 @@ class Box:
                               capture_output=True, text=True, env=self.env, timeout=timeout,
                               **NO_WINDOW)
 
+    def cmd(self, script: str, *args: str, payload: dict | None = None, extra: dict | None = None,
+            timeout: float = 180.0) -> subprocess.CompletedProcess:
+        """``bin/<script>.cmd <args>``, as a host without Git Bash runs it
+        (Antigravity CLI on Windows), its output read to the end."""
+        return subprocess.run([str(BIN / f"{script}.cmd"), *args], input=json.dumps(payload or {}),
+                              capture_output=True, text=True, env={**self.env, **(extra or {})},
+                              timeout=timeout, **NO_WINDOW)
+
     def cli(self, exe: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
         return subprocess.run([str(exe), *args], capture_output=True, text=True,
                               env=self.env, timeout=timeout, **NO_WINDOW)
@@ -263,6 +278,13 @@ class Box:
         for e in EXES:
             shutil.copy2(exes / e, dest / e)
         return dest
+
+    def stale_lock(self, minutes: float = 20) -> Path:
+        """A bootstrap lock left ``minutes`` ago."""
+        lock = self.root / ".bootstrap.lock"
+        lock.mkdir(parents=True)
+        age(lock, minutes)
+        return lock
 
     def wait_bootstrap(self, timeout: float = 120.0) -> None:
         """Until no bootstrap holds the lock (it removes it when done)."""

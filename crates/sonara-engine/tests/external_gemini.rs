@@ -892,3 +892,97 @@ fn a_mute_during_a_paged_model_list_stops_the_pages() {
     );
     assert!(r.engine.models_stale(), "a cut list is not kept as fresh");
 }
+
+/// A failure reported in the middle of a stream counts as one before it:
+/// its own wait or block starts at once.
+#[test]
+fn a_limit_reported_in_mid_stream_starts_its_wait() {
+    let limit = |quota_id: &str, retry: Value| {
+        let mut details = vec![
+            json!({"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+            "violations": [{"quotaId": quota_id}]}),
+        ];
+        if !retry.is_null() {
+            details.push(json!({"@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": retry}));
+        }
+        json!({"error": {"code": 429, "message": "You exceeded your current quota.",
+            "status": "RESOURCE_EXHAUSTED", "details": details}})
+        .to_string()
+    };
+    let refused = json!({"error": {"code": 401, "message": "no", "status": "UNAUTHENTICATED"}});
+    for (event, reason, readiness, status) in [
+        (
+            limit(
+                "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                Value::Null,
+            ),
+            Reason::Quota,
+            Readiness::Waiting,
+            429,
+        ),
+        (
+            limit(
+                "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                json!("39s"),
+            ),
+            Reason::RateLimited,
+            Readiness::Waiting,
+            429,
+        ),
+        (
+            refused.to_string(),
+            Reason::Auth,
+            Readiness::Unavailable,
+            401,
+        ),
+    ] {
+        let r = rig();
+        r.server.on(
+            SPEAK,
+            Route::sse(vec![
+                (Duration::ZERO, response(&[1], false)),
+                (Duration::ZERO, event),
+            ]),
+        );
+        let got = samples(&r.engine, "One.", "", 200);
+        assert_eq!(got[1..], with_cue(reason, "One.")[..], "{reason}");
+        let st = r.engine.status();
+        assert_eq!((st.reason, st.readiness), (Some(reason), readiness));
+        assert_eq!(r.notices.lock().unwrap()[0].status, Some(status));
+        samples(&r.engine, "Two.", "", 200);
+        assert_eq!(r.server.count(SPEAK), 1, "{reason}: nothing more is sent");
+    }
+}
+
+/// `test` says what the provider did: an answer that is cut after its
+/// first audio is a failure, never finished by the fallback.
+#[test]
+fn a_test_of_an_engine_that_cuts_its_answer_fails() {
+    let mut early: Value = serde_json::from_str(&response(&[2], false)).unwrap();
+    early["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
+    for (wait, last, reason) in [
+        (5, response(&[2], true), Reason::Timeout),
+        (0, early.to_string(), Reason::Server),
+    ] {
+        for mode in ["message", "sentence"] {
+            let mut v = gemini();
+            v["send_mode"] = json!(mode);
+            v["options"]["first_audio_ms"] = json!(1000);
+            let r = rig_with(v, Some(KEY), true, None);
+            r.server.on(
+                SPEAK,
+                Route::sse(vec![
+                    (Duration::ZERO, response(&[1], false)),
+                    (Duration::from_secs(wait), last.clone()),
+                ]),
+            );
+            match r.engine.test("Hello.", "", 200) {
+                Err(Error::External { reason: got, .. }) => assert_eq!(got, reason, "{mode}"),
+                other => panic!("{mode}: {other:?}"),
+            }
+            assert_eq!(r.fake.syntheses(), 0, "{mode}: no fallback in a test");
+            assert!(r.notices.lock().unwrap().is_empty(), "{mode}");
+        }
+    }
+}

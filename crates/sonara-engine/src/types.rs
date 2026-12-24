@@ -199,6 +199,11 @@ pub struct Voice {
     pub installed: bool,
 }
 
+/// The sample rates speech can have (telephone audio to studio audio). An
+/// engine's reply with another one is refused: it would play as noise, and
+/// resampling it could take any amount of memory.
+pub const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
+
 /// Interleaved 16-bit PCM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PcmChunk {

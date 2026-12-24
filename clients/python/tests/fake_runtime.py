@@ -8,7 +8,9 @@ process so its pid can end (an accepted takeover).
 Options: home (required), hello_error (a code every plain hello fails
 with), busy_takeovers (takeover hellos answered E_BUSY first; -1: always),
 protocol_major (in the hello reply), delays (``{type: seconds}``: how
-long a request of that type waits before its reply).
+long a request of that type waits before its reply), waiting (a channel's
+speak waits in its channel: item_id null), next_channel (the channel that
+action answers with).
 """
 import json
 import os
@@ -71,6 +73,10 @@ def serve(conn):
                 fail(OPTS["hello_error"])
             else:
                 ok(**hello_fields())
+        elif t == "speak" and msg.get("channel") and OPTS.get("waiting"):
+            ok(item_id=None, channel=msg["channel"], dropped=0)
+        elif t == "control" and msg.get("action") == "next_channel":
+            ok(channel=OPTS.get("next_channel"))
         elif t == "speak":
             ok(item_id=state["item"])
             state["item"] += 1

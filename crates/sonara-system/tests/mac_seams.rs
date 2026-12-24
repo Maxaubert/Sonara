@@ -353,3 +353,30 @@ fn session_end_child() {
     std::fs::write(dir.join("ready"), std::process::id().to_string()).unwrap();
     std::thread::sleep(Duration::from_secs(30));
 }
+
+#[test]
+fn a_keyboard_layout_switch_moves_only_the_letters_on_another_key() {
+    // F164: from QWERTY to AZERTY, A and Q change places and M moves; P,
+    // the arrows and the digits stay.
+    let azerty = |c: char| match c {
+        'a' => Some(0x0C),
+        'q' => Some(0x00),
+        'm' => Some(0x29),
+        'p' => Some(0x23),
+        _ => None,
+    };
+    let held = [
+        (1, 0x41, 0x00),
+        (2, 0x51, 0x0C),
+        (3, 0x4D, 0x2E),
+        (4, 0x50, 0x23),
+        (5, 0x26, 0x7E),
+        (6, 0x31, 0x12),
+    ];
+    assert_eq!(
+        mac::moved_keys(&held, &azerty),
+        [(1, 0x0C), (2, 0x00), (3, 0x29)]
+    );
+    // Back again on what was registered: nothing to do.
+    assert!(mac::moved_keys(&held[3..], &azerty).is_empty());
+}

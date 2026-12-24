@@ -34,7 +34,7 @@ fn ext_word(ext: &str) -> Option<&'static str> {
 }
 
 /// Digits after a decimal point are read one by one: "14" is "one four".
-fn digits_spoken(d: &str) -> String {
+pub(super) fn digits_spoken(d: &str) -> String {
     const NAMES: [&str; 10] = [
         "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
     ];
@@ -150,10 +150,14 @@ pub fn normalize(text: &str) -> String {
     t = re(&DOTTED, r"\b\d+(?:\.\d+){2,}\b")
         .replace_all(&t, |c: &Captures| c[0].replace('.', " point "))
         .into_owned();
-    // 3.14 -> 3 point one four.
-    t = re(&DECIMAL, r"\b(\d+)\.(\d+)\b")
+    // 3.14 -> 3 point one four; 1.5M -> 1 point five M.
+    t = re(&DECIMAL, r"\b(\d+)\.(\d+)(?:(\p{L})|\b)")
         .replace_all(&t, |c: &Captures| {
-            format!("{} point {}", &c[1], digits_spoken(&c[2]))
+            let number = format!("{} point {}", &c[1], digits_spoken(&c[2]));
+            match c.get(3) {
+                Some(letter) => format!("{number} {}", letter.as_str()),
+                None => number,
+            }
         })
         .into_owned();
     // %LOCALAPPDATA% -> LOCALAPPDATA (the fallback splits it into words).
@@ -241,6 +245,12 @@ mod tests {
         );
         assert_eq!(normalize("1.2.3"), "1 point 2 point 3");
         assert_eq!(normalize("the 3rd and 40th"), "the third and fortieth");
+    }
+
+    #[test]
+    fn a_decimal_with_a_letter_after_it_keeps_its_number() {
+        assert_eq!(normalize("1.5M rows"), "1 point five M rows");
+        assert_eq!(normalize("2.5rem"), "2 point five rem");
     }
 
     #[test]

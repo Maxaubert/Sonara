@@ -211,7 +211,8 @@ version file goes into that table. `python packaging/bump_version.py --check` pr
 version, or names the files that disagree and exits 1: release.yml reads the version with it,
 and the ci.yml check job runs it on every PR as the dry run.
 
-Release: a push to main runs ci.yml; release.yml starts once it passed (`workflow_run`, #250),
+Release: a push to main runs ci.yml; release.yml starts when it ended (`workflow_run`, #250) and, once
+the required jobs succeeded (a red `macos` or `e2e` is only a warning, `packaging/release_gate.py`),
 builds the runtime zip and publishes `v<version>`. It refuses a version that already exists.
 
 ## Safe redeploy of a branch build
@@ -235,6 +236,8 @@ form, to try a branch build in the same version folder (never during someone's s
   `bin/sonara-bootstrap.ps1` once in the background (lock `runtime\.bootstrap.lock`, retry
   marker `.bootstrap.failed`, 5 min). Test overrides: `SONARA_RELEASE_BASE_URL`,
   `SONARA_BOOTSTRAP_START=0`, `SONARA_NO_BROWSER`.
+- `bin/sonara-hook-launch.cmd` and `bin/sonara.cmd` do the same for hosts without Git Bash
+  (Antigravity CLI on Windows); `bin/sonara-bootstrap-once.ps1` holds their lock and retry rules.
 - Logs in `%LOCALAPPDATA%\Sonara\logs\` (crate `sonara-log`, #219: 1 MB segments, 10 MB for the
   folder, oldest out first): `sonarad.log` (#217: `in` messages, `agent` decisions, `read text`,
   `drop` reasons), `hook.log` (each hook's payload and what it sent), `bootstrap.log`. Text is

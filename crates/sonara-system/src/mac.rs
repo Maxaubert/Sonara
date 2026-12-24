@@ -25,7 +25,9 @@
 //! The ids stay Windows virtual-key codes and `MOD_*` bits (`keymap`); this
 //! module translates them: arrows to `kVK_*Arrow`, letters through the
 //! current keyboard layout (`UCKeyTranslate`, so a letter is the key that
-//! types it, as on Windows), digits and the rest by position (ANSI).
+//! types it, as on Windows), digits and the rest by position (ANSI). When
+//! the user switches the keyboard layout, the hotkeys whose key moved are
+//! registered again on the new one.
 //!
 //! Live checks against this Mac's hotkeys and media apps are `#[ignore]`
 //! tests in `tests/mac_live.rs`; `tests/mac_seams.rs` checks the pump, the
@@ -156,13 +158,28 @@ extern "C" {
     ) -> OSStatus;
     fn LMGetKbdType() -> u8;
     static kTISPropertyUnicodeKeyLayoutData: Ref;
+    static kTISNotifySelectedKeyboardInputSourceChanged: Ref;
 }
+
+type NotificationCallback = extern "C" fn(Ref, Ref, Ref, *const c_void, Ref);
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFDataGetBytePtr(data: Ref) -> *const u8;
     fn CFRelease(object: Ref);
+    fn CFNotificationCenterGetDistributedCenter() -> Ref;
+    fn CFNotificationCenterAddObserver(
+        center: Ref,
+        observer: *const c_void,
+        callback: NotificationCallback,
+        name: Ref,
+        object: *const c_void,
+        suspension: isize,
+    );
 }
+
+/// `CFNotificationSuspensionBehaviorDeliverImmediately`.
+const DELIVER_IMMEDIATELY: isize = 4;
 
 extern "C" {
     static _dispatch_main_q: c_void;
@@ -683,32 +700,144 @@ pub fn carbon_error(status: i32) -> u32 {
     }
 }
 
+/// A hotkey registered with Carbon.
+struct Live {
+    vk: u32,
+    mods: u32,
+    id: u32,
+    /// The key it is registered on (the current layout's for `vk`).
+    code: u16,
+    /// Carbon's ref; `None` when the key it moved to was refused.
+    hotkey: Option<usize>,
+}
+
+/// The registered hotkeys by the token `register` returned.
+fn live() -> MutexGuard<'static, HashMap<usize, Live>> {
+    static LIVE: OnceLock<Mutex<HashMap<usize, Live>>> = OnceLock::new();
+    LIVE.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Main thread only.
+fn carbon_register(code: u16, mods: u32, id: u32) -> Result<usize, u32> {
+    let mut hotkey: Ref = std::ptr::null_mut();
+    // SAFETY: Carbon on the main thread; the ref is kept until
+    // `carbon_unregister`.
+    let status = unsafe {
+        RegisterEventHotKey(
+            u32::from(code),
+            carbon_modifiers(mods),
+            EventHotKeyID {
+                signature: SIGNATURE,
+                id,
+            },
+            GetApplicationEventTarget(),
+            0,
+            &mut hotkey,
+        )
+    };
+    if status != 0 {
+        return Err(carbon_error(status));
+    }
+    Ok(hotkey as usize)
+}
+
+/// Main thread only.
+fn carbon_unregister(hotkey: usize) {
+    // SAFETY: a ref `carbon_register` returned, unregistered once.
+    unsafe { UnregisterEventHotKey(hotkey as Ref) };
+}
+
+/// The hotkeys (token, `vk`, key code) that `layout` puts on another key,
+/// with that key.
+pub fn moved_keys(
+    held: &[(usize, u32, u16)],
+    layout: &dyn Fn(char) -> Option<u16>,
+) -> Vec<(usize, u16)> {
+    held.iter()
+        .filter_map(|(token, vk, code)| {
+            let now = key_code(*vk, layout)?;
+            (now != *code).then_some((*token, now))
+        })
+        .collect()
+}
+
+/// The user switched the keyboard layout (main thread, from its run loop):
+/// Carbon keeps a hotkey on its physical key, so those whose letter is on
+/// another key now are registered again.
+extern "C" fn on_layout_change(_: Ref, _: Ref, _: Ref, _: *const c_void, _: Ref) {
+    let map = layout_map();
+    if map.is_empty() {
+        return;
+    }
+    let mut live = live();
+    let held: Vec<(usize, u32, u16)> = live.iter().map(|(t, l)| (*t, l.vk, l.code)).collect();
+    let moved = moved_keys(&held, &|c| map.get(&c).copied());
+    // All go before any comes back: two letters may have changed places.
+    for (token, _) in &moved {
+        if let Some(l) = live.get_mut(token) {
+            if let Some(h) = l.hotkey.take() {
+                carbon_unregister(h);
+            }
+            // Its release event will not come any more.
+            pressed().remove(&l.vk);
+        }
+    }
+    for (token, code) in moved {
+        if let Some(l) = live.get_mut(&token) {
+            l.code = code;
+            match carbon_register(code, l.mods, l.id) {
+                Ok(h) => l.hotkey = Some(h),
+                Err(e) => eprintln!(
+                    "sonara-system: hotkey {} not registered on the new keyboard layout (error {e})",
+                    crate::keymap::combo_label(l.mods, l.vk)
+                ),
+            }
+        }
+    }
+}
+
+/// Follow the keyboard layout, once per process (main thread).
+fn watch_layout() {
+    static WATCHING: OnceLock<()> = OnceLock::new();
+    WATCHING.get_or_init(|| {
+        // SAFETY: a static callback, never removed, on the main thread
+        // whose run loop the pump runs; the name is a framework constant.
+        unsafe {
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDistributedCenter(),
+                &SIGNATURE as *const u32 as *const c_void,
+                on_layout_change,
+                kTISNotifySelectedKeyboardInputSourceChanged,
+                std::ptr::null(),
+                DELIVER_IMMEDIATELY,
+            );
+        }
+    });
+}
+
 impl Backend for Carbon {
     fn register(&mut self, vk: u32, mods: u32, id: u32) -> Result<usize, u32> {
+        static TOKENS: AtomicU32 = AtomicU32::new(1);
         on_main(move || {
             install_handler();
+            watch_layout();
             let map = layout_map();
             let code = key_code(vk, &|c| map.get(&c).copied()).ok_or(UNKNOWN_KEY)?;
-            let mut hotkey: Ref = std::ptr::null_mut();
-            // SAFETY: Carbon on the main thread; the ref is kept until
-            // `unregister`.
-            let status = unsafe {
-                RegisterEventHotKey(
-                    u32::from(code),
-                    carbon_modifiers(mods),
-                    EventHotKeyID {
-                        signature: SIGNATURE,
-                        id,
-                    },
-                    GetApplicationEventTarget(),
-                    0,
-                    &mut hotkey,
-                )
-            };
-            if status != 0 {
-                return Err(carbon_error(status));
-            }
-            Ok(hotkey as usize)
+            let hotkey = carbon_register(code, mods, id)?;
+            let token = TOKENS.fetch_add(1, Ordering::SeqCst) as usize;
+            live().insert(
+                token,
+                Live {
+                    vk,
+                    mods,
+                    id,
+                    code,
+                    hotkey: Some(hotkey),
+                },
+            );
+            Ok(token)
         })
         .unwrap_or(Err(NO_EVENT_PUMP))
     }
@@ -717,8 +846,9 @@ impl Backend for Carbon {
         // Without a pump (the program is ending) the hotkey goes with the
         // process.
         let _ = on_main(move || {
-            // SAFETY: a ref `register` returned, unregistered once.
-            unsafe { UnregisterEventHotKey(token as Ref) };
+            if let Some(h) = live().remove(&token).and_then(|l| l.hotkey) {
+                carbon_unregister(h);
+            }
         });
     }
 }

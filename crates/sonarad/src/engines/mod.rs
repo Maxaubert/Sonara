@@ -6,11 +6,13 @@
 //! - `engines.json` is read at start, before the reader starts, so a
 //!   saved `engine` naming a profile works on the first sentence, and again
 //!   on `engine_reload` (after the user or `sonara engines add --kind
-//!   command` changed it). A file that is not JSON is copied to
-//!   `engines.json.bad` and treated as empty until the next save (a reload
-//!   refuses it and keeps what it has); an entry that fails validation, or
-//!   of a kind this build lacks, is kept in the file, listed, and not
-//!   registered.
+//!   command` changed it). A file that is not JSON (or not an object with a
+//!   list of engines) is copied to `engines.json.bad` and treated as empty
+//!   until the next save (a reload refuses it and keeps what it has); one
+//!   that cannot be read at all (locked, not UTF-8) or copied is never
+//!   saved over. An entry that fails validation, or of a kind this build
+//!   lacks, is kept in the file, listed, and not registered; one over the
+//!   limit or without a unique id is kept in the file and logged.
 //! - A `command` profile runs a program, so it comes only from the file:
 //!   `add` (the protocol's `engine_add`, over TCP or HTTP, from any client
 //!   or SDK) refuses to add one or to replace one with `E_FORBIDDEN`
@@ -40,7 +42,7 @@ use sonara_engine::external::profile::{
 use sonara_engine::external::{External, ExternalConfig, Notice};
 use sonara_engine::{Engine, Reason, Registry, Voice};
 use sonara_system::LogFn;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -78,6 +80,7 @@ pub struct Setup {
     pub log: Option<LogFn>,
 }
 
+#[derive(Clone)]
 enum State {
     Ready(Arc<External>),
     /// A kind this build lacks.
@@ -86,6 +89,7 @@ enum State {
     Invalid(String),
 }
 
+#[derive(Clone)]
 struct Entry {
     id: String,
     /// As stored (an unsupported or invalid entry is kept as it was).
@@ -112,6 +116,9 @@ pub struct Engines {
     /// A save first reloads a file changed since (the user's edit, or
     /// `sonara engines add`), so it never writes an older list over it.
     seen: Mutex<Option<String>>,
+    /// Entries of the file that are not used and not listed (over the
+    /// limit, no unique id): written back by every save.
+    skipped: Mutex<Vec<Value>>,
 }
 
 fn bad(m: impl Into<String>) -> Failure {
@@ -158,13 +165,26 @@ impl Engines {
         let file = setup.home.join(FILE);
         let mut problems = Vec::new();
         let text = read_text(&file);
-        let (mut raws, legacy) = match parse_file(text.as_deref()) {
+        let parsed = match &text {
+            Ok(t) => parse_file(t.as_deref()),
+            Err(why) => Err(why.clone()),
+        };
+        // Left `None` for a file that was not taken in and has no copy: a
+        // save then reads it again first, and is refused.
+        let mut seen = text.unwrap_or_default();
+        let (mut raws, legacy) = match parsed {
             Ok(read) => read,
             Err(why) => {
                 let bad = setup.home.join(format!("{FILE}.bad"));
-                let _ = std::fs::copy(&file, &bad);
+                let copy = match std::fs::copy(&file, &bad) {
+                    Ok(_) => format!("copied to {FILE}.bad"),
+                    Err(e) => {
+                        seen = None;
+                        format!("cannot copy it to {FILE}.bad ({e})")
+                    }
+                };
                 problems.push(format!(
-                    "{why}; copied to {FILE}.bad, no external engines until the next change"
+                    "{why}; {copy}, no external engines until the next change"
                 ));
                 (Vec::new(), false)
             }
@@ -183,11 +203,12 @@ impl Engines {
             hold: Arc::new(Hold::new()),
             registries: Mutex::new(Vec::new()),
             entries: Mutex::new(Vec::new()),
-            seen: Mutex::new(text),
+            seen: Mutex::new(seen),
+            skipped: Mutex::new(Vec::new()),
         });
         let entries = engines.entries_from(raws, Vec::new(), &mut problems);
         if legacy {
-            if let Err(e) = engines.save(&entries) {
+            if let Err(e) = engines.save(&entries, &engines.skipped()) {
                 problems.push(e.message);
             }
         }

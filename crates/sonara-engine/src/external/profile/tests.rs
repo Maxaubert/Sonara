@@ -155,6 +155,11 @@ fn key_refs_and_their_defaults() {
         );
     }
     assert!(err(local(json!({"key_ref": "vault"}))).contains("unknown key_ref"));
+    // A key pasted here by mistake is never repeated (replies are logged).
+    for pasted in ["pasted0123", "env:pasted0123", "env:pasted-0123"] {
+        let e = err(local(json!({"key_ref": pasted})));
+        assert!(!e.contains("pasted"), "{e}");
+    }
     assert_eq!(
         parse(local(json!({"key_ref": null}))).unwrap().key_ref,
         KeyRef::None

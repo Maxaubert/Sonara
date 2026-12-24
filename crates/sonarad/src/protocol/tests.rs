@@ -178,6 +178,61 @@ fn after_an_accepted_takeover_speak_and_control_are_busy() {
 }
 
 #[test]
+fn a_voice_lost_in_an_engine_switch_is_the_default_again_also_after_a_restart() {
+    use sonara_engine::kokoro::{self, Kokoro};
+    let reader = || {
+        let registry = Registry::default();
+        registry.register(Arc::new(FakeEngine::new())).unwrap();
+        // Only its voice list is used: no model, no download.
+        let nowhere = std::env::temp_dir().join("sonara-test-no-kokoro");
+        let mut c = kokoro::Config::new(nowhere.clone(), nowhere.join("no.dll"));
+        c.download = false;
+        registry.register(Arc::new(Kokoro::new(c))).unwrap();
+        let (out, rx) = TestOutput::new();
+        let mut config = Config::new(registry).with_output(Box::new(out), rx);
+        config.engine = Some("kokoro".into());
+        ReaderHandle::new(config).unwrap()
+    };
+    let store = Store::memory();
+    let life = Lifetime::new(Duration::from_secs(30), false);
+    let s = Server::new(reader(), "secret".into(), life).with_config(store.clone());
+    let mut session = authed(&s);
+    for (key, value) in [
+        ("voice", "bm_george"),
+        ("engine", "fake"),
+        ("engine", "kokoro"),
+    ] {
+        let set = json!({"type": "set", "key": key, "value": value});
+        let o = call(&s, &mut session, set);
+        assert_eq!(o.reply["ok"], true, "{key} {value}: {:?}", o.reply);
+    }
+    let sarah = Ok(sonara_reader::Value::Text("af_sarah".into()));
+    assert_eq!(s.reader.get(Key::Voice), sarah);
+    // The next start reads the same settings.
+    let restarted = reader();
+    config::apply_reader(&store, &restarted, false);
+    assert_eq!(restarted.get(Key::Voice), sarah);
+}
+
+#[test]
+fn a_turn_start_tells_the_host_the_current_engine() {
+    let (s, _out) = server();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let seen = told.clone();
+    let s = s.with_turn_start(Arc::new(move |e: &str| {
+        seen.lock().unwrap().push(e.to_string());
+    }));
+    let mut session = Session::tcp();
+    let hello = json!({"type": "hello", "token": "secret", "extensions": ["channels", "agent"]});
+    assert_eq!(call(&s, &mut session, hello).reply["ok"], true);
+    for kind in ["turn_start", "turn_end"] {
+        let o = call(&s, &mut session, json!({"type": kind, "channel": "a"}));
+        assert_eq!(o.reply["ok"], true, "{kind}: {:?}", o.reply);
+    }
+    assert_eq!(*told.lock().unwrap(), ["fake"]);
+}
+
+#[test]
 fn unknown_types_extension_types_and_bad_fields() {
     let (s, _) = server();
     let mut session = authed(&s);

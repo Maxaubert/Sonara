@@ -74,10 +74,19 @@ pub fn lead_in(path: &Path, tool_use_id: &str, deadline: Instant) -> Option<Stri
     if tool_use_id.is_empty() {
         return None;
     }
+    // The file's length at the last look that read it: nothing new is on
+    // disk while it stays the same, so the tail is not read again.
+    let mut seen = None;
     loop {
+        let len = std::fs::metadata(path).ok().map(|m| m.len());
         // A failed read (Claude Code may be writing the file) is tried
         // again like a tool use not on disk yet.
-        match read_tail(path).map(|t| find(&t, tool_use_id)) {
+        let tail = (len.is_none() || len != seen).then(|| read_tail(path));
+        let found = tail.flatten().map(|t| {
+            seen = len;
+            find(&t, tool_use_id)
+        });
+        match found {
             Some(Found::Message(lead)) => return lead,
             _ if Instant::now() + POLL < deadline => std::thread::sleep(POLL),
             _ => return None,
@@ -192,8 +201,8 @@ fn find(tail: &str, tool_use_id: &str) -> Found {
 /// The text before the final reply (`read_mode` `final`, #355): the text
 /// blocks of the turn's last assistant message with a tool use, from the
 /// transcript at `path`. `None` past the turn (a prompt, or a Stop of an
-/// earlier reply), when that message has no text, or when its tool is a
-/// question or a plan (the runtime read that text as its lead-in).
+/// earlier reply), when that message has no text, or when one of its tools
+/// is a question or a plan (the runtime read that text as its lead-in).
 pub fn before_reply(path: &Path) -> Option<String> {
     before_reply_from(&read_tail(path)?)
 }
@@ -205,6 +214,7 @@ pub fn before_reply_from(tail: &str) -> Option<String> {
     let mut texts: Vec<String> = Vec::new();
     for row in tail
         .lines()
+        .filter(|l| may_matter(l))
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
     {
         let kind_of = row.get("type").and_then(Value::as_str).unwrap_or("");
@@ -234,7 +244,9 @@ pub fn before_reply_from(tail: &str) -> Option<String> {
                 }
                 "tool_use" => {
                     let name = b.get("name").and_then(Value::as_str).unwrap_or("");
-                    let decision = matches!(name, "AskUserQuestion" | "ExitPlanMode");
+                    // A question or plan, or one earlier in the message.
+                    let decision = matches!(name, "AskUserQuestion" | "ExitPlanMode")
+                        || last.as_ref().is_some_and(|(m, _, d)| *d && *m == message);
                     last = Some((message.clone(), texts.clone(), decision));
                 }
                 _ => {}
@@ -255,6 +267,16 @@ pub fn before_reply_from(tail: &str) -> Option<String> {
 ",
         )
     })
+}
+
+/// Whether `before_reply_from` has to parse the row `line`: an assistant,
+/// user or system row, but not a tool result (the bulk of a transcript).
+/// Inside a JSON string every quote is escaped, so these quoted names are
+/// never text of a message.
+fn may_matter(line: &str) -> bool {
+    line.contains(r#""assistant""#)
+        || ((line.contains(r#""user""#) || line.contains(r#""system""#))
+            && !line.contains(r#""type":"tool_result""#))
 }
 
 /// A user row that is a prompt: not a tool result, not injected (`isMeta`).
@@ -407,6 +429,44 @@ Fixing now."
         // A tool message without text: nothing.
         let tail = lines(&[prompt("Go."), row("m1", bash("t1")), result("t1")]);
         assert_eq!(before_reply_from(&tail), None);
+    }
+
+    #[test]
+    fn the_text_before_a_question_with_another_tool_after_it_is_not_read_again() {
+        let ask = [
+            prompt("Go."),
+            row("m1", text("Which one?")),
+            row("m1", tool_use("t1")),
+            row("m1", bash("t2")),
+        ];
+        let tail = lines(&[&ask[..], &[result("t2"), row("m2", text("Done."))]].concat());
+        assert_eq!(before_reply_from(&tail), None);
+        // A later message with a tool counts again.
+        let tail = lines(
+            &[
+                &ask[..],
+                &[row("m2", text("Report.")), row("m2", bash("t3"))],
+            ]
+            .concat(),
+        );
+        assert_eq!(before_reply_from(&tail).as_deref(), Some("Report."));
+    }
+
+    #[test]
+    fn a_prompt_that_quotes_a_tool_result_still_starts_a_turn() {
+        // Rows that cannot matter are skipped unparsed, by their raw text.
+        let tail = lines(&[
+            row("m1", text("Old.")),
+            row("m1", bash("t1")),
+            prompt(r#"What is {"type":"tool_result"} in an "assistant" row?"#),
+            row("m2", text("Done.")),
+        ]);
+        assert_eq!(before_reply_from(&tail), None);
+        let tail = lines(&[
+            row("m1", text(r#"The {"type":"tool_result"} block."#)),
+            row("m1", bash("t1")),
+        ]);
+        assert!(before_reply_from(&tail).is_some());
     }
 
     #[test]

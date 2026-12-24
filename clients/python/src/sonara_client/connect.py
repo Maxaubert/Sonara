@@ -6,7 +6,7 @@ import time
 from typing import Optional, Sequence
 
 from .client import Client
-from .connection import Connection
+from .connection import Connection, NotTheRuntime
 from .discovery import live_runtime, resolve_home, start_runtime, wait_exit
 from .errors import E_CLOSED, E_NOT_RUNNING, SonaraError
 from .version import PROTOCOL, __version__
@@ -39,7 +39,9 @@ def connect(
 
     1. Read ``runtime.json`` in the home (``home``, else ``SONARA_HOME``,
        else ``%LOCALAPPDATA%\\Sonara``, on macOS ``~/Library/Application
-       Support/Sonara``); when its pid is alive, connect and send ``hello``.
+       Support/Sonara``); when its pid is alive, connect and send ``hello``
+       (on Windows only when that process holds the port; another holder
+       counts as no runtime).
     2. Use it when it speaks protocol 1 and offers everything in ``require``.
     3. Otherwise (with ``autostart``), start ``runtime_path --home <home>``
        (default: ``SONARA_RUNTIME``), wait up to ``start_timeout`` seconds
@@ -51,8 +53,8 @@ def connect(
 
     ``runtime_args`` are extra arguments for a started runtime (tests:
     ``["--engine", "fake"]``); ``timeout`` bounds each request
-    (``engine_test`` and a provider ``refresh`` get at least 90 s; see
-    ``Client.request``).
+    (``engine_test``, ``voices`` and ``engine_models`` may wait on a
+    provider and get at least 90 s; see ``Client.request``).
     """
     if not isinstance(client_name, str) or not client_name:
         raise SonaraError("E_BAD_REQUEST", "connect() needs a client_name")
@@ -103,7 +105,7 @@ def _greet(info: dict, hello: dict, require: list, timeout: float) -> Optional[C
     _Incompatible when it answers but cannot serve this client."""
 
     def dial() -> Connection:
-        conn = Connection(info["port"], timeout)
+        conn = Connection(info["port"], timeout, info["pid"])
         try:
             conn.request("hello", {**hello, "token": info["token"]})
         except SonaraError:
@@ -112,7 +114,7 @@ def _greet(info: dict, hello: dict, require: list, timeout: float) -> Optional[C
         return conn
 
     try:
-        conn = Connection(info["port"], min(timeout, CONNECT_TIMEOUT))
+        conn = Connection(info["port"], min(timeout, CONNECT_TIMEOUT), info["pid"])
     except SonaraError:
         return None
     try:
@@ -148,13 +150,15 @@ def _take_over(home: str, name: str, version: Optional[str], why: str, limit: fl
         if not cur:
             return
         try:
-            conn = Connection(cur["port"], CONNECT_TIMEOUT)
+            conn = Connection(cur["port"], CONNECT_TIMEOUT, cur["pid"])
             try:
                 conn.request("hello", {"token": cur["token"], "client": client, "takeover": True})
             finally:
                 conn.close()
             if wait_exit(cur["pid"], EXIT_WAIT):
                 return
+        except NotTheRuntime:
+            return
         except SonaraError as e:
             if e.code not in ("E_BUSY", E_CLOSED):
                 raise SonaraError(

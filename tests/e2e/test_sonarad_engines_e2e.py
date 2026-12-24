@@ -248,6 +248,41 @@ def test_remove_asks_first_and_switches_away_from_the_current_engine(live, brows
     page.close()
 
 
+def test_use_and_remove_by_keyboard_keep_the_focus_in_the_list(live, browser, provider):
+    lv = live()
+    for i in ("one", "two", "three"):
+        lv.request({"type": "engine_add", "engine": {
+            "id": i, "kind": "openai-compatible", "label": i.title(), "url": provider.url,
+            "key_ref": "none", "options": {"preset": "kokoro-fastapi"}}})
+    page, _ = open_engines(browser, lv.url)
+    page.on("dialog", lambda d: d.accept())
+    rows = page.locator("#profile-rows .eng-row")
+    pw.expect(rows).to_have_count(3)
+    ids = rows.evaluate_all("ns => ns.map(n => n.dataset.engine)")
+
+    def row(i):
+        return page.locator(f"#profile-rows [data-engine={i}]")
+    # Use hides its own button: the row's next one takes over.
+    row(ids[0]).locator("button.engine-use").focus()
+    page.keyboard.press("Enter")
+    pw.expect(row(ids[0])).to_contain_text("In use")
+    pw.expect(row(ids[0]).locator("button.engine-test")).to_be_focused()
+    # Remove: the row that moved up, then the last one left, then Add.
+    row(ids[1]).locator("button.engine-remove").focus()
+    page.keyboard.press("Enter")
+    pw.expect(rows).to_have_count(2)
+    pw.expect(row(ids[2]).locator("button.engine-use")).to_be_focused()
+    row(ids[2]).locator("button.engine-remove").focus()
+    page.keyboard.press("Enter")
+    pw.expect(rows).to_have_count(1)
+    pw.expect(row(ids[0]).locator("button.engine-test")).to_be_focused()
+    row(ids[0]).locator("button.engine-remove").focus()
+    page.keyboard.press("Enter")
+    pw.expect(rows).to_have_count(0)
+    pw.expect(page.locator("#engine-new")).to_be_focused()
+    page.close()
+
+
 def test_edit_keeps_the_key_and_never_prefills_it(live, browser, provider):
     lv = live()
     page, _ = open_engines(browser, lv.url)

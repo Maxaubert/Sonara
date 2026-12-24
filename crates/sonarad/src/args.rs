@@ -33,7 +33,8 @@ pub const USAGE: &str = "usage: sonarad [--home DIR] [--engine kokoro|onecore|ma
                       services the user adds): no 'engines' capability
   --idle-exit SECONDS exit this long after the last client left and nothing is
                       playing (default 30)
-  --standalone        never exit for idleness
+  --standalone        never exit for idleness; exit at once when the home holds
+                      the file 'stopped' (`sonara stop`)
   --migrate-from DIR  import the Python plugin's settings from DIR when the
                       home has no config.json yet (default: %USERPROFILE%\\.sonara,
                       and only for the default home on Windows)";

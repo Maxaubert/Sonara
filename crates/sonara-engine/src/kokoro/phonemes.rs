@@ -152,6 +152,13 @@ impl Default for Phonemizer {
     }
 }
 
+/// Whether Kokoro says anything for `ps`: a symbol of its vocabulary that
+/// is a sound, not a mark, a space or a stress.
+pub fn has_sound(ps: &str) -> bool {
+    ps.chars()
+        .any(|c| c.is_alphabetic() && !matches!(c, 'ˈ' | 'ˌ' | 'ː') && vocab::id(c).is_some())
+}
+
 /// The token ids of a phoneme string (symbols the model lacks dropped).
 pub fn tokens(ps: &str) -> Vec<i64> {
     ps.chars().filter_map(vocab::id).collect()
@@ -247,6 +254,7 @@ pub(crate) fn batches_of(ps: &str, max: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use misaki::Fallback;
 
     #[test]
     fn url_is_spelled_and_async_starts_like_ace_in_any_case() {
@@ -275,6 +283,25 @@ mod tests {
                 !ps.contains("ɐsˈɪŋk") && !ps.contains("ˈI sˈɪŋk"),
                 "{text}: {ps}"
             );
+        }
+    }
+
+    #[test]
+    fn a_number_the_lexicon_lacks_is_read_digit_by_digit() {
+        let p = Phonemizer::new();
+        let fallback = WordFallback::new(p.g2p.lexicon.clone());
+        let word = |w: &str| p.g2p.lexicon.get_word(w, "NN", None, None).unwrap().0;
+        assert_eq!(
+            fallback.phonemize("1.5").unwrap(),
+            format!("{} {} {}", word("one"), word("point"), word("five"))
+        );
+        // Too long for a number word: 25 digits, none lost.
+        let long = p.phonemize("1234567890123456789012345");
+        assert_eq!(long.split(' ').count(), 25, "{long}");
+        for text in ["1.5M", "3.5k", "2.5rem"] {
+            let ps = p.phonemize(text);
+            let point = to_kokoro_symbols(&word("point"));
+            assert!(ps.contains(&point), "{text}: {ps}");
         }
     }
 

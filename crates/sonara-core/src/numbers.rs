@@ -94,7 +94,7 @@ pub fn cardinal(n: u64) -> String {
 /// Digits (with any leading zeros) as a whole number, else one by one
 /// when too long.
 pub fn cardinal_str(digits: &str) -> String {
-    match digits.parse::<u64>() {
+    match ascii_digits(digits).parse::<u64>() {
         Ok(n) => cardinal(n),
         Err(_) => spell_digits(digits),
     }
@@ -147,9 +147,23 @@ pub fn plural(words: &str) -> String {
     }
 }
 
+/// `s` with Arabic-Indic, Devanagari and full-width decimal digits as ASCII
+/// ones: `\d` matches them, but only ASCII digits have a value here.
+pub fn ascii_digits(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            [0x0660, 0x06F0, 0x0966, 0xFF10]
+                .iter()
+                .find_map(|zero| char::from_digit((c as u32).checked_sub(*zero)?, 10))
+                .unwrap_or(c)
+        })
+        .collect()
+}
+
 /// Each digit as a word: "zero zero seven".
 pub fn spell_digits(s: &str) -> String {
-    s.chars()
+    ascii_digits(s)
+        .chars()
         .filter_map(|c| c.to_digit(10))
         .map(|d| ONES[d as usize])
         .collect::<Vec<_>>()
@@ -198,6 +212,10 @@ mod tests {
         assert_eq!(year(1900), "nineteen hundred");
         assert_eq!(plural(&year(1990)), "nineteen nineties");
         assert_eq!(spell_digits("007"), "zero zero seven");
+        assert_eq!(
+            spell_digits("\u{0660}\u{06F5}\u{0969}\u{FF17}"),
+            "zero five three seven"
+        );
         assert_eq!(decimal("3", "14"), "three point one four");
         assert_eq!(decimal("", "5"), "point five");
     }

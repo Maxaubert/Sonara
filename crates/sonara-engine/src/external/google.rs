@@ -4,6 +4,10 @@
 //! JSON with the audio in base64 (`audioContent`). The key goes in the
 //! `X-goog-api-key` header, never in the URL. Input is limited in UTF-8
 //! bytes (5000).
+//!
+//! Some voices take no `speakingRate`: a voice that refuses it gets the
+//! same part once more without it, and never again with it (`adapt`, as
+//! Deepgram's `speed`, but per voice, so the others still follow the rate).
 use super::adapter::{
     encode, key_allowed, Adapter, ErrorBody, HttpReply, HttpRequest, VoiceInfo, VoiceSource,
 };
@@ -16,6 +20,11 @@ use super::split::Limit;
 use crate::{PcmChunk, Reason};
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::sync::{Mutex, MutexGuard};
+
+/// The field a voice may refuse, as `ExtError::refused_param` names it.
+const RATE_FIELD: &str = "speakingRate";
 
 pub struct Google {
     base: String,
@@ -24,6 +33,8 @@ pub struct Google {
     user_project: Option<String>,
     model_name: Option<String>,
     label: String,
+    /// The voices that refused `speakingRate`: it is not sent to them again.
+    no_rate: Mutex<HashSet<String>>,
 }
 
 impl Google {
@@ -39,7 +50,12 @@ impl Google {
             user_project: p.option_str("user_project").map(str::to_string),
             model_name: p.option_str("model_name").map(str::to_string),
             label: p.display_label(),
+            no_rate: Mutex::default(),
         }
+    }
+
+    fn no_rate(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.no_rate.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn with_key(&self, mut req: HttpRequest, key: Option<&Secret>) -> HttpRequest {
@@ -68,8 +84,9 @@ impl Google {
         let mut audio = Map::new();
         audio.insert("audioEncoding".into(), json!("PCM"));
         audio.insert("sampleRateHertz".into(), json!(self.sample_rate));
-        if let Some(s) = rate::speed(Kind::Google, wpm) {
-            audio.insert("speakingRate".into(), json!(s));
+        if let Some(s) = rate::speed(Kind::Google, wpm).filter(|_| !self.no_rate().contains(voice))
+        {
+            audio.insert(RATE_FIELD.into(), json!(s));
         }
         json!({"input": {"text": text}, "voice": v, "audioConfig": audio})
     }
@@ -85,6 +102,21 @@ fn unknown_voice(message: &str) -> bool {
             "invalid voice name",
             "unknown voice",
         ]
+        .iter()
+        .any(|p| message.contains(p))
+}
+
+/// Whether a 400's message is about the text (a sentence or an input that
+/// is too long): it belongs to that text and must not block the engine.
+fn about_text(message: &str) -> bool {
+    (message.contains("sentence") && message.contains("too long"))
+        || (message.contains("input")
+            && (message.contains("too long") || message.contains("longer than")))
+}
+
+/// Whether a 400's message refuses the speaking rate.
+fn about_rate(message: &str) -> bool {
+    ["speaking rate", "speakingrate", "speaking_rate"]
         .iter()
         .any(|p| message.contains(p))
 }
@@ -126,7 +158,13 @@ impl Adapter for Google {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
             .map_err(|_| format("sent audioContent that is not base64"))?;
-        decode_body(&bytes, None, Some(self.sample_rate), true, label)
+        decode_body(
+            &bytes,
+            Some("audio/pcm"),
+            Some(self.sample_rate),
+            true,
+            label,
+        )
     }
 
     fn map_error(&self, reply: &HttpReply, _voice: &str, _listed: Option<bool>) -> ExtError {
@@ -142,6 +180,7 @@ impl Adapter for Google {
             400 if raw.contains("API_KEY_INVALID") => Reason::Auth,
             401 | 403 => Reason::Auth,
             400 if unknown_voice(&message) => Reason::BadVoice,
+            400 if about_text(&message) => Reason::Server,
             429 if message.contains("per day") || message.contains("billing") => Reason::Quota,
             429 => Reason::RateLimited,
             500..=599 => Reason::Server,
@@ -159,7 +198,31 @@ impl Adapter for Google {
         if matches!(s, 429 | 503) {
             e.retry_after = reply.retry_after;
         }
+        if s == 400 && reason == Reason::BadConfig && about_rate(&message) {
+            e.refused_param = Some(RATE_FIELD);
+        }
         e
+    }
+
+    /// A `speakingRate` the request carried and its voice refused: send the
+    /// part once more without it, and never again with it to that voice.
+    fn adapt(&self, request: &HttpRequest, error: &ExtError) -> bool {
+        if error.refused_param != Some(RATE_FIELD) {
+            return false;
+        }
+        let body: Value = request
+            .body
+            .as_deref()
+            .and_then(|b| serde_json::from_slice(b).ok())
+            .unwrap_or_default();
+        let voice = body.pointer("/voice/name").and_then(Value::as_str);
+        match voice {
+            Some(v) if body["audioConfig"].get(RATE_FIELD).is_some() => {
+                self.no_rate().insert(v.to_string());
+                true
+            }
+            _ => false,
+        }
     }
 
     fn voices(&self, key: Option<&Secret>) -> VoiceSource {
@@ -491,5 +554,35 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_text_that_is_too_long_is_a_failure_of_that_text_only() {
+        let a = adapter(json!({}));
+        for m in [
+            "This request contains sentences that are too long. Consider splitting up long \
+             sentences with sentence ending punctuation e.g. periods.",
+            "Either `input.text` or `input.ssml` is longer than the limit of 5000 bytes.",
+        ] {
+            let body = google_error(400, "INVALID_ARGUMENT", m, None);
+            let e = a.map_error(&reply(400, &body), "en-US-Voice-A", None);
+            assert_eq!(e.reason, Reason::Server, "{m}");
+        }
+        let body = google_error(400, "INVALID_ARGUMENT", "Invalid sampleRateHertz.", None);
+        let e = a.map_error(&reply(400, &body), "en-US-Voice-A", None);
+        assert_eq!(e.reason, Reason::BadConfig);
+    }
+
+    #[test]
+    fn audio_that_starts_like_text_is_still_audio() {
+        let a = adapter(json!({}));
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"{\"<A");
+        let got = a
+            .audio(
+                &reply(200, &json!({"audioContent": b64}).to_string()),
+                "Google",
+            )
+            .unwrap();
+        assert_eq!(got.samples.len(), 2);
     }
 }

@@ -57,14 +57,12 @@ impl Server {
         let id = opt_str(m, "engine")?
             .filter(|s| !s.is_empty())
             .ok_or_else(|| bad("missing 'engine'"))?;
-        let forget_key = match m.get("forget_key") {
-            None | Some(Value::Null) => true,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(bad("'forget_key' must be true or false")),
-        };
+        let forget_key = opt_bool(m, "forget_key", true)?;
         if !engines.contains(id) {
             return Err(Failure::new(Code::NotFound, format!("no engine '{id}'")));
         }
+        // Refused before the switch, not after it.
+        engines.check_file()?;
         if current == id {
             let mut set = Map::new();
             set.insert("key".into(), json!("engine"));
@@ -111,8 +109,12 @@ impl Server {
             .map(|vs| vs.iter().any(|v| v.id == saved || v.name == saved))
             .unwrap_or(false);
         if !offered {
-            if let Ok(v) = self.reader.get(Key::Voice) {
-                self.store.record("voice", &wire::setting_to_json(&v));
+            match self.reader.get(Key::Voice) {
+                // No voice is no choice of the user's: the default applies
+                // when an engine that lists it comes back.
+                Ok(sonara_reader::Value::Null) => self.store.forget("voice"),
+                Ok(v) => self.store.record("voice", &wire::setting_to_json(&v)),
+                Err(_) => {}
             }
         }
     }

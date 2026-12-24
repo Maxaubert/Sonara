@@ -39,6 +39,7 @@ pub const OS_ENGINE: EngineId = onecore::ID;
 pub use registry::Registry;
 pub use types::{
     EngineId, EngineStatus, InputLimit, LicenseClass, PcmChunk, Readiness, Reason, SendMode, Voice,
+    SAMPLE_RATES,
 };
 
 /// The PCM chunks of one synthesis, in playback order.
@@ -69,6 +70,11 @@ pub trait Engine: Send + Sync {
     /// Readiness (spec 4.1 `engine_status`); cheap, polled by the reader.
     fn status(&self) -> EngineStatus {
         EngineStatus::ready()
+    }
+    /// Whether it speaks without loading a model first. An engine may be
+    /// ready and load again when it is needed (Kokoro, unloaded while idle).
+    fn is_loaded(&self) -> bool {
+        self.status().readiness == Readiness::Ready
     }
     /// How many chunks the reader should synthesize ahead of the playing
     /// one (1..=4). A cloud engine asks for more to hide its round trip.

@@ -12,7 +12,7 @@
 //! picked in Sonara is the one heard everywhere.
 use crate::cues;
 use crate::engines::{Engines, Models};
-use crate::protocol::{bad, opt_str, reader_failure, After, Handled};
+use crate::protocol::{bad, opt_bool, opt_str, reader_failure, After, Handled};
 use crate::wire::{self, Code, Failure};
 use serde_json::{json, Map, Value};
 use sonara_engine::Error as EngineError;
@@ -55,14 +55,6 @@ fn required<'a>(m: &'a Map<String, Value>, field: &str) -> Result<&'a str, Failu
         .ok_or_else(|| bad(format!("missing '{field}'")))
 }
 
-fn flag(m: &Map<String, Value>, field: &str, default: bool) -> Result<bool, Failure> {
-    match m.get(field) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(bad(format!("'{field}' must be true or false"))),
-    }
-}
-
 /// The user's voice setting (`None`: none set).
 fn reader_voice(reader: &ReaderHandle) -> Option<String> {
     match reader.get(Key::Voice) {
@@ -101,7 +93,7 @@ pub fn add(
         Some(Value::String(s)) => Some(s.as_str()),
         Some(_) => return Err(bad("'secret' must be a string")),
     };
-    let replace = flag(m, "replace", false)?;
+    let replace = opt_bool(m, "replace", false)?;
     engines.add(engine, secret, replace)?;
     let id = engine
         .get("id")
@@ -182,7 +174,7 @@ pub fn test<G>(
         None if id == current => reader_voice(reader).unwrap_or_default(),
         None => String::new(),
     };
-    let play = flag(m, "play", true)?;
+    let play = opt_bool(m, "play", true)?;
     let rate = match reader.get(Key::Rate).map_err(reader_failure)? {
         sonara_reader::Value::Number(n) => n as u32,
         _ => 200,
@@ -226,7 +218,7 @@ pub fn models(engines: &Engines, m: &Map<String, Value>) -> Handled {
         engines.draft_models(profile, secret)?
     } else {
         let id = required(m, "engine")?;
-        engines.models(id, flag(m, "refresh", false)?)?
+        engines.models(id, opt_bool(m, "refresh", false)?)?
     };
     Ok((models_reply(engines, got), After::Nothing))
 }

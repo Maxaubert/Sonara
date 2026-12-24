@@ -1410,6 +1410,240 @@
       "fn": "pronounce",
       "input": "Since 2019 users have asked. In 2024 tests failed less.",
       "output": "Since twenty nineteen users have asked. In twenty twenty four tests failed less."
+    },
+    {
+      "name": "a_comma_with_one_or_two_digits_after_it_is_a_decimal",
+      "fn": "pronounce",
+      "input": "It has 1,5 GB free, 99,9 % done, and 12,50 EUR left.",
+      "output": "It has one point five gigabytes free, ninety nine point nine percent done, and twelve point five zero euros left."
+    },
+    {
+      "name": "a_decimal_comma_in_an_amount_of_money_is_cents",
+      "fn": "pronounce",
+      "input": "It costs €12,50, or €1,299.50 for all.",
+      "output": "It costs twelve euros and fifty cents, or one thousand two hundred and ninety nine euros and fifty cents for all."
+    },
+    {
+      "name": "comma_groups_of_three_stay_thousands",
+      "fn": "pronounce",
+      "input": "It uses 1,024 MB of 1,234,567 KB.",
+      "output": "It uses one thousand and twenty four megabytes of one million two hundred and thirty four thousand five hundred and sixty seven kilobytes."
+    },
+    {
+      "name": "a_comma_after_a_zero_is_a_decimal",
+      "fn": "pronounce",
+      "input": "0,125 GB and 1,2345 %",
+      "output": "zero point one two five gigabytes and one point two three four five percent"
+    },
+    {
+      "name": "a_decimal_comma_works_in_a_measure_range_and_before_seconds",
+      "fn": "pronounce",
+      "input": "1,5-2,5 GB in 1,5s",
+      "output": "one point five to two point five gigabytes in one point five seconds"
+    },
+    {
+      "name": "krone_amounts_take_a_dot_before_the_ore",
+      "fn": "pronounce",
+      "input": "12.50 kr or kr 12.50",
+      "output": "twelve kroner fifty or twelve kroner fifty"
+    },
+    {
+      "name": "krone_amounts_take_comma_groups",
+      "fn": "pronounce",
+      "input": "1,299 kr, NOK 1,299 and 1,299.50 kr",
+      "output": "one thousand two hundred and ninety nine kroner, one thousand two hundred and ninety nine kroner and one thousand two hundred and ninety nine kroner fifty"
+    },
+    {
+      "name": "krone_amounts_take_dot_groups",
+      "fn": "pronounce",
+      "input": "1.299 kr",
+      "output": "one thousand two hundred and ninety nine kroner"
+    },
+    {
+      "name": "the_tail_of_a_longer_number_is_no_krone_amount",
+      "fn": "pronounce",
+      "input": "about 12.5 kr",
+      "output": "about twelve point five kr"
+    },
+    {
+      "name": "a_percent_range_says_to",
+      "fn": "pronounce",
+      "input": "10-20%, 10–20%, 10 - 20% and 1.5–2,5 %",
+      "output": "ten to twenty percent, ten to twenty percent, ten to twenty percent and one point five to two point five percent"
+    },
+    {
+      "name": "a_signed_percent_is_no_range",
+      "fn": "pronounce",
+      "input": "-8.5%, +32%, from 5 -8%",
+      "output": "minus eight point five percent, plus thirty two percent, from 5 minus eight percent"
+    },
+    {
+      "name": "a_percent_after_a_label_or_a_larger_number_is_no_range",
+      "fn": "pronounce",
+      "input": "Phase 1 – 20% done, 150 - 20%",
+      "output": "Phase 1 – twenty percent done, 150 - twenty percent"
+    },
+    {
+      "name": "a_range_of_grouped_numbers_says_to",
+      "fn": "pronounce",
+      "input": "1,000–5,000 users, 1,000-5,000 users and 500–1,500 users",
+      "output": "one thousand to five thousand users, one thousand to five thousand users and five hundred to one thousand five hundred users"
+    },
+    {
+      "name": "numbers_in_other_decimal_digits_are_said_in_a_percent_or_measure",
+      "fn": "pronounce",
+      "input": "٥٠%, ५० GB and ５０%",
+      "output": "fifty percent, fifty gigabytes and fifty percent"
+    },
+    {
+      "name": "other_decimal_digits_outside_a_rule_stay_as_written",
+      "fn": "pronounce",
+      "input": "`٥٠%` and ٢٠٢٤",
+      "output": "`٥٠%` and ٢٠٢٤"
+    },
+    {
+      "name": "a_short_date_with_only_month_first_possible_is_a_date",
+      "fn": "pronounce",
+      "input": "due 12/31 and on 3/15",
+      "output": "due the thirty first of December and on the fifteenth of March"
+    },
+    {
+      "name": "a_count_after_on_is_not_a_month_first_date",
+      "fn": "pronounce",
+      "input": "It failed on 3/15 tests.",
+      "output": "It failed on three of fifteen tests."
+    },
+    {
+      "name": "one_second_after_a_clock_time_is_singular",
+      "fn": "pronounce",
+      "input": "at 10:30:01",
+      "output": "at ten thirty and one second"
+    },
+    {
+      "name": "asp_net_and_vb_net_are_spelled_before_dot_net",
+      "fn": "pronounce",
+      "input": "ASP.NET, VB.NET and .NET",
+      "output": "A S P dot net, V B dot net and dot net"
+    },
+    {
+      "name": "another_name_before_dot_net_stays_apart",
+      "fn": "pronounce",
+      "input": "ADO.NET",
+      "output": "A D O dot net"
+    },
+    {
+      "name": "a_version_after_c_plus_plus_or_c_sharp_is_a_number_of_its_own",
+      "fn": "pronounce",
+      "input": "C++17 and C#12",
+      "output": "C plus plus 17 and C sharp 12"
+    },
+    {
+      "name": "two_versions_of_c_plus_plus_are_no_fraction",
+      "fn": "pronounce",
+      "input": "C++11/14",
+      "output": "C plus plus eleven/14"
+    },
+    {
+      "name": "protocol_names_in_mixed_case_are_spelled",
+      "fn": "pronounce",
+      "input": "IPv4, IPv6, PCIe, NVMe and OAuth2",
+      "output": "I P V four, I P V six, P C I E, N V M E and oh auth two"
+    },
+    {
+      "name": "a_capitalised_sql_keyword_is_a_word",
+      "fn": "pronounce",
+      "input": "Use a LEFT JOIN",
+      "output": "Use a LEFT JOIN"
+    },
+    {
+      "name": "a_capitalised_english_word_is_a_word",
+      "fn": "pronounce",
+      "input": "the END keyword, ELSE you NEED to TRY and ADD one",
+      "output": "the END keyword, ELSE you NEED to TRY and ADD one"
+    },
+    {
+      "name": "a_capitalised_word_of_roman_letters_is_a_word",
+      "fn": "pronounce",
+      "input": "We DID it: MID, DIM, VIM, MIX and DIV",
+      "output": "We DID it: MID, DIM, VIM, MIX and DIV"
+    },
+    {
+      "name": "a_true_roman_numeral_alone_is_still_spelled",
+      "fn": "pronounce",
+      "input": "see XIV and Chapter XIV",
+      "output": "see X I V and Chapter fourteen"
+    },
+    {
+      "name": "a_drive_with_forward_slashes_is_not_read",
+      "fn": "pronounce",
+      "input": "See C:/Users/me/notes.txt, `C:/Users/me/notes.txt` and C:/Users/me/notes.txt:10.",
+      "output": "See notes dot T X T, notes dot T X T and notes dot T X T, line ten."
+    },
+    {
+      "name": "ids_is_read_as_letters_with_a_plural",
+      "fn": "pronounce",
+      "input": "the IDs and the ID",
+      "output": "the I D's and the I D"
+    },
+    {
+      "name": "numbers_with_commas_that_are_no_groups_of_three_are_a_list",
+      "fn": "pronounce",
+      "input": "1,2,3% then 10,20,30 ms and $12,34,56",
+      "output": "one, two, three percent then ten, twenty, thirty milliseconds and twelve, thirty four, fifty six dollars"
+    },
+    {
+      "name": "a_krone_amount_after_an_ellipsis_or_comma_is_an_amount",
+      "fn": "pronounce",
+      "input": "wait...100 kr and only,100 kr",
+      "output": "wait...one hundred kroner and only,one hundred kroner"
+    },
+    {
+      "name": "a_draft_version_of_c_plus_plus_is_no_factor",
+      "fn": "pronounce",
+      "input": "C++0x and C++2x",
+      "output": "C plus plus zero x and C plus plus two x"
+    },
+    {
+      "name": "a_percent_after_a_named_number_is_no_range",
+      "fn": "pronounce",
+      "input": "Week 3 – 50% done. On Windows 10 - 20% faster. Dec 24 - 50% off. Expect 10 - 20% more.",
+      "output": "Week 3 – fifty percent done. On Windows 10 - twenty percent faster. the twenty fourth of December - fifty percent off. Expect ten to twenty percent more."
+    },
+    {
+      "name": "a_share_after_on_is_not_a_month_first_date",
+      "fn": "pronounce",
+      "input": "on 3/15 of the runs and on 3/15 servers",
+      "output": "on three fifteenths of the runs and on three of fifteen servers"
+    },
+    {
+      "name": "oauth_with_a_full_version_is_said_whole",
+      "fn": "pronounce",
+      "input": "OAuth2.0",
+      "output": "oh auth two point zero"
+    },
+    {
+      "name": "a_decimal_comma_works_in_a_factor",
+      "fn": "pronounce",
+      "input": "1,5x faster",
+      "output": "one point five times faster"
+    },
+    {
+      "name": "indian_comma_groups_are_one_number",
+      "fn": "pronounce",
+      "input": "It costs 1,23,456 INR.",
+      "output": "It costs one hundred and twenty three thousand four hundred and fifty six rupees."
+    },
+    {
+      "name": "a_krone_amount_below_one_with_three_decimals_is_a_decimal",
+      "fn": "pronounce",
+      "input": "0,895 kr, 0.895 kr, kr 0,895 and 0,50 kr",
+      "output": "zero point eight nine five kroner, zero point eight nine five kroner, zero point eight nine five kroner and zero kroner fifty"
+    },
+    {
+      "name": "a_month_first_date_may_have_of_and_a_year",
+      "fn": "pronounce",
+      "input": "due 12/31 of this year",
+      "output": "due the thirty first of December of this year"
     }
   ]
 }

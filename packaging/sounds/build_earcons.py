@@ -1,16 +1,17 @@
 """Render Sonara's bundled earcons into crates/sonara-agent/sounds/.
 
-The eight WAVs compiled into the runtime (crates/sonara-agent/src/earcon.rs)
-are picks from three procedural candidate sets, chosen by ear: in #211
-make_pack.py (round 1, all kinds) and make_round2.py (round 2: question,
-reply_finished, session_changed); in #318 make_round3.py (round 3: the
-question, reply finished and restart/flush sounds). Original work, Sonara, MIT licence; no
-samples or third-party audio. Needs numpy and scipy.
+The WAVs compiled into the runtime, one per earcon kind
+(crates/sonara-agent/src/earcon.rs), are picks from three procedural
+candidate sets, chosen by ear: in #211 make_pack.py (round 1, all kinds) and
+make_round2.py (round 2: question, reply_finished, session_changed); in #318
+make_round3.py (round 3: the question, reply finished and restart/flush
+sounds). Original work, Sonara, MIT licence; no samples or third-party audio.
+Needs numpy and scipy.
 
     python packaging/sounds/build_earcons.py [out_dir]   (default: crates/sonara-agent/sounds)
     python packaging/sounds/build_earcons.py --check     (render to a temp dir, compare with SHA256SUMS)
 
-Writes the eight `<kind>.wav` files and SHA256SUMS. `nav_edge` keeps the
+Writes one `<kind>.wav` per earcon kind and SHA256SUMS. `nav_edge` keeps the
 nav tick of round 1; `nav` (restart and flush) is round 3's rewind swell
 into that tick (#318). Every kind keeps one file, so a custom `<kind>.wav`
 replaces exactly one.

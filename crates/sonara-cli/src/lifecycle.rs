@@ -3,7 +3,7 @@ use crate::client::{attach, Conn, PRODUCT};
 use crate::paths::{canonical, Paths};
 use crate::VERSION;
 use serde_json::json;
-use sonara_client::{read_runtime, start_runtime, Runtime, PROBE, RUNTIME_EXE, STOPPED};
+use sonara_client::{read_runtime, start_runtime, stopped, Runtime, PROBE, RUNTIME_EXE, STOPPED};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,11 @@ pub const START_WAIT: Duration = Duration::from_secs(20);
 /// How long a stopped runtime may take to exit.
 pub const STOP_WAIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
+/// How long to wait before `sonarad` is started again when another instance
+/// still held the home (exit code `HOME_HELD`).
+const RESTART_PAUSE: Duration = Duration::from_millis(500);
+/// `sonarad`'s exit code when another instance holds the home.
+const HOME_HELD: i32 = 3;
 
 /// A runtime of this release or a newer one, connected and armed
 /// (`keep_alive`).
@@ -59,12 +64,18 @@ pub fn serves(wanted: &str, ours: &str) -> bool {
     wanted == ours || is_older(wanted, ours)
 }
 
-/// Ask the runtime on `conn` to exit (`shutdown`, extension `system`).
+/// The runtime refused a request because it is exiting already.
+fn exiting(reply: &serde_json::Value) -> bool {
+    reply["error"]["code"] == "E_BUSY"
+}
+
+/// Ask the runtime on `conn` to exit (`shutdown`, extension `system`). One
+/// that is exiting already did not refuse: it is on its way.
 pub fn shutdown(conn: &mut Conn) -> Result<(), String> {
     let r = conn
         .request(json!({"type": "shutdown"}))
         .map_err(|e| e.to_string())?;
-    if r["ok"] == true {
+    if r["ok"] == true || exiting(&r) {
         Ok(())
     } else {
         Err(r["error"]["message"]
@@ -94,16 +105,49 @@ pub fn wait_gone(home: &Path, rt: &Runtime, timeout: Duration) -> Result<(), Str
     }
 }
 
+/// Why a start failed, when the `sonarad` it started has exited with `code`
+/// (none: a signal). `None` while a runtime can still come up.
+fn start_failure(home: &Path, code: Option<i32>) -> Option<String> {
+    match code {
+        Some(HOME_HELD) => None,
+        // It saw a stop made since the start cleared the sentinel.
+        Some(0) if stopped(home) => Some("Sonara was stopped while it started".into()),
+        Some(0) => None,
+        _ => {
+            let code = code.map_or("no exit code".to_string(), |c| format!("code {c}"));
+            let log = home.join("logs").join("sonarad.log");
+            Some(format!(
+                "{RUNTIME_EXE} exited ({code}); see {}",
+                log.display()
+            ))
+        }
+    }
+}
+
 /// Make sure a runtime of this release or a newer one runs and is armed:
 /// clear the stop sentinel, replace a runtime of an older release, start
 /// `sonarad.exe` from `exe_dir` (`--standalone` plus `extra`) when none
-/// answers.
+/// answers. Without that file a running older release is left as it is.
 pub fn ensure_running(home: &Path, exe_dir: &Path, extra: &[String]) -> Result<Running, String> {
     let _ = std::fs::remove_file(home.join(STOPPED));
     let mut replaced = None;
+    let exe = exe_dir.join(RUNTIME_EXE);
+    let have_exe = || match exe.is_file() {
+        true => Ok(()),
+        false => Err(format!("{} is missing", exe.display())),
+    };
     if let Some((rt, mut conn, h)) = attach(home, PRODUCT, true) {
         let version = version_of(&h);
-        if !replaces(&version, VERSION) {
+        let ends = !replaces(&version, VERSION)
+            && conn
+                .request(json!({"type": "get", "key": "rate"}))
+                .is_ok_and(|r| exiting(&r));
+        if ends {
+            // Stopped a moment ago: it still greets, and a new one is
+            // started once it is gone.
+            drop(conn);
+            wait_gone(home, &rt, STOP_WAIT)?;
+        } else if !replaces(&version, VERSION) {
             return Ok(Running {
                 rt,
                 conn,
@@ -111,23 +155,23 @@ pub fn ensure_running(home: &Path, exe_dir: &Path, extra: &[String]) -> Result<R
                 started: false,
                 replaced: None,
             });
+        } else {
+            // An upgrade: the runtime of an older release is still up.
+            have_exe()?;
+            shutdown(&mut conn)
+                .map_err(|e| format!("Sonara {version} is running and did not stop: {e}"))?;
+            drop(conn);
+            wait_gone(home, &rt, STOP_WAIT)?;
+            replaced = Some(version);
         }
-        // An upgrade: the runtime of an older release is still up.
-        shutdown(&mut conn)
-            .map_err(|e| format!("Sonara {version} is running and did not stop: {e}"))?;
-        drop(conn);
-        wait_gone(home, &rt, STOP_WAIT)?;
-        replaced = Some(version);
     }
-    let exe = exe_dir.join(RUNTIME_EXE);
-    if !exe.is_file() {
-        return Err(format!("{} is missing", exe.display()));
-    }
+    have_exe()?;
     std::fs::create_dir_all(home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
     let mut args = vec!["--standalone".to_string()];
     args.extend(extra.iter().cloned());
-    let mut child =
-        start_runtime(&exe, &args).map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
+    let spawn =
+        || start_runtime(&exe, &args).map_err(|e| format!("cannot start {}: {e}", exe.display()));
+    let mut child = spawn()?;
     let end = Instant::now() + START_WAIT;
     while Instant::now() < end {
         std::thread::sleep(POLL);
@@ -140,14 +184,16 @@ pub fn ensure_running(home: &Path, exe_dir: &Path, extra: &[String]) -> Result<R
                 replaced,
             });
         }
-        // Exit code 3: another instance holds the home; keep waiting for
-        // its runtime.json. Any other exit is a failed start.
         if let Ok(Some(status)) = child.try_wait() {
-            if !matches!(status.code(), Some(3) | Some(0)) {
-                return Err(format!(
-                    "sonarad.exe exited ({status}); see {}",
-                    home.join("logs").join("sonarad.log").display()
-                ));
+            if let Some(e) = start_failure(home, status.code()) {
+                return Err(e);
+            }
+            // Another instance holds the home. It may be starting (its
+            // runtime.json comes) or ending (the replaced runtime), so wait
+            // and start again.
+            if status.code() == Some(HOME_HELD) {
+                std::thread::sleep(RESTART_PAUSE);
+                child = spawn()?;
             }
         }
     }
@@ -166,15 +212,91 @@ pub enum Stopped {
     NotRunning,
 }
 
-/// Write the stop sentinel, then end the running runtime, if any.
+/// Whether process `pid` runs and is a `sonarad`: after a crash
+/// `runtime.json` stays, and its pid can belong to another program.
+#[cfg(windows)]
+fn is_runtime_process(pid: u64) -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let mut code = 0u32;
+    // SAFETY: the handle is closed below; `buf` holds `len` characters, and
+    // the call writes no more.
+    let found = unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let runs = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE;
+        let named =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        runs && named.is_ok()
+    };
+    found && is_runtime_name(&String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Whether process `pid` runs and is a `sonarad` (libproc).
+#[cfg(target_os = "macos")]
+fn is_runtime_process(pid: u64) -> bool {
+    let Ok(pid) = libc::c_int::try_from(pid) else {
+        return false;
+    };
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` holds the given size; the call writes no more.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    usize::try_from(n).is_ok_and(|n| n > 0 && is_runtime_name(&String::from_utf8_lossy(&buf[..n])))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn is_runtime_process(_pid: u64) -> bool {
+    false
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn is_runtime_name(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(RUNTIME_EXE))
+}
+
+/// Write the stop sentinel, then end the running runtime, if any. One that
+/// is still starting (no `runtime.json` yet) sees the sentinel and ends by
+/// itself; one that runs and never answers is an error.
 pub fn stop(home: &Path) -> Result<Stopped, String> {
     std::fs::create_dir_all(home)
         .and_then(|_| std::fs::write(home.join(STOPPED), b""))
         .map_err(|e| format!("cannot write {}: {e}", home.join(STOPPED).display()))?;
-    let Some((rt, mut conn, _)) = attach(home, &["system"], false) else {
-        return Ok(Stopped::NotRunning);
+    let end = Instant::now() + STOP_WAIT;
+    let (rt, mut conn, _) = loop {
+        if let Some(found) = attach(home, &["system"], false) {
+            break found;
+        }
+        let pid = read_runtime(home).and_then(|r| r.pid);
+        let Some(pid) = pid.filter(|p| is_runtime_process(*p)) else {
+            return Ok(Stopped::NotRunning);
+        };
+        if Instant::now() >= end {
+            return Err(format!("the runtime (pid {pid}) runs but does not answer"));
+        }
+        std::thread::sleep(POLL);
     };
-    shutdown(&mut conn)?;
+    if let Err(e) = shutdown(&mut conn) {
+        // It ended meanwhile (it saw the sentinel as it started).
+        drop(conn);
+        return match wait_gone(home, &rt, PROBE) {
+            Ok(()) => Ok(Stopped::Exited(rt.pid)),
+            Err(_) => Err(e),
+        };
+    }
     drop(conn);
     wait_gone(home, &rt, STOP_WAIT)?;
     Ok(Stopped::Exited(rt.pid))
@@ -339,6 +461,107 @@ mod tests {
         };
         assert_eq!(remove_old_versions(&paths), (vec![], vec![]));
         assert!(root.join("0.10.0").is_dir());
+    }
+
+    /// A runtime of `version` on `home` that is exiting: it answers `hello`,
+    /// refuses the rest with `E_BUSY` and is gone after `lasts`.
+    fn exiting_runtime(home: &Path, version: &'static str, lasts: Duration) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let file = home.join(sonara_client::RUNTIME_FILE);
+        std::fs::write(&file, json!({"port": port, "token": "t"}).to_string()).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(lasts);
+            let _ = std::fs::remove_file(file);
+        });
+        std::thread::spawn(move || {
+            for s in l.incoming().map_while(Result::ok) {
+                std::thread::spawn(move || {
+                    let mut out = s.try_clone().unwrap();
+                    for line in BufReader::new(s).lines().map_while(Result::ok) {
+                        let m: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let r = if m["type"] == "hello" {
+                            json!({"id": m["id"], "ok": true, "version": version})
+                        } else {
+                            json!({"id": m["id"], "ok": false, "error": {"code": "E_BUSY", "message": "this runtime is exiting"}})
+                        };
+                        let _ = writeln!(out, "{r}");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_stop_waits_for_a_runtime_that_is_exiting_already() {
+        let home = tmp();
+        exiting_runtime(&home, VERSION, Duration::from_millis(900));
+        assert_eq!(stop(&home), Ok(Stopped::Exited(None)));
+        assert!(!home.join(sonara_client::RUNTIME_FILE).exists());
+    }
+
+    #[test]
+    fn a_start_does_not_settle_for_a_runtime_that_is_exiting() {
+        for version in [VERSION, "0.0.1"] {
+            let home = tmp();
+            let exes = home.join("bin");
+            std::fs::create_dir_all(&exes).unwrap();
+            // No program: it is found, and starting it fails.
+            std::fs::write(exes.join(RUNTIME_EXE), b"").unwrap();
+            exiting_runtime(&home, version, Duration::from_millis(600));
+            let e = ensure_running(&home, &exes, &[]).err().unwrap();
+            assert!(e.starts_with("cannot start"), "{version}: {e}");
+        }
+    }
+
+    /// A runtime of release 0.0.1 on `home`: answers `hello` and gives the
+    /// types of the requests it got.
+    fn old_runtime(home: &Path) -> std::sync::mpsc::Receiver<String> {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::fs::write(
+            home.join(sonara_client::RUNTIME_FILE),
+            json!({"port": port, "token": "t"}).to_string(),
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming().map_while(Result::ok) {
+                let mut out = s.try_clone().unwrap();
+                for line in BufReader::new(s).lines().map_while(Result::ok) {
+                    let m: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let _ = tx.send(m["type"].as_str().unwrap().to_string());
+                    let r = json!({"id": m["id"], "ok": true, "version": "0.0.1"});
+                    let _ = writeln!(out, "{r}");
+                }
+            }
+        });
+        rx
+    }
+
+    #[test]
+    fn an_upgrade_without_its_sonarad_leaves_the_old_runtime_running() {
+        let home = tmp();
+        let asked = old_runtime(&home);
+        let empty = home.join("runtime").join(VERSION);
+        std::fs::create_dir_all(&empty).unwrap();
+        let e = ensure_running(&home, &empty, &[]).err().unwrap();
+        assert!(e.contains("is missing"), "{e}");
+        let asked: Vec<String> = asked.try_iter().collect();
+        assert_eq!(asked, vec!["hello"], "no shutdown");
+    }
+
+    #[test]
+    fn a_start_ended_by_a_stop_is_a_failure_at_once() {
+        let home = tmp();
+        assert_eq!(start_failure(&home, Some(HOME_HELD)), None);
+        assert_eq!(start_failure(&home, Some(0)), None, "another one runs");
+        assert!(start_failure(&home, Some(1)).unwrap().contains("code 1"));
+        std::fs::write(home.join(STOPPED), b"").unwrap();
+        let e = start_failure(&home, Some(0)).unwrap();
+        assert!(e.contains("stopped while it started"), "{e}");
     }
 
     #[test]

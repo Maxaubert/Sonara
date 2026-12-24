@@ -20,6 +20,9 @@
 //! - A record whose app is not running is kept (up to `RECORD_MAX_AGE`)
 //!   and applied when its app's session shows up in a later duck or
 //!   restore (#15): Windows reopens the app at the level it was left at.
+//! - A volume the user changed while ducked is kept, and a session an app
+//!   opened while it was ducked (Windows opens it at the duck level) is put
+//!   back like the app's others.
 //! - The audio engine and virtual routers are never ducked: their session
 //!   is the whole mix, Sonara's own speech included.
 //!
@@ -144,6 +147,8 @@ pub struct Ducker {
     saved: Vec<(Box<dyn AudioSession>, Record)>,
     /// Records whose restore failed; retried by the next restore.
     pending: Vec<Record>,
+    /// The ids of the sessions there were when the duck began.
+    seen: HashSet<String>,
     ducked: bool,
     /// Where failures and the startup sweep are reported (#217).
     log: Option<LogFn>,
@@ -157,6 +162,7 @@ impl Ducker {
             state,
             saved: Vec::new(),
             pending: Vec::new(),
+            seen: HashSet::new(),
             ducked: false,
             log: None,
         }
@@ -174,11 +180,6 @@ impl Ducker {
 
     pub fn is_ducked(&self) -> bool {
         self.ducked
-    }
-
-    /// The platform sessions this ducker works on.
-    pub fn sessions(&self) -> &dyn AudioSessions {
-        self.sessions.as_ref()
     }
 
     /// The records of the sessions the current duck lowered.
@@ -210,6 +211,7 @@ impl Ducker {
         let mut taken: HashSet<usize> = HashSet::new();
         let enumerated = match self.sessions.sessions() {
             Ok(list) => {
+                self.seen = list.iter().map(|s| s.id()).collect();
                 for s in list {
                     let pid = s.pid();
                     let name = s.name();
@@ -230,11 +232,16 @@ impl Ducker {
                         // level as the original.
                         continue;
                     }
-                    // An app with a pending record is still at an old duck
-                    // level: its true original is the pending one, never
-                    // the level it is stuck at (the stuck-at-30% bug).
-                    let carried = (0..self.pending.len())
-                        .find(|i| !taken.contains(i) && same_app(&self.pending[*i], pid, &name));
+                    // A session still at the old duck level of a pending
+                    // record: its true original is the pending one, never
+                    // the level it is stuck at (the stuck-at-30% bug). At
+                    // another level it is another session of the app (on
+                    // other speakers), with a level of its own.
+                    let carried = (0..self.pending.len()).find(|i| {
+                        !taken.contains(i)
+                            && same_app(&self.pending[*i], pid, &name)
+                            && at_duck_level(&self.pending[*i], &Ok(original))
+                    });
                     let id = s.id();
                     let rec = Record {
                         pid: Some(pid),
@@ -336,13 +343,22 @@ impl Ducker {
         }
     }
 
-    /// Put every lowered session back. What cannot be restored stays in
-    /// `pending` and the file.
-    pub fn restore(&mut self) {
+    /// Put every lowered session back, except one the user set to another
+    /// level since. What cannot be restored stays in `pending` and the file.
+    /// Returns those put back.
+    pub fn restore(&mut self) -> Vec<Record> {
+        let mut restored = Vec::new();
+        // Sessions whose restore just failed by the fresh lookup.
+        let mut tried = Vec::new();
         let mut failed = std::mem::take(&mut self.pending);
+        let lowered = self.saved();
         for (s, rec) in std::mem::take(&mut self.saved) {
-            if s.set_volume(rec.original).is_err() {
-                failed.push(rec);
+            if !at_duck_level(&rec, &s.volume()) {
+                continue;
+            }
+            match s.set_volume(rec.original) {
+                Ok(()) => restored.push(rec),
+                Err(_) => failed.push(rec),
             }
         }
         if !failed.is_empty() {
@@ -355,11 +371,18 @@ impl Ducker {
                         ));
                     }
                     failed = sweep.left();
+                    restored.extend(sweep.restored);
+                    tried = sweep.failed_ids;
                 }
                 Err(e) => self.note(&format!(
                     "restore failed: cannot enumerate audio sessions: {e}"
                 )),
             }
+        }
+        if !lowered.is_empty() {
+            let (put_back, left) = self.restore_new(&lowered, &tried);
+            restored.extend(put_back);
+            failed.extend(left);
         }
         self.ducked = false;
         if failed.is_empty() {
@@ -368,16 +391,79 @@ impl Ducker {
             write_state(&self.state, &failed);
         }
         self.pending = failed;
+        restored
+    }
+
+    /// Put back the sessions the apps of `lowered` opened while they were
+    /// ducked: a new id, still at the duck level. The sessions in `tried`
+    /// have a record already. Returns a record for each put back and for
+    /// each that failed.
+    fn restore_new(&self, lowered: &[Record], tried: &[String]) -> (Vec<Record>, Vec<Record>) {
+        let mut restored = Vec::new();
+        let mut failed = Vec::new();
+        for s in self.sessions.sessions().unwrap_or_default() {
+            let (id, name, pid) = (s.id(), s.name(), s.pid());
+            if id.is_empty() || name.is_empty() || self.seen.contains(&id) || tried.contains(&id) {
+                continue;
+            }
+            let Ok(level) = s.volume() else { continue };
+            let same = |r: &&Record| {
+                r.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+                    && at_duck_level(r, &Ok(level))
+            };
+            let Some(r) = lowered
+                .iter()
+                .filter(same)
+                .find(|r| r.pid == Some(pid))
+                .or_else(|| lowered.iter().find(same))
+            else {
+                continue;
+            };
+            let rec = Record {
+                pid: Some(pid),
+                id: Some(id),
+                ..r.clone()
+            };
+            match s.set_volume(rec.original) {
+                Ok(()) => restored.push(rec),
+                Err(_) => failed.push(rec),
+            }
+        }
+        (restored, failed)
+    }
+
+    /// Try the pending records once more (while nothing is ducked); returns
+    /// those put back. Failures are not reported again.
+    pub fn retry(&mut self) -> Vec<Record> {
+        if self.ducked || self.pending.is_empty() {
+            return Vec::new();
+        }
+        let Ok(sweep) = restore_records(self.sessions.as_ref(), &self.pending) else {
+            return Vec::new();
+        };
+        self.pending = sweep.left();
+        if self.pending.is_empty() {
+            state_file::clear(&self.state);
+        } else {
+            write_state(&self.state, &self.pending);
+        }
+        sweep.restored
     }
 }
 
 /// What `restore_records` did with each record.
 #[derive(Debug, Default)]
 pub struct Sweep {
-    /// Put back (or found changed since, so left as it is).
+    /// Put back.
     pub restored: Vec<Record>,
+    /// Found at another level, so changed since: left as it is.
+    pub changed: Vec<Record>,
     /// Matched a live session whose `set_volume` failed: kept.
     pub failed: Vec<Record>,
+    /// The ids of the live sessions of `failed`.
+    pub failed_ids: Vec<String>,
     /// No live session (the app is not running): kept for when it is back.
     pub waiting: Vec<Record>,
     /// Older than `RECORD_MAX_AGE` with nothing to restore: dropped.
@@ -452,11 +538,14 @@ pub fn restore_records(sessions: &dyn AudioSessions, records: &[Record]) -> Resu
         let at = *r.at.get_or_insert(now);
         match pick[i] {
             // Found by its identity at another level: changed since.
-            Some(j) if !at_duck_level(&r, &levels[j]) => out.restored.push(r),
+            Some(j) if !at_duck_level(&r, &levels[j]) => out.changed.push(r),
             Some(j) => match live[j].set_volume(r.original) {
                 Ok(()) => out.restored.push(r),
                 Err(_) if now.saturating_sub(at) > max => out.expired.push(r),
-                Err(_) => out.failed.push(r),
+                Err(_) => {
+                    out.failed_ids.push(ids[j].clone());
+                    out.failed.push(r);
+                }
             },
             None if now.saturating_sub(at) > max => out.expired.push(r),
             None => out.waiting.push(r),

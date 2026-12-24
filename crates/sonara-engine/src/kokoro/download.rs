@@ -27,6 +27,9 @@ pub const MODEL_SUBDIR: &str = "kokoro/v1.0";
 pub const MODEL_FILE: &str = "kokoro-v1.0.onnx";
 pub const VOICES_FILE: &str = "voices-v1.0.bin";
 const MARKER: &str = "verified.json";
+/// A download that gets no byte for this long is broken: the attempt ends,
+/// and a retry resumes it.
+pub const STALL: Duration = Duration::from_secs(45);
 
 /// One file to fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,13 +137,14 @@ fn modified_ns(meta: &fs::Metadata) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-fn agent() -> ureq::Agent {
-    crate::http::agent(crate::http::Timeouts {
+fn agent(silence: Duration) -> ureq::Agent {
+    let timeouts = crate::http::Timeouts {
         connect: Duration::from_secs(15),
         recv_response: Duration::from_secs(30),
-        // A whole file (325 MB) on a slow line; a stall ends the attempt.
+        // A whole file (325 MB) on a slow line; `silence` ends a stall.
         recv_body: Duration::from_secs(60 * 60),
-    })
+    };
+    crate::http::download_agent(timeouts, silence)
 }
 
 impl Manager {
@@ -154,8 +158,14 @@ impl Manager {
                 failures: 0,
                 running: false,
             }),
-            agent: agent(),
+            agent: agent(STALL),
         }
+    }
+
+    /// End an attempt when nothing arrives for `silence` (default `STALL`).
+    pub fn with_stall(mut self, silence: Duration) -> Manager {
+        self.agent = agent(silence);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

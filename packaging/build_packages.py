@@ -14,8 +14,9 @@ both tarballs. @sonara/player is never built here: it is private (not
 published).
 
 Needs first: cargo build -p sonarad --release; python packaging/runtime_dlls.py
-stage target/release; npm ci in clients/ts; python -m pip install build twine
-(both are in the dev dependency group). ci.yml (clients job) and
+stage target/release; npm ci in clients/ts; python -m pip install -r
+packaging/requirements-publish.txt (the pinned versions the workflows use;
+the dev dependency group has build and twine unpinned). ci.yml (clients job) and
 packaging/gate.py (sdk gate) run it with --publish-dry-run; release.yml runs it
 to build what it publishes. Prints one line per built file.
 """
@@ -24,18 +25,23 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tarfile
 import zipfile
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLIENT_TS = REPO_ROOT / "clients" / "ts"
 NPM_RUNTIME = REPO_ROOT / "packaging" / "npm-runtime"
 CLIENT_PY = REPO_ROOT / "clients" / "python"
+
+# The pinned build tools, relative to REPO_ROOT (pip splits PIP_CONSTRAINT at
+# spaces, which an absolute path may hold).
+BUILD_PINS = "packaging/requirements-publish.txt"
 
 # What each published package must contain (paths inside the package).
 TS_REQUIRED = ("package.json", "README.md", "LICENSE", "dist/cjs/index.js", "dist/cjs/index.d.ts",
@@ -80,8 +86,14 @@ def sdist_files(path: Path) -> List[str]:
         return [m.name.split("/", 1)[1] for m in t.getmembers() if m.isfile() and "/" in m.name]
 
 
-def _run(argv: List[str], cwd: Path) -> str:
-    r = subprocess.run([str(a) for a in argv], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8")
+def build_env() -> Dict[str, str]:
+    """The environment of ``python -m build``: its isolated environment takes
+    setuptools at the pinned version."""
+    return {**os.environ, "PIP_CONSTRAINT": BUILD_PINS}
+
+
+def _run(argv: List[str], cwd: Path, env: Optional[Dict[str, str]] = None) -> str:
+    r = subprocess.run([str(a) for a in argv], cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         raise SystemExit("build_packages: {0} failed (in {1}):\n{2}\n{3}".format(
             " ".join(str(a) for a in argv), cwd, r.stdout[-3000:], r.stderr[-3000:]))
@@ -122,7 +134,7 @@ def build_python(out: Path, version: str) -> List[Path]:
     out.mkdir(parents=True, exist_ok=True)
     py = sys.executable
     # Builds the sdist, then the wheel from it (isolated environments).
-    _run([py, "-m", "build", "--outdir", out, CLIENT_PY], REPO_ROOT)
+    _run([py, "-m", "build", "--outdir", out, CLIENT_PY], REPO_ROOT, build_env())
     wheels = sorted(out.glob("sonara_client-{0}-*.whl".format(version)))
     sdists = sorted(out.glob("sonara_client-{0}.tar.gz".format(version)))
     if len(wheels) != 1 or len(sdists) != 1:

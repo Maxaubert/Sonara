@@ -17,7 +17,9 @@
 //! the tech-term pronunciations cited in the survey. Day-first dates, "the
 //! twelfth of December", are the owner's choice (2026-10-13).
 use crate::code_speech;
-use crate::numbers::{cardinal, cardinal_str, decimal, ordinal, plural, spell_digits, year};
+use crate::numbers::{
+    ascii_digits, cardinal, cardinal_str, decimal, ordinal, plural, spell_digits, year,
+};
 use regex::{Captures, Regex};
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -271,13 +273,15 @@ const TECH_SYMBOLS: &[(&str, &str)] = &[
     ("C#", "C sharp"),
     ("F#", "F sharp"),
     ("Q#", "Q sharp"),
-    (".NET", "dot net"),
     ("ASP.NET", "A S P dot net"),
+    ("VB.NET", "V B dot net"),
+    (".NET", "dot net"),
     ("Node.js", "node J S"),
     ("Vue.js", "view J S"),
     ("Next.js", "next J S"),
     ("Nuxt.js", "nuxt J S"),
     ("Express.js", "express J S"),
+    ("OAuth2.0", "oh auth two point zero"),
     ("Wi-Fi", "why fy"),
     ("Tcl/Tk", "tickle T K"),
     ("CI/CD", "C I C D"),
@@ -383,6 +387,11 @@ static TECH: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
         ("AAA", "triple A"),
         ("DevOps", "dev ops"),
         ("OAuth", "oh auth"),
+        ("OAuth2", "oh auth two"),
+        ("IPv4", "I P V four"),
+        ("IPv6", "I P V six"),
+        ("PCIe", "P C I E"),
+        ("NVMe", "N V M E"),
         ("stdin", "standard in"),
         ("stdout", "standard out"),
         ("stderr", "standard error"),
@@ -433,7 +442,7 @@ static KEEP: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|
         "ANSI", "QWERTY", "CERN", "DARPA", "NASDAQ", "FEMA", "UNICEF", "UNESCO", "OPEC", "AIDS",
         "COVID", "CRISPR", "HIPAA", "ASAP", "AWOL", "FOMO", "YOLO", "EULA", "SIM", "PIN", "VAT",
         "IMAX", "FIFA", "UEFA", "LASER", "RADAR", "SONAR", "SCUBA", "LIDAR", "FAQ", "MIME", "TIFF",
-        "WIP", "README",
+        "WIP", "README", "MIX", "DIV",
     ]
     .into_iter()
     .collect()
@@ -451,13 +460,13 @@ const COMMON: &[&str] = &[
     "MAY", "IDEA", "AREA", "DATA", "BODY", "KEY", "KEYS", "TYPE", "FILE", "PATH", "HOME", "USER",
     "SAVE", "LOAD", "TODO", "FIXME", "HACK", "XXX", "EOF", "AUTO", "BOTH", "FROM", "INTO", "WITH",
     "THIS", "THAT", "HAVE", "WERE", "WHAT", "WHEN", "HERE", "THERE", "OVER", "UNDER", "ABOUT",
-    "AFTER", "BEFORE", "AGAIN", "AWAY", "BACK", "DOWN", "DONT", "CANT", "WONT",
+    "AFTER", "BEFORE", "AGAIN", "AWAY", "BACK", "DOWN", "DONT", "CANT", "WONT", "JOIN", "END",
+    "ADD", "ELSE", "KEEP", "NEED", "MAIN", "YOUR", "ASK", "TRY", "LOOK", "GOOD", "REAL", "BEEN",
+    "SAID", "YEAR", "SOON", "ROOT", "LOOP", "BOOL", "DOES", "ONCE", "TWO", "OWN",
 ];
 
 /// Spelled even though they make a word (survey: forced letters).
-const FORCED: &[&str] = &[
-    "OS", "ID", "IT", "CI", "IO", "US", "LED", "MIT", "PNG", "IDs",
-];
+const FORCED: &[&str] = &["OS", "ID", "IT", "CI", "IO", "US", "LED", "MIT", "PNG"];
 
 /// Brand names in mixed case read as they are, never split into words.
 const BRANDS: &[&str] = &[
@@ -619,8 +628,16 @@ fn url_words(url: &str) -> String {
     out
 }
 
+/// The numerals people write: `DID` and `VIM` have only roman letters, but
+/// are no numbers.
+static ROMAN: LazyLock<Regex> =
+    LazyLock::new(|| re("^M{0,4}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$"));
+
 /// A roman numeral's value (I to MMMM), if it is one.
 fn roman(s: &str) -> Option<u64> {
+    if !ROMAN.is_match(s) {
+        return None;
+    }
     let val = |c| match c {
         'I' => Some(1),
         'V' => Some(5),
@@ -692,15 +709,65 @@ const UNITS: &[(&str, &str, &str, bool)] = &[
     ("l", "litre", "litres", true),
     ("L", "litre", "litres", true),
     ("m", "m", "m", false),
+    ("rem", "rem", "rem", false),
+    ("em", "em", "em", false),
+    ("vh", "V H", "V H", false),
+    ("vw", "V W", "V W", false),
+    // Scales ("1.5M rows"). Last: a unit that starts with the same letter
+    // is tried first.
+    ("k", "thousand", "thousand", false),
+    ("K", "thousand", "thousand", false),
+    ("M", "million", "million", false),
+    ("bn", "billion", "billion", false),
+    ("B", "billion", "billion", false),
 ];
+
+/// A scale letter that names something else: a screen size ("4k"), the
+/// American pension ("401k"), and `K` or `B` after a whole number ("a 7B model", "step 2B").
+fn scale_is_a_name(number: &str, unit: &str) -> bool {
+    match unit {
+        "k" => matches!(number, "4" | "8" | "401"),
+        "K" | "B" => !number.contains('.'),
+        _ => false,
+    }
+}
+
+/// A written number in plain form ("1,024" is "1024", "1,5" is "1.5").
+/// Commas group thousands when every group after the first has three digits
+/// (or as in India: "1,23,456");
+/// else a single comma is a decimal comma ("12,50", also "0,125" and
+/// "1234,567"), and more of them make a list, left as it is ("1,2,3").
+fn plain_number(n: &str) -> String {
+    let n = ascii_digits(n).replace(['\u{00A0}', '\u{202F}', '\u{2009}'], "");
+    let whole = n.split('.').next().unwrap_or("");
+    let Some((first, rest)) = whole.split_once(',') else {
+        return n;
+    };
+    let thousands = first.len() <= 3 && rest.split(',').all(|g| g.len() == 3);
+    let lakhs = first.len() <= 2
+        && rest
+            .rsplit_once(',')
+            .is_some_and(|(mid, last)| last.len() == 3 && mid.split(',').all(|g| g.len() == 2));
+    if first != "0" && (thousands || lakhs) {
+        n.replace(',', "")
+    } else if n.contains('.') || rest.contains(',') {
+        n
+    } else {
+        format!("{first}.{rest}")
+    }
+}
 
 /// A number as words: digits with separators, a decimal, a sign.
 fn number_words(sign: &str, n: &str) -> String {
-    let n = n.replace([',', '\u{00A0}', '\u{202F}', '\u{2009}'], "");
-    let w = match n.split_once('.') {
-        Some((i, f)) => decimal(i, f),
-        None => cardinal_str(&n),
-    };
+    let n = plain_number(n);
+    let w = n
+        .split(',')
+        .map(|n| match n.split_once('.') {
+            Some((i, f)) => decimal(i, f),
+            None => cardinal_str(n),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     match sign {
         "" => w,
         // "+32%" (#303)
@@ -739,8 +806,10 @@ struct Rules {
     nok_after: Regex,
     iso_money_after: Regex,
     iso_money_before: Regex,
+    scale_range: Regex,
     measure: Regex,
     percent: Regex,
+    percent_range: Regex,
     times_x: Regex,
     bits: Regex,
     ampm: Regex,
@@ -757,6 +826,7 @@ struct Rules {
     ordinal: Regex,
     decimal: Regex,
     grouped: Regex,
+    grouped_range: Regex,
     negative: Regex,
     leading_zero: Regex,
     decade: Regex,
@@ -787,7 +857,7 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         url: re(r"https?://[^\s<>()\[\]]+"),
         email: re(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
         path: re(
-            r"(?:[A-Za-z]:\\|~[\\/]|\.{1,2}[\\/]|/)?(?:[\p{L}\p{N}_.@-]+[\\/])*[\p{L}\p{N}_@-][\p{L}\p{N}_.@-]*\.[A-Za-z][A-Za-z0-9]{0,6}(?::\d+(?::\d+)?)?",
+            r"(?:\b[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|/)?(?:[\p{L}\p{N}_.@-]+[\\/])*[\p{L}\p{N}_@-][\p{L}\p{N}_.@-]*\.[A-Za-z][A-Za-z0-9]{0,6}(?::\d+(?::\d+)?)?",
         ),
         iso: re(
             r"([0-9]{4})-([0-9]{2})-([0-9]{2})(?:T([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]+)?)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?",
@@ -816,19 +886,27 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
             r"([Tt]el|[Pp]hone|[Rr]ing|[Cc]all|[Mm]obile|[Mm]obil)\.?:? ((?:\d{2,4}[ -]){1,5}\d{2,4})",
         ),
         money: re(
-            r"([$£€])(\d[\d,]*(?:\.\d+)?)(?:\s?(bn|million|billion|thousand|trillion|k|K|m|M|b|B)\b)?(?:\s?[-–]\s?[$£€]?(\d[\d,]*(?:\.\d+)?)(?:\s?(bn|million|billion|thousand|trillion|k|K|m|M|b|B)\b)?)?",
+            r"([$£€])(\d(?:[\d,]*\d)?(?:\.\d+)?)(?:\s?(bn|million|billion|thousand|trillion|k|K|m|M|b|B)\b)?(?:\s?[-–]\s?[$£€]?(\d(?:[\d,]*\d)?(?:\.\d+)?)(?:\s?(bn|million|billion|thousand|trillion|k|K|m|M|b|B)\b)?)?",
         ),
-        nok_before: re(r"(?:NOK|kr\.?) ?(\d{1,3}(?:[ .]\d{3})+|\d+)(?:,(\d{2}|-))?"),
-        nok_after: re(r"(\d{1,3}(?:[ .]\d{3})+|\d+)(?:,(\d{2}|-))? ?(?:kr|NOK)"),
-        iso_money_after: re(r"(\d[\d,]*(?:\.\d+)?) ?(USD|EUR|GBP|SEK|DKK|JPY|CHF|CAD|AUD|CNY|INR)"),
+        nok_before: re(r"(?:NOK|kr\.?) ?(\d{1,3}(?:[ .,]\d{3})+|\d+)(?:[.,](\d{2}|-))?"),
+        nok_after: re(r"(\d{1,3}(?:[ .,]\d{3})+|\d+)(?:[.,](\d{2}|-))? ?(?:kr|NOK)"),
+        iso_money_after: re(
+            r"(\d(?:[\d,]*\d)?(?:\.\d+)?) ?(USD|EUR|GBP|SEK|DKK|JPY|CHF|CAD|AUD|CNY|INR)",
+        ),
         iso_money_before: re(
-            r"(USD|EUR|GBP|SEK|DKK|JPY|CHF|CAD|AUD|CNY|INR) ?(\d[\d,]*(?:\.\d+)?)",
+            r"(USD|EUR|GBP|SEK|DKK|JPY|CHF|CAD|AUD|CNY|INR) ?(\d(?:[\d,]*\d)?(?:\.\d+)?)",
+        ),
+        scale_range: re(
+            r"(\d(?:[\d,]*\d)?(?:\.\d+)?(?:[kKMB]|bn)) ?[-–] ?(\d(?:[\d,]*\d)?(?:\.\d+)?(?:[kKMB]|bn))",
         ),
         measure: re(&format!(
-            r"(-?)(?:(\d+(?:\.\d+)?) ?[-–] ?)?(\d[\d,]*(?:\.\d+)?)( ?)({units})"
+            r"(-?)(?:(\d(?:[\d,]*\d)?(?:\.\d+)?) ?[-–] ?)?(\d(?:[\d,]*\d)?(?:\.\d+)?)( ?)({units})"
         )),
-        percent: re(r"([-+]?)(\d[\d,]*(?:\.\d+)?) ?%"),
-        times_x: re(r"(\d+(?:\.\d+)?)[x×]"),
+        percent: re(r"([-+]?)(\d(?:[\d,]*\d)?(?:\.\d+)?) ?%"),
+        percent_range: re(
+            r"([-+]?)(\d(?:[\d,]*\d)?(?:\.\d+)?)( ?– ?| - |-)(\d(?:[\d,]*\d)?(?:\.\d+)?) ?%",
+        ),
+        times_x: re(r"(\d(?:[\d,]*\d)?(?:\.\d+)?)[x×]"),
         bits: re(
             r"(\d+)-(bit|core|inch|byte|day|hour|minute|second|week|month|year|page|step|part|point|line)",
         ),
@@ -854,6 +932,9 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         ordinal: re(r"(\d+)(st|nd|rd|th)"),
         decimal: re(r"(-?)(\d*)\.(\d+)"),
         grouped: re(r"(-?)(\d{1,3}(?:(?:,|\u{00A0}|\u{202F}|\u{2009})\d{3})+(?:\.\d+)?)"),
+        grouped_range: re(
+            r"(\d{1,3}(?:,\d{3})+) ?[-–] ?(\d{1,3}(?:,\d{3})+)|(\d{1,3})[-–](\d{1,3}(?:,\d{3})+)",
+        ),
         negative: re(r"-(\d+)"),
         leading_zero: re(r"0\d+"),
         decade: re(r"'?(\d{2,4})'?s"),
@@ -1068,7 +1149,15 @@ fn user(t: &str, kept: &mut Vec<String>) -> String {
 static TECH_SYMBOL_RES: LazyLock<Vec<(&'static str, &'static str, Regex)>> = LazyLock::new(|| {
     TECH_SYMBOLS
         .iter()
-        .map(|(t, s)| (*t, *s, re(&regex::escape(t))))
+        .map(|(t, s)| {
+            // A version may follow a symbol ("C++17", "C++2x").
+            let version = if t.ends_with(char::is_alphanumeric) {
+                ""
+            } else {
+                r"(?:(\d+)(x\b)?)?"
+            };
+            (*t, *s, re(&format!("{}{version}", regex::escape(t))))
+        })
         .collect()
 });
 static PLACEHOLDER: LazyLock<Regex> =
@@ -1091,10 +1180,24 @@ fn tech_symbols(t: &str) -> String {
             continue;
         }
         let cur = out.clone();
-        out = each(&cur, pat, |_, s, e| {
+        out = each(&cur, pat, |c, s, e| {
             let left_ok = !wordy(prev(&cur, s)) || !term.starts_with(|c: char| c.is_alphanumeric());
             let right_ok = !wordy(next(&cur, e)) || !term.ends_with(|c: char| c.is_alphanumeric());
-            (left_ok && right_ok && !matches!(prev(&cur, s), Some('.'))).then(|| (*say).to_string())
+            if !left_ok || !right_ok || matches!(prev(&cur, s), Some('.')) {
+                return None;
+            }
+            // A name before `.NET` and what follows `C++` stay words of
+            // their own; "C++11/14" is no fraction.
+            let lead = if wordy(prev(&cur, s)) { " " } else { "" };
+            let tail = match c.get(1).map(|v| v.as_str()) {
+                // Not "two times".
+                Some(v) if c.get(2).is_some() => format!(" {} x", cardinal_str(v)),
+                Some(v) if next(&cur, e) == Some('/') => format!(" {}", cardinal_str(v)),
+                Some(v) => format!(" {v}"),
+                None if next(&cur, e).is_some_and(char::is_alphanumeric) => " ".into(),
+                None => String::new(),
+            };
+            Some(format!("{lead}{say}{tail}"))
         });
     }
     out
@@ -1292,7 +1395,7 @@ fn money(t: &str) -> String {
             "£" => ("pound", "pounds", "penny", "pence"),
             _ => ("euro", "euros", "cent", "cents"),
         };
-        let amount = c[2].replace(',', "");
+        let amount = plain_number(&c[2]);
         // " million" after an amount, said before the currency.
         let scale = |i: usize| {
             c.get(i).map_or("", |m| match m.as_str() {
@@ -1310,11 +1413,14 @@ fn money(t: &str) -> String {
             return Some(format!(
                 "{}{first} to {}{second} {many}",
                 number_words("", &amount),
-                number_words("", &to.as_str().replace(',', ""))
+                number_words("", to.as_str())
             ));
         }
         if c.get(3).is_some() {
             return Some(format!("{}{} {many}", number_words("", &amount), scale(3)));
+        }
+        if amount.contains(',') {
+            return Some(format!("{} {many}", number_words("", &amount)));
         }
         let (whole, cents) = match amount.split_once('.') {
             Some((w, f)) if f.len() <= 2 => (
@@ -1341,7 +1447,14 @@ fn money(t: &str) -> String {
         })
     });
     let kroner = |amount: &str, ore: Option<&str>| -> Option<String> {
-        let n: u64 = amount.replace([' ', '.'], "").parse().ok()?;
+        // "0,895 kr" has decimals, no thousands.
+        if ore.is_none() && (amount.starts_with("0.") || amount.starts_with("0,")) {
+            return Some(format!(
+                "{} kroner",
+                number_words("", &amount.replace(',', "."))
+            ));
+        }
+        let n: u64 = amount.replace([' ', '.', ','], "").parse().ok()?;
         let ore = ore.filter(|o| *o != "-" && *o != "00");
         let unit = if n == 1 && ore.is_none() {
             "krone"
@@ -1362,7 +1475,11 @@ fn money(t: &str) -> String {
     });
     let cur = t.clone();
     let t = each(&cur, &r.nok_after, |c, s, e| {
-        if !free(&cur, s, e) {
+        // The tail of a longer number ("12.5 kr") is no amount.
+        let tail = cur[..s]
+            .strip_suffix(['.', ','])
+            .is_some_and(|h| h.ends_with(char::is_numeric));
+        if !free(&cur, s, e) || tail {
             return None;
         }
         kroner(&c[1], c.get(2).map(|m| m.as_str()))
@@ -1403,12 +1520,53 @@ fn money(t: &str) -> String {
 
 fn measures(t: &str) -> String {
     let r = &*RULES;
-    let t = each(t, &r.percent, |c, s, e| {
-        if !free_left(t, s, e) && !(c[1].is_empty() && !wordy(prev(t, s))) {
+    let t = each(t, &r.percent_range, |c, s, e| {
+        let (from, to): (f64, f64) = (
+            plain_number(&c[2]).parse().ok()?,
+            plain_number(&c[4]).parse().ok()?,
+        );
+        // "150 - 20%" and "Phase 1 - 20% done" are no ranges.
+        if !free_left(t, s, e) || from >= to || (c[3].contains(' ') && named_number(t, s)) {
             return None;
         }
         let sign = if sign_ok(t, s) { &c[1] } else { "" };
+        Some(format!(
+            "{} to {} percent",
+            number_words(sign, &c[2]),
+            number_words("", &c[4])
+        ))
+    });
+    let cur = t.clone();
+    let t = each(&cur, &r.percent, |c, s, e| {
+        if !free_left(&cur, s, e) && !(c[1].is_empty() && !wordy(prev(&cur, s))) {
+            return None;
+        }
+        let sign = if sign_ok(&cur, s) { &c[1] } else { "" };
         Some(format!("{} percent", number_words(sign, &c[2])))
+    });
+    // "10k-20k" has its scale twice: each number is read with its own.
+    let cur = t.clone();
+    let t = each(&cur, &r.scale_range, |c, s, e| {
+        if !free(&cur, s, e) {
+            return None;
+        }
+        let split = |t: &str| {
+            let at = t.find(|ch: char| ch.is_ascii_alphabetic())?;
+            let word = UNITS.iter().find(|u| u.0 == &t[at..])?.2;
+            Some((t[..at].to_string(), t[at..].to_string(), word))
+        };
+        let ((a, ua, wa), (b, ub, wb)) = (split(&c[1])?, split(&c[2])?);
+        let name = |n: &str, u: &str| scale_is_a_name(&plain_number(n), u);
+        // One decision for both ends: "7B-70B" are two names, and one end
+        // that is a scale ("0.5B-72B") makes the other one too.
+        if name(&a, &ua) && name(&b, &ub) {
+            return Some(format!("{} to {}", &c[1], &c[2]));
+        }
+        Some(format!(
+            "{} {wa} to {} {wb}",
+            number_words("", &a),
+            number_words("", &b)
+        ))
     });
     let cur = t.clone();
     let t = each(&cur, &r.measure, |c, s, e| {
@@ -1420,12 +1578,21 @@ fn measures(t: &str) -> String {
         {
             return None;
         }
-        if *spaced && c[4].is_empty() && !c[3].contains('.') {
+        if *spaced && c[4].is_empty() && !plain_number(&c[3]).contains('.') {
             return None;
         }
         // A lone capital or `h`/`m` after a space is a word, not a unit
         // ("2 V eight"): those units are written against the number.
-        if matches!(unit, "V" | "W" | "h" | "m") && !c[4].is_empty() {
+        if matches!(unit, "V" | "W" | "h" | "m" | "k" | "K" | "M" | "B") && !c[4].is_empty()
+            || c.get(2).is_none() && scale_is_a_name(&plain_number(&c[3]), unit)
+        {
+            return None;
+        }
+        // "Qwen 2.5-7B" is a version and a size, no range.
+        if c.get(2).is_some()
+            && matches!(unit, "k" | "K" | "M" | "bn" | "B")
+            && named_number(&cur, s)
+        {
             return None;
         }
         let sign = if sign_ok(&cur, s) { &c[1] } else { "" };
@@ -1525,7 +1692,8 @@ fn times(t: &str) -> String {
                 return None;
             }
             if sec > 0 {
-                w.push_str(&format!(" and {} seconds", cardinal(sec)));
+                let s = if sec == 1 { "" } else { "s" };
+                w.push_str(&format!(" and {} second{s}", cardinal(sec)));
             }
         }
         Some(w)
@@ -1553,7 +1721,24 @@ fn dates(t: &str) -> String {
         if !free(&cur, s, e) {
             return None;
         }
-        let (d, m): (u64, u64) = (c[2].parse().ok()?, c[3].parse().ok()?);
+        let (a, b): (u64, u64) = (c[2].parse().ok()?, c[3].parse().ok()?);
+        // Day first, unless only month first makes a date ("due 12/31")
+        // and it is no count ("on 3/15 tests", "on 3/15 of the runs").
+        let (d, m) = if b > 12 && a <= 12 {
+            let after = word_after(&cur, e);
+            let share = cur[e..].starts_with(" of ")
+                && !matches!(
+                    word_after(&cur, e + 4).as_str(),
+                    w if w.starts_with(|ch: char| ch.is_ascii_digit())
+                        || matches!(w, "this" | "last" | "next" | "each" | "every")
+                );
+            if share || COUNT_NOUNS.contains(&after.as_str()) {
+                return None;
+            }
+            (b, a)
+        } else {
+            (a, b)
+        };
         Some(format!(
             "{} {}",
             &c[1],
@@ -1636,6 +1821,28 @@ const NUMBER_LIST_WORDS: &[&str] = &[
     "pr", "prs", "ticket", "tickets", "step", "steps", "item", "items",
 ];
 
+/// Words that name one numbered thing: `Week 3 - 50%` is no range.
+const LABELS: &[&str] = &[
+    "phase",
+    "stage",
+    "part",
+    "chapter",
+    "section",
+    "level",
+    "round",
+    "task",
+    "test",
+    "option",
+    "sprint",
+    "milestone",
+    "tier",
+    "day",
+    "week",
+    "month",
+    "quarter",
+    "year",
+];
+
 /// Things counted, after a number: `3/5 tests pass` is a count, not a
 /// fraction, and `in 1500 chunks` is not a year. Plural only: `1/2 page`
 /// is a fraction.
@@ -1666,6 +1873,11 @@ const COUNT_NOUNS: &[&str] = &[
     "issues",
     "errors",
     "warnings",
+    "servers",
+    "machines",
+    "platforms",
+    "attempts",
+    "builds",
     "crates",
     "packages",
     "modules",
@@ -1688,6 +1900,31 @@ fn word_after(t: &str, e: usize) -> String {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase()
+}
+
+/// The word right before `t[s..]`, lowercased ("" if none).
+fn word_before(t: &str, s: usize) -> String {
+    t[..s]
+        .trim_end()
+        .rsplit(|ch: char| !ch.is_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// The number at `t[s..]` belongs to the word before it: a label ("Week 3"),
+/// a month, or a name, capitalised inside a sentence ("on Windows 10").
+fn named_number(t: &str, s: usize) -> bool {
+    let w = word_before(t, s);
+    let before = t[..s].trim_end();
+    let head = &before[..before.len() - w.len()];
+    let name = before[head.len()..].starts_with(|c: char| c.is_ascii_uppercase())
+        && head
+            .trim_end_matches(' ')
+            .ends_with(|c: char| !matches!(c, '.' | '!' | '?' | ':' | '\n'));
+    name || LABELS.contains(&w.as_str())
+        || NUMBER_LIST_WORDS.contains(&w.as_str())
+        || month_of(&w).is_some()
 }
 
 /// `t[e..]` goes on with "to <n>" where n is not a year: a range of plain
@@ -1860,6 +2097,13 @@ fn numbers(t: &str) -> String {
         }
         let sign = if sign_ok(&cur, s) { &c[1] } else { "" };
         Some(number_words(sign, &c[2].replace(' ', "")))
+    });
+    let cur = t.clone();
+    let t = each(&cur, &r.grouped_range, |c, s, e| {
+        let a = plain_number(c.get(1).or(c.get(3))?.as_str());
+        let b = plain_number(c.get(2).or(c.get(4))?.as_str());
+        let (x, y): (u64, u64) = (a.parse().ok()?, b.parse().ok()?);
+        (free_left(&cur, s, e) && x < y).then(|| format!("{} to {}", cardinal(x), cardinal(y)))
     });
     let cur = t.clone();
     let t = each(&cur, &r.grouped, |c, s, e| {
@@ -2175,7 +2419,7 @@ fn words(t: &str) -> String {
             return None;
         }
         let base = &c[1];
-        if TECH.contains_key(&c[0]) || KEEP.contains(&c[0]) || c[0] == *"IDs" && false {
+        if TECH.contains_key(&c[0]) || KEEP.contains(&c[0]) {
             return None;
         }
         let said = caps_word(base);
@@ -2286,6 +2530,16 @@ mod tests {
         assert!(pronounce("2026-01-02T10:30+05:30").ends_with("U T C plus five thirty"));
         assert!(pronounce("2026-01-02T10:30-05:00").ends_with("U T C minus five"));
         assert!(pronounce("2026-01-02T10:30Z").ends_with("U T C"));
+    }
+
+    #[test]
+    fn only_a_canonical_numeral_is_a_roman_number() {
+        for w in ["DID", "MID", "DIM", "VIM", "MILD", "IIII", "IC", ""] {
+            assert_eq!(roman(w), None, "{w}");
+        }
+        for (w, n) in [("XIV", 14), ("MIX", 1009), ("DIV", 504), ("MCMXCIX", 1999)] {
+            assert_eq!(roman(w), Some(n), "{w}");
+        }
     }
 
     #[test]

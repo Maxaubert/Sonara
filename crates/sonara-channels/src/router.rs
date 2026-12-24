@@ -33,7 +33,8 @@
 //! - **Muted** channels (`set_muted`, kept by id whether open or not) are
 //!   never picked: their entries wait, unread, until they are unmuted (the
 //!   Python `session_prefs` `muted` rule). A muted channel never takes the
-//!   floor on `next_channel` unless every channel is muted.
+//!   floor on `next_channel` unless every channel is muted, and a replay
+//!   or a step in it (`replay_from`, `step_to`) does nothing.
 //! - **Focus only** (`set_focus_only`, L3's background policy
 //!   `earcon_only`): the auto pick reads only the focused channel, the
 //!   channel reading now and **authorized** channels (`authorize`: a
@@ -926,7 +927,7 @@ impl Router {
 
     /// Read `id`'s batch again from the top and make it the reading channel
     /// (restart when idle). Announced when another channel read last.
-    /// False if it is not open or has nothing to replay.
+    /// False if it is not open, is muted or has nothing to replay.
     pub fn replay(&mut self, id: &str) -> bool {
         self.replay_from(id, None)
     }
@@ -934,8 +935,8 @@ impl Router {
     /// `replay`, from the batch entry `entry` on (`None`: the top), as a
     /// replay the user started: it holds the floor (#271). L3's question
     /// navigation (#283) jumps to its question entry with it. False if
-    /// the channel is not open, has nothing to replay, or has no such
-    /// entry.
+    /// the channel is not open, is muted, has nothing to replay, or has no
+    /// such entry.
     pub fn replay_from(&mut self, id: &str, entry: Option<u64>) -> bool {
         self.read_at(id, entry, true)
     }
@@ -951,7 +952,9 @@ impl Router {
         let Some(c) = self.channel_mut(id) else {
             return false;
         };
-        if c.entries.is_empty() {
+        // A muted channel is never picked: taking the floor for it would
+        // only cut and restart the channel being read.
+        if c.muted || c.entries.is_empty() {
             return false;
         }
         let at = match entry {

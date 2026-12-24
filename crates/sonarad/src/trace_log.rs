@@ -6,7 +6,8 @@
 //!   (but the read-only `get`, `voices` and `engine_list`, and the
 //!   settings page's `hello` polls), compact: the token is never written, `options` become
 //!   their labels, a string over `FIELD_MAX` is clipped and the line at `IN_MAX`; `in failed
-//!   type=<t> E_...: <message>` when it was refused.
+//!   type=<t> E_...: <message>` when it was refused (the message masked, and
+//!   only with `debug_log` on: it may repeat a value of the request).
 //! - `agent <source> channel=<id> ...`: what the agent did with it
 //!   (`sonara_agent::Trace`): `speak kind=<k> entry=<n>` with the text
 //!   added to the channel (and `waits=` when a muted session or the
@@ -28,8 +29,9 @@
 use serde_json::{json, Map, Value};
 use sonara_agent::{Trace, Traced};
 use sonara_channels::Dropped;
+use sonara_engine::external::profile::KeyRef;
 /// The log's masking and clipping, shared with the other writer.
-pub use sonara_log::{scrub, FIELD_MAX};
+pub use sonara_log::{mask, scrub, FIELD_MAX};
 use sonara_system::log::value;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,12 +60,12 @@ pub fn text_field(text: &str, debug: bool) -> String {
         return String::new();
     }
     // The reader's private markers (code lines, spoken form) never reach
-    // the log.
+    // the log, nor do credential-looking words.
     let text: String = text
         .chars()
         .filter(|c| !('\u{E000}'..='\u{E002}').contains(c))
         .collect();
-    format!(" text={}", Value::String(text))
+    format!(" text={}", Value::String(mask(&text).into_owned()))
 }
 
 /// What produced a channel entry: its kind (`prose`, `question`, ...)
@@ -260,6 +262,12 @@ pub fn input_json(m: &Map<String, Value>, debug: bool) -> Value {
     }
     let mut v = Value::Object(out);
     scrub(&mut v);
+    // A `key_ref` of no known form may be a key pasted there by mistake.
+    if let Some(r) = v.pointer_mut("/engine/key_ref") {
+        if KeyRef::parse(Some(r)).is_err() {
+            *r = json!(sonara_log::MASK);
+        }
+    }
     v
 }
 
@@ -323,12 +331,17 @@ pub fn unauthed_allowed(now: u64) -> bool {
     UNAUTHED.allow(now)
 }
 
-/// The line of a refused message.
-pub fn failed_line(kind: &str, code: &str, message: &str) -> String {
-    format!(
-        "in failed type={} {code}: {message}",
+/// The line of a refused message. The error may repeat a value of the
+/// request, so it is masked and clipped, and left out when `debug` is off.
+pub fn failed_line(kind: &str, code: &str, message: &str, debug: bool) -> String {
+    let head = format!(
+        "in failed type={} {code}",
         value(&sonara_log::clip(kind, 64))
-    )
+    );
+    if !debug {
+        return head;
+    }
+    format!("{head}: {}", sonara_log::clip(&mask(message), FIELD_MAX))
 }
 
 #[cfg(test)]
@@ -358,8 +371,16 @@ mod tests {
         assert!(input_line(&hello, true, true).is_none(), "page polls");
         assert!(input_line(&map(json!({"type": "get", "key": "rate"})), false, true).is_none());
         assert_eq!(
-            failed_line("ask", "E_UNSUPPORTED", "not enabled"),
+            failed_line("ask", "E_UNSUPPORTED", "not enabled", true),
             "in failed type=ask E_UNSUPPORTED: not enabled"
+        );
+        assert_eq!(
+            failed_line("ask", "E_BAD_REQUEST", "API_KEY=abc123", true),
+            "in failed type=ask E_BAD_REQUEST: API_KEY=[redacted]"
+        );
+        assert_eq!(
+            failed_line("ask", "E_BAD_REQUEST", "Secret", false),
+            "in failed type=ask E_BAD_REQUEST"
         );
     }
 
@@ -408,6 +429,77 @@ mod tests {
         );
         let line = input_line(&m, false, true).unwrap();
         assert!(!line.contains("abc123") && !line.contains("t0k"), "{line}");
+    }
+
+    #[test]
+    fn secrets_are_masked_in_spoken_stored_noted_dropped_and_read_text() {
+        let text = "Run it with API_KEY=abc123 now.";
+        let trace = |what| Trace {
+            source: "stream".into(),
+            channel: Some("c1".into()),
+            what,
+        };
+        let lines = [
+            agent_line(
+                &trace(Traced::Spoken {
+                    kind: "prose",
+                    entry: 1,
+                    text: text.into(),
+                    decision: false,
+                    waits: None,
+                }),
+                true,
+            ),
+            agent_line(
+                &trace(Traced::Stored {
+                    kind: "prose",
+                    entry: 1,
+                    text: text.into(),
+                    decision: false,
+                    level: 2,
+                }),
+                true,
+            ),
+            agent_line(
+                &trace(Traced::Note(Note {
+                    channel: Some("c1".into()),
+                    kind: "prose",
+                    what: "held".into(),
+                    text: Some(text.into()),
+                })),
+                true,
+            ),
+            drop_line(
+                &Dropped {
+                    channel: "c1".into(),
+                    entry: 1,
+                    text: text.into(),
+                    reason: "stop".into(),
+                    item: None,
+                },
+                None,
+                true,
+            ),
+            crate::support_log::read_text_line(1, "s", "prose", "stream", &[text], 1, true),
+        ];
+        for line in lines {
+            assert!(!line.contains("abc123"), "{line}");
+            assert!(line.contains("API_KEY=[redacted] now."), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_key_pasted_as_key_ref_is_masked_in_the_in_line() {
+        let line = |key_ref: &str| {
+            let m = map(json!({"type": "engine_add", "engine": {"id": "x", "key_ref": key_ref}}));
+            input_line(&m, false, true).unwrap()
+        };
+        for key in ["0123456789abcdef", "env:0123456789abcdef"] {
+            assert!(!line(key).contains("0123456789abcdef"), "{key}");
+        }
+        for fine in ["none", "credman", "keychain", "env:OPENAI_API_KEY"] {
+            assert!(line(fine).contains(fine), "{fine}");
+        }
     }
 
     #[test]

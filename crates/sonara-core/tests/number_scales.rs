@@ -1,0 +1,69 @@
+//! A number with a scale letter or a CSS unit written against it: "1.5M" is
+//! "one point five million". Before 2026-12-24 Kokoro said only the letter.
+use sonara_core::pronounce::pronounce;
+
+#[test]
+fn a_scale_letter_after_a_number_is_said_as_a_word() {
+    for (text, said) in [
+        ("1.5M parameters", "one point five million parameters"),
+        ("3.5k stars", "three point five thousand stars"),
+        ("10k rows", "ten thousand rows"),
+        ("10-20k rows", "ten to twenty thousand rows"),
+        ("4-8k rows", "four to eight thousand rows"),
+        ("10k-20k rows", "ten thousand to twenty thousand rows"),
+        (
+            "900k-1.2M rows",
+            "nine hundred thousand to one point two million rows",
+        ),
+        ("2bn users", "two billion users"),
+        ("1,5M rows", "one point five million rows"),
+        (
+            "1.5K-10K rows",
+            "one point five thousand to ten thousand rows",
+        ),
+        (
+            "900K-1.2M rows",
+            "nine hundred thousand to one point two million rows",
+        ),
+        (
+            "from 0.5B-72B",
+            "from zero point five billion to seventy two billion",
+        ),
+        ("1.2B tokens", "one point two billion tokens"),
+        ("1.5K.", "one point five thousand."),
+    ] {
+        assert_eq!(pronounce(text), said, "{text}");
+    }
+}
+
+#[test]
+fn a_letter_that_names_something_after_a_whole_number_is_left_alone() {
+    // Screen sizes, model sizes, list labels and words of their own.
+    for text in [
+        "a 4K monitor",
+        "a 4k video",
+        "a 7B model",
+        "step 2B",
+        "my 401k",
+        "from 7B-70B",
+        "We run Qwen 2.5-7B locally",
+        "We run Llama 3-8B locally",
+    ] {
+        let said = pronounce(text);
+        for scale in ["thousand", "billion"] {
+            assert!(!said.contains(scale), "{text}: {said}");
+        }
+    }
+    assert!(!pronounce("row 5 M is empty").contains("million"));
+    assert_eq!(
+        pronounce("5 MB and 3 km"),
+        "five megabytes and three kilometres"
+    );
+}
+
+#[test]
+fn css_units_are_read_after_their_number() {
+    assert_eq!(pronounce("2.5rem"), "two point five rem");
+    assert_eq!(pronounce("1.5em"), "one point five em");
+    assert_eq!(pronounce("80vh by 50vw"), "eighty V H by fifty V W");
+}

@@ -18,6 +18,9 @@
 //!   model call per sentence (`phonemes::batches`); each batch is a
 //!   `PcmChunk` (24 kHz mono), silence-trimmed and loudness-normalized like
 //!   the Python reader (#81).
+//! - **Idle**: after `Config::idle_unload` without a synthesis the model
+//!   leaves memory (about 700 MB); `status` stays ready, since the next
+//!   synthesis (or `prepare`) loads it again and is Kokoro's own.
 //! - **Rate**: Sonara words per minute map to Kokoro's speed as
 //!   `clamp(wpm / 200, 0.5, 2.0)` (`speed`), as the Python reader.
 pub mod download;
@@ -34,12 +37,12 @@ use crate::{
     Voice,
 };
 use download::{Backoff, Manager, ModelFile, Phase};
-use model::Acoustic;
+use model::{Acoustic, Stop};
 use phonemes::Phonemizer;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use voices::{Styles, DEFAULT_VOICE, ENGLISH_VOICES};
 
@@ -65,6 +68,9 @@ const LOAD_WAIT: Duration = Duration::from_secs(30);
 /// How long a synthesis waits for Kokoro when no fallback can speak.
 pub const NO_FALLBACK_WAIT: Duration = Duration::from_secs(5 * 60);
 
+/// How long the model stays in memory without a synthesis.
+pub const IDLE_UNLOAD: Duration = Duration::from_secs(30 * 60);
+
 /// How to build the engine.
 pub struct Config {
     /// `<home>\models\kokoro\v1.0`.
@@ -80,6 +86,9 @@ pub struct Config {
     pub fallback: Option<Arc<dyn Engine>>,
     /// `None`: ONNX Runtime from `runtime`.
     pub loader: Option<Loader>,
+    /// Unload the model (about 700 MB) after this long without a synthesis;
+    /// the next one loads it again (about a second). `None`: keep it.
+    pub idle_unload: Option<Duration>,
 }
 
 impl Config {
@@ -94,6 +103,7 @@ impl Config {
             backoff: Backoff::default(),
             fallback: None,
             loader: None,
+            idle_unload: Some(IDLE_UNLOAD),
         }
     }
 }
@@ -127,6 +137,21 @@ struct Progress {
     unavailable: Option<String>,
     /// The last load failure and when to try again.
     load_failed: Option<(String, Instant, u32)>,
+    /// When the model was last used.
+    used: Instant,
+    /// The model was unloaded because nothing used it.
+    unloaded: bool,
+}
+
+/// What is known about the fallback engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Speaks,
+    /// It has no voices here: for good.
+    Mute,
+    /// The last probe failed for another reason: the next sentence that
+    /// needs it probes again.
+    Failed,
 }
 
 struct Inner {
@@ -135,19 +160,32 @@ struct Inner {
     download: bool,
     backoff: Backoff,
     fallback: Option<Arc<dyn Engine>>,
-    /// Whether the fallback can speak here (warmed and has voices), found
-    /// out once.
-    fallback_ok: OnceLock<bool>,
+    /// Whether the fallback can speak here (warmed and has voices); `None`
+    /// until a probe ended.
+    fallback_ok: Mutex<Option<Probe>>,
     loader: Option<Loader>,
     progress: Mutex<Progress>,
     changed: Condvar,
     /// Bumped by `cancel`; a stream started under an older value stops.
     generation: AtomicU64,
+    /// Ends the inference that runs now. `cancel` bumps `generation` under
+    /// this lock, so it never ends a newer stream's inference and never
+    /// misses one that is about to start.
+    running: Mutex<Option<Stop>>,
+    idle_unload: Option<Duration>,
 }
 
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, Progress> {
         self.progress.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn running(&self) -> MutexGuard<'_, Option<Stop>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn probe(&self) -> MutexGuard<'_, Option<Probe>> {
+        self.fallback_ok.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -167,16 +205,20 @@ impl Kokoro {
                 download: config.download,
                 backoff: config.backoff,
                 fallback: config.fallback,
-                fallback_ok: OnceLock::new(),
+                fallback_ok: Mutex::new(None),
                 loader: config.loader,
                 progress: Mutex::new(Progress {
                     stage: Stage::Idle,
                     loaded: None,
                     unavailable: None,
                     load_failed: None,
+                    used: Instant::now(),
+                    unloaded: false,
                 }),
                 changed: Condvar::new(),
                 generation: AtomicU64::new(0),
+                running: Mutex::new(None),
+                idle_unload: config.idle_unload,
             }),
         }
     }
@@ -198,14 +240,29 @@ impl Kokoro {
         p.loaded.is_none() && (p.stage != Stage::Idle || self.inner.manager.is_running())
     }
 
-    /// The fallback, if it can speak here. The first call warms it.
+    /// The fallback, if it can speak here. The first call warms it. A
+    /// probe that was cancelled or timed out says nothing about its voices,
+    /// so the next call probes again.
     fn usable_fallback(&self) -> Option<&Arc<dyn Engine>> {
         let f = self.inner.fallback.as_ref()?;
-        let ok = *self
-            .inner
-            .fallback_ok
-            .get_or_init(|| f.warm().is_ok() && !f.voices().is_empty());
-        ok.then_some(f)
+        let known = *self.inner.probe();
+        let probe = match known {
+            Some(p @ (Probe::Speaks | Probe::Mute)) => p,
+            // Not under the lock: a warm-up can take seconds.
+            _ => {
+                let found = match f.warm() {
+                    Err(Error::NoVoices | Error::MissingVoiceData { .. }) => Probe::Mute,
+                    // Also when it lists no voices: that listing may have
+                    // failed for the same reason.
+                    Err(_) => Probe::Failed,
+                    Ok(()) if f.voices().is_empty() => Probe::Mute,
+                    Ok(()) => Probe::Speaks,
+                };
+                *self.inner.probe() = Some(found);
+                found
+            }
+        };
+        (probe == Probe::Speaks).then_some(f)
     }
 
     /// With no fallback that can speak: wait while Kokoro downloads or
@@ -312,13 +369,23 @@ fn start(inner: &Arc<Inner>) {
     // `present`: the files are on disk, so this is verify-and-load.
     let present = {
         let mut p = inner.lock();
-        if p.loaded.is_some() || p.unavailable.is_some() || p.stage != Stage::Idle {
+        if p.loaded.is_some() {
+            // Wanted soon: the idle time starts over.
+            p.used = Instant::now();
+            return;
+        }
+        if p.unavailable.is_some() || p.stage != Stage::Idle {
             return;
         }
         if let Some((_, retry_at, _)) = &p.load_failed {
             if Instant::now() < *retry_at {
                 return;
             }
+        }
+        // Before any download: without it the model can never run.
+        if inner.loader.is_none() && !inner.runtime.is_file() {
+            p.unavailable = Some(model::runtime_missing(&inner.runtime));
+            return;
         }
         let present = inner.manager.on_disk();
         if !present && !inner.download {
@@ -353,7 +420,7 @@ fn start(inner: &Arc<Inner>) {
 
 /// The preparation thread: files, then the model. A panic in either (a
 /// library bug) counts as a failure with backoff, never a stuck download.
-fn prepare(inner: &Inner, present: bool) {
+fn prepare(inner: &Arc<Inner>, present: bool) {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let fetched = catch_unwind(AssertUnwindSafe(|| inner.manager.fetch())).unwrap_or_else(|_| {
         inner
@@ -372,6 +439,15 @@ fn prepare(inner: &Inner, present: bool) {
             Ok(loaded) => {
                 p.loaded = Some(Arc::new(loaded));
                 p.load_failed = None;
+                p.used = Instant::now();
+                p.unloaded = false;
+                if let Some(idle) = inner.idle_unload {
+                    let watched = Arc::downgrade(inner);
+                    // Without the thread the model just stays loaded.
+                    let _ = std::thread::Builder::new()
+                        .name("sonara-kokoro-idle".into())
+                        .spawn(move || unload_when_idle(&watched, idle));
+                }
             }
             Err(Failure::Unavailable(why)) => p.unavailable = Some(why),
             Err(Failure::Retry(why)) => {
@@ -382,6 +458,31 @@ fn prepare(inner: &Inner, present: bool) {
     }
     inner.lock().stage = Stage::Idle;
     inner.changed.notify_all();
+}
+
+/// Drop the model once nothing used it for `idle`, then end. A stream that
+/// still holds it keeps it.
+fn unload_when_idle(inner: &Weak<Inner>, idle: Duration) {
+    let mut wait = idle;
+    loop {
+        std::thread::sleep(wait);
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let mut p = inner.lock();
+        let unused = p.used.elapsed();
+        // Streams take their copy under this lock.
+        let held = p.loaded.as_ref().is_some_and(|l| Arc::strong_count(l) > 1);
+        if unused >= idle && !held {
+            let model = p.loaded.take();
+            p.unloaded = true;
+            drop(p);
+            // Freeing it takes a moment: not under the lock.
+            drop(model);
+            return;
+        }
+        wait = idle.saturating_sub(unused).max(idle / 10);
+    }
 }
 
 enum Failure {
@@ -457,7 +558,11 @@ impl Engine for Kokoro {
         let generation = self.inner.generation.load(Ordering::SeqCst);
         self.prepare();
         self.wait_loading(generation);
-        let loaded = self.inner.lock().loaded.clone();
+        let loaded = {
+            let mut p = self.inner.lock();
+            p.used = Instant::now();
+            p.loaded.clone()
+        };
         let loaded = match loaded {
             Some(l) => l,
             // The fallback's own default voice: Kokoro's ids mean nothing
@@ -471,6 +576,13 @@ impl Engine for Kokoro {
             },
         };
         let ps = loaded.phonemizer.phonemize(text);
+        // Text in another script has no phonemes: say so, rather than play
+        // silence as if it had been read.
+        if text.chars().any(char::is_alphabetic) && !phonemes::has_sound(&ps) {
+            return Err(Error::Engine(
+                "Kokoro reads English only, and this text has no word it can say".into(),
+            ));
+        }
         Ok(Box::new(Stream {
             inner: self.inner.clone(),
             loaded,
@@ -483,11 +595,21 @@ impl Engine for Kokoro {
     }
 
     fn cancel(&self) {
-        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let running = self.inner.running();
+            self.inner.generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(stop) = &*running {
+                stop();
+            }
+        }
         self.inner.changed.notify_all();
         if let Some(f) = &self.inner.fallback {
             f.cancel();
         }
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.is_ready()
     }
 
     fn status(&self) -> EngineStatus {
@@ -496,8 +618,8 @@ impl Engine for Kokoro {
             return EngineStatus::ready();
         }
         // A fallback known not to speak here is not named.
-        let fallback = match self.inner.fallback_ok.get() {
-            Some(false) => None,
+        let fallback = match *self.inner.probe() {
+            Some(Probe::Mute | Probe::Failed) => None,
             _ => self.inner.fallback.as_ref().map(|f| f.id()),
         };
         let status = |readiness, progress, message| EngineStatus {
@@ -511,6 +633,13 @@ impl Engine for Kokoro {
             return status(Readiness::Unavailable, None, Some(why.clone()));
         }
         let phase = self.inner.manager.phase();
+        // Unloaded while idle: it loads again when it is needed.
+        if p.unloaded
+            && p.load_failed.is_none()
+            && !matches!(phase, Phase::Downloading { .. } | Phase::Failed { .. })
+        {
+            return EngineStatus::ready();
+        }
         if let Phase::Downloading { done, total } = phase {
             return status(Readiness::Downloading, Some((done, total)), None);
         }
@@ -586,7 +715,18 @@ impl Stream {
             return Err(Error::UnknownVoice(self.voice.to_string()));
         };
         let mut model = self.loaded.model.lock().unwrap_or_else(|e| e.into_inner());
-        model.infer(&tokens, style, self.speed)
+        {
+            let mut running = self.inner.running();
+            if self.inner.generation.load(Ordering::SeqCst) != self.generation {
+                return Err(Error::Cancelled);
+            }
+            *running = model.arm();
+        }
+        let audio = model.infer(&tokens, style, self.speed);
+        *self.inner.running() = None;
+        drop(model);
+        self.inner.lock().used = Instant::now();
+        audio
     }
 }
 
@@ -673,7 +813,7 @@ mod tests {
 
     #[test]
     fn voices_are_matched_by_id_name_or_prefix() {
-        assert_eq!(Kokoro::voice_id("").unwrap(), "af_heart");
+        assert_eq!(Kokoro::voice_id("").unwrap(), "af_sarah");
         assert_eq!(Kokoro::voice_id("AF_Sarah").unwrap(), "af_sarah");
         assert_eq!(Kokoro::voice_id("kokoro:bm_george").unwrap(), "bm_george");
         assert_eq!(Kokoro::voice_id("Heart (Kokoro)").unwrap(), "af_heart");

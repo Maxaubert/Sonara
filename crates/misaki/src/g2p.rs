@@ -89,6 +89,7 @@ fn parse_link_feature(raw: &str) -> Option<LinkFeature> {
 pub struct G2P {
     pub lexicon: Arc<Lexicon>,
     pub unk: String,
+    word_regex: Regex,
     subtoken_regex: Regex,
     link_regex: Regex,
     tagger: PerceptronTagger,
@@ -112,7 +113,7 @@ impl G2P {
             (?:^-)?(?:\d?[,.]?\d)+ |
             [\-_]+ |
             ['‘’]{2,} |
-            \p{L}+(?:[''']\p{L}+)* |
+            \p{L}[\p{L}\u{300}-\u{36F}]*(?:['‘’]\p{L}[\p{L}\u{300}-\u{36F}]*)* |
             [^\s\-_0-9\p{L}''] |
             ['‘’]+$
         ",
@@ -134,6 +135,7 @@ impl G2P {
         Self {
             lexicon,
             unk: "❓".to_string(),
+            word_regex: Regex::new(r"\S+").unwrap(),
             subtoken_regex,
             link_regex,
             tagger: PerceptronTagger::new(&weights_json, classes_txt, &tags_json),
@@ -204,10 +206,9 @@ impl G2P {
     /// `Alignment.from_strings` against a whitespace-split token list; we use
     /// byte offsets instead, which is more robust to subtoken splits.
     pub fn tokenize_with_offsets(&self, text: &str) -> Vec<(MToken, std::ops::Range<usize>)> {
-        let word_boundary_regex = Regex::new(r"\S+").unwrap();
         let mut tokens = Vec::new();
 
-        for mat in word_boundary_regex.find_iter(text) {
+        for mat in self.word_regex.find_iter(text) {
             let word = mat.as_str();
             let word_start = mat.start();
             let subtokens: Vec<regex::Match> = self.subtoken_regex.find_iter(word).collect();
@@ -219,8 +220,14 @@ impl G2P {
                 for sub in subtokens {
                     let s = word_start + sub.start();
                     let e = word_start + sub.end();
-                    let tk =
-                        MToken::new(sub.as_str().to_string(), "NN".to_string(), " ".to_string());
+                    // Inside a word a typographic apostrophe is the ASCII one,
+                    // so the tagger and the lexicon see "don't".
+                    let word = if sub.as_str().starts_with(char::is_alphabetic) {
+                        sub.as_str().replace(['\u{2018}', '\u{2019}'], "'")
+                    } else {
+                        sub.as_str().to_string()
+                    };
+                    let tk = MToken::new(word, "NN".to_string(), " ".to_string());
                     tokens.push((tk, s..e));
                 }
             }
@@ -359,9 +366,10 @@ impl G2P {
 
     /// Phonemes for one word that has none preset. Tries, in order: the
     /// lexicon, a hyphenated word (read in parts) or a number (spelled
-    /// out), the language rules, the fallback engine, then one character at
-    /// a time. A lone character is folded by [`normalize_char`], kept as
-    /// Kokoro punctuation, or read as unknown.
+    /// out; a comma list part by part), the language rules, the word without
+    /// its accents ([`fold_accents`]), the fallback engine, then one
+    /// character at a time. A lone character is kept as Kokoro punctuation
+    /// or read as unknown.
     fn phonemize_token(
         &self,
         word: &str,
@@ -388,10 +396,31 @@ impl G2P {
                 let (p, _) = self.g2p(&spoken)?;
                 return Ok(p);
             }
+        } else if is_comma_list(word) {
+            // "1,2,3" is three numbers; the comma stays as the pause.
+            let mut parts = Vec::new();
+            for part in word.split(',') {
+                parts.push(if part.is_empty() {
+                    String::new()
+                } else {
+                    self.g2p(part)?.0
+                });
+            }
+            return Ok(parts.join(" , "));
         }
 
         if let Some(ps) = self.rules.apply_rules(word, tag, &self.lexicon) {
             return Ok(ps);
+        }
+
+        // The lexicon has only plain letters: "café" reads as "cafe".
+        let folded = fold_accents(word);
+        if folded != word {
+            return if word.chars().count() > 1 {
+                self.phonemize_token(&folded, tag, stress, ctx)
+            } else {
+                Ok(self.g2p(&folded)?.0)
+            };
         }
 
         if word.chars().count() > 1 {
@@ -408,12 +437,6 @@ impl G2P {
             return Ok(char_ps.join(" "));
         }
 
-        // Try to normalize the character or return unknown
-        let normalized: String = word.chars().map(normalize_char).collect();
-        if normalized != word {
-            let (p, _) = self.g2p(&normalized)?;
-            return Ok(p);
-        }
         // Handle standard punctuation and symbols gracefully
         Ok(match word.chars().next() {
             Some(c) if c.is_ascii_punctuation() || "\u{2014}\u{2013}\u{2026}".contains(c) => {
@@ -478,13 +501,11 @@ impl G2P {
     }
 
     fn is_number(&self, word: &str) -> bool {
-        let clean = word.replace(",", "");
-        clean.parse::<i64>().is_ok()
+        ungrouped(word).is_some_and(|n| n.parse::<i64>().is_ok())
     }
 
     fn convert_number(&self, word: &str) -> String {
-        let clean = word.replace(",", "");
-        if let Ok(val) = clean.parse::<i64>() {
+        if let Some(val) = ungrouped(word).and_then(|n| n.parse::<i64>().ok()) {
             let n2w = match self.lexicon.lang {
                 Language::EnglishUS => Num2Words::new(val),
             };
@@ -496,20 +517,91 @@ impl G2P {
     }
 }
 
-/// Folds an accented letter to its plain letter and an en or em dash to a
-/// space, so a lone character can be looked up again.
-fn normalize_char(c: char) -> char {
-    match c {
-        'é' | 'è' | 'ê' | 'ë' => 'e',
-        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
-        'í' | 'ì' | 'î' | 'ï' => 'i',
-        'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
-        'ú' | 'ù' | 'û' | 'ü' => 'u',
-        'ñ' => 'n',
-        'ç' => 'c',
-        '\u{2014}' | '\u{2013}' => ' ', // map dashes to spaces
-        _ => c,
+/// The number without its thousands commas: "1,024" is "1024". `None` when
+/// the commas do not group thousands ("1,2,3", "10,20").
+fn ungrouped(word: &str) -> Option<String> {
+    if !word.contains(',') {
+        return Some(word.to_string());
     }
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let mut groups = word.strip_prefix('-').unwrap_or(word).split(',');
+    let first = groups.next().unwrap_or_default();
+    let grouped = (1..=3).contains(&first.len())
+        && digits(first)
+        && groups.all(|g| g.len() == 3 && digits(g));
+    grouped.then(|| word.replace(',', ""))
+}
+
+/// Numbers with commas between them that do not group thousands: "1,2,3",
+/// but not "1,024", "1,234.5" or a comma alone.
+fn is_comma_list(word: &str) -> bool {
+    let whole = word.rsplit_once('.').map_or(word, |(w, _)| w);
+    word.contains(',')
+        && word.contains(|c: char| c.is_ascii_digit())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'.' | b'-'))
+        && (!whole.contains(',') || ungrouped(whole).is_none())
+}
+
+/// Replaces accented Latin letters by their plain letters ("Malmö" is
+/// "Malmo", "Bjørn" is "Bjorn") and an en or em dash by a space, so a word
+/// the lexicon lacks can be looked up again. An accent written as a mark
+/// of its own (macOS file names) goes. Other scripts stay.
+fn fold_accents(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        let plain = match lower {
+            '\u{300}'..='\u{36F}' => continue,
+            // The one capital whose small letter is plain already.
+            'i' if c == 'İ' => "i",
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ạ'..='ặ' => "a",
+            'æ' => "ae",
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+            'ď' | 'đ' | 'ð' => "d",
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ẹ'..='ệ' => "e",
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+            'ĥ' | 'ħ' => "h",
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ỉ'..='ị' => "i",
+            'ĵ' => "j",
+            'ķ' => "k",
+            'ĺ' | 'ļ' | 'ľ' | 'ł' => "l",
+            'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ơ' | 'ọ'..='ợ' => {
+                "o"
+            }
+            'œ' => "oe",
+            'ŕ' | 'ŗ' | 'ř' => "r",
+            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => "s",
+            'ß' => "ss",
+            'ţ' | 'ť' | 'ț' => "t",
+            'þ' => "th",
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ư' | 'ụ'..='ự' => {
+                "u"
+            }
+            'ŵ' => "w",
+            'ý' | 'ÿ' | 'ŷ' | 'ỳ'..='ỹ' => "y",
+            'ź' | 'ż' | 'ž' => "z",
+            '\u{2014}' | '\u{2013}' => " ",
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        if c.is_uppercase() {
+            let mut letters = plain.chars();
+            out.extend(letters.next().map(|l| l.to_ascii_uppercase()));
+            out.push_str(letters.as_str());
+        } else {
+            out.push_str(plain);
+        }
+    }
+    // "ÆSIR" is "AESIR", not "AeSIR".
+    if out != word && word.chars().count() > 1 && word == word.to_uppercase() {
+        out = out.to_uppercase();
+    }
+    out
 }
 
 /// A four digit number that reads as a year ("1990").

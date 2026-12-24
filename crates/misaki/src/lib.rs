@@ -13,7 +13,9 @@
 //!   misaki-rs flattened to one pronunciation, are restored from hexgrad's
 //!   misaki (`data/us_heteronyms.json.xz`, #301);
 //! - `Lexicon::insert_gold` lets a host add its own words before misaki's;
-//!   `G2P::with_lexicon` shares one lexicon with the host's fallback.
+//!   `G2P::with_lexicon` shares one lexicon with the host's fallback;
+//! - typographic apostrophes, accented words, comma lists and doubled
+//!   consonants before "ing" are read right (`tests/words_and_numbers.rs`).
 //!
 //! The upstream code is kept close to its original form, so clippy's style
 //! lints are allowed here.

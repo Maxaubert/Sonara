@@ -59,13 +59,13 @@ python -m venv .venv
 ```
 
 All must be green. CI (`.github/workflows/ci.yml`) runs the same on Windows in the jobs
-`check`, `rust`, `conformance`, `clients` (the SDKs) and `deny`, the required checks of a PR.
+`check`, `rust`, `conformance`, `clients` (the SDKs) and `deny`, the required checks of a PR. `macos` and `e2e` are advisory.
 Tests must not depend on what is installed on your PC (Kokoro models, Windows voices, API keys).
 
 - **Settings page changes** (`crates/sonarad/assets/settings/`,
   `crates/sonarad/src/settings_page.rs`, `crates/sonarad/src/config.rs`) also need the browser tests:
   `python -m pip install --group e2e`, `python -m playwright install chromium`, `cargo build -p sonarad`, then
-  `python -m pytest tests/e2e -q`. CI skips them, so they are the local gate.
+  `python -m pytest tests/e2e -q`. CI runs them too, as an advisory job.
 - **SDK changes** (`clients/`, `packaging/npm-runtime`, version files) run the SDK steps in
   [docs/testing.md](docs/testing.md).
 - **Real speech, audio and hotkey checks** are opt-in `--ignored` tests, listed with their

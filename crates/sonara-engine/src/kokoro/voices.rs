@@ -9,8 +9,8 @@ pub const STYLE_DIM: usize = 256;
 /// Rows per voice: one style per token count, 0..=509.
 pub const STYLE_ROWS: usize = 510;
 
-/// The default voice (Kokoro's top-rated, as the Python reader).
-pub const DEFAULT_VOICE: &str = "af_heart";
+/// The default voice: `voice` in `sonarad`'s `config::SCHEMA` says the same.
+pub const DEFAULT_VOICE: &str = "af_sarah";
 
 /// The English voices of Kokoro v1.0, in the upstream catalogue order
 /// (`af_`/`am_` US female/male, `bf_`/`bm_` British female/male). The G2P is

@@ -175,6 +175,19 @@ impl TestOutput {
             reason: reason.to_string(),
         });
     }
+
+    /// The device went away with the loaded chunk on it.
+    pub fn lose_device(&self) {
+        let gen = self
+            .lock()
+            .loaded
+            .take()
+            .expect("lose_device: nothing loaded");
+        self.send(AudioEvent::DeviceLost {
+            gen,
+            reason: "audio device lost: test".into(),
+        });
+    }
 }
 
 impl Output for TestOutput {

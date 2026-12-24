@@ -138,6 +138,7 @@ def test_every_phase1_event_is_hooked():
         "PreToolUse",
         "Notification",
         "Stop",
+        "StopFailure",
         "UserPromptSubmit",
         "SessionStart",
         "SessionEnd",
@@ -201,6 +202,12 @@ def test_bump_version_moves_every_version_file_and_lockfile(tmp_path):
     lock = (tmp_path / "Cargo.lock").read_text(encoding="utf-8")
     assert 'name = "sonarad"\nversion = "9.8.7"' in lock
     assert (tmp_path / "bin" / "runtime-version").read_bytes() == b"9.8.7\n"
+
+
+def test_the_player_demo_lockfile_follows_the_release_version():
+    lock = _load(REPO_ROOT / "examples" / "player-demo" / "package-lock.json")
+    for linked in ("../../clients/player", "../../clients/ts"):
+        assert lock["packages"][linked]["version"] == _release_version(), linked
 
 
 def test_the_release_version_is_the_cargo_workspace_version():
@@ -290,12 +297,22 @@ def test_manifests_have_no_em_dash():
 
 
 def test_hooks_json_has_no_redundant_registrations():
-    # DC9: the '' PreToolUse matcher already routes AskUserQuestion and
-    # ExitPlanMode to the same command, and idle_prompt produced no message, so
-    # neither is registered (each extra entry only spawned a hook process).
+    # DC9: idle_prompt produced no message, so it is not registered (each
+    # extra entry only spawned a hook process).
     hooks = _load(HOOKS_JSON)["hooks"]
-    assert [e["matcher"] for e in hooks["PreToolUse"]] == [""]
     assert [e["matcher"] for e in hooks["Notification"]] == ["permission_prompt"]
+
+
+def test_claude_code_waits_only_for_the_hook_of_a_decision():
+    # Every tool call waited for bash and the hook, for a notice that is
+    # silent by default. Matchers stay free of lookarounds: Antigravity
+    # imports this file.
+    decision, notice = _load(HOOKS_JSON)["hooks"]["PreToolUse"]
+    assert decision["matcher"] == "AskUserQuestion|ExitPlanMode"
+    assert notice["matcher"] == ""
+    (d,), (n,) = decision["hooks"], notice["hooks"]
+    assert d["command"].endswith(" PreToolUse") and "async" not in d
+    assert n["command"].endswith(" ToolNotice") and n["async"] is True
 
 
 def test_antigravity_plugin_manifest_and_root_hooks_are_valid():
@@ -320,10 +337,16 @@ def test_antigravity_plugin_manifest_and_root_hooks_are_valid():
 
     assert (REPO_ROOT / "bin" / "sonara-hook-launch.cmd").is_file()
     assert (REPO_ROOT / "bin" / "sonara.cmd").is_file()
+    # Claude Code loads a plugin's root skills/ folder: the Antigravity
+    # command skills there showed up next to the same slash commands.
+    assert not (REPO_ROOT / "skills").exists()
+    assert data["skills"] == ["./antigravity/skills"]
     for verb in ("start", "doctor", "settings", "uninstall"):
-        skill = REPO_ROOT / "skills" / f"sonara-cmd-{verb}" / "SKILL.md"
+        skill = REPO_ROOT / "antigravity" / "skills" / f"sonara-cmd-{verb}" / "SKILL.md"
         assert skill.is_file(), skill
         text = skill.read_text(encoding="utf-8")
         assert f"name: sonara-cmd-{verb}" in text
         assert "description:" in text
         assert "\u2014" not in text
+        # The doctor checks the hooks.json of the host named here.
+        assert f'PLUGIN_ROOT="<plugin_root>" "<plugin_root>/bin/sonara" {verb}' in text

@@ -2,12 +2,13 @@
 //! `turn_start`, `turn_end`, `ask`, `earcon`, `tool`, `answered`, the
 //! settings `mute_level`, `verbosity`, `read_mode`, `minqueue`,
 //! `background_policy`, `flush_scope`, `question_step` (#320) and
-//! `summaries`, the read-only key `earcons` (the custom earcons folder and
-//! the kinds it overrides), and the `earcons` event stream. It needs
+//! `summaries`, the read-only keys `read_mode_before_final` (the mode
+//! `final` replaced) and `earcons` (the custom earcons folder and the
+//! kinds it overrides), and the `earcons` event stream. It needs
 //! `channels`, which enabling it enables too. `protocol` calls in here once a client enabled it; before that its
 //! messages are `E_UNSUPPORTED`.
 use crate::config::Store;
-use crate::protocol::{bad, opt_str, reader_failure, After, Handled};
+use crate::protocol::{bad, channel, opt_bool, opt_str, reader_failure, After, Handled};
 use crate::wire::{Code, Failure};
 use serde_json::{json, Map, Value};
 use sonara_agent::settings::{
@@ -42,6 +43,7 @@ pub const KEYS: &[&str] = &[
     "mute_level",
     "verbosity",
     "read_mode",
+    "read_mode_before_final",
     "minqueue",
     "background_policy",
     "flush_scope",
@@ -71,13 +73,6 @@ fn ok(fields: Map<String, Value>) -> Handled {
     Ok((fields, After::Nothing))
 }
 
-fn channel(m: &Map<String, Value>) -> Result<&str, Failure> {
-    match opt_str(m, "channel")? {
-        Some(c) if !c.is_empty() => Ok(c),
-        _ => Err(bad("'channel' must be a non-empty string")),
-    }
-}
-
 /// `t`: the sender's start time in seconds (any number), optional.
 fn opt_t(m: &Map<String, Value>) -> Result<Option<f64>, Failure> {
     match m.get("t") {
@@ -88,14 +83,6 @@ fn opt_t(m: &Map<String, Value>) -> Result<Option<f64>, Failure> {
             .map(Some)
             .ok_or_else(|| bad("'t' must be a number")),
         Some(_) => Err(bad("'t' must be a number")),
-    }
-}
-
-fn opt_flag(m: &Map<String, Value>, field: &str) -> Result<bool, Failure> {
-    match m.get(field) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(bad(format!("'{field}' must be true or false"))),
     }
 }
 
@@ -118,10 +105,10 @@ pub fn stream(a: &Agent, m: &Map<String, Value>) -> Handled {
             .and_then(|i| u32::try_from(i).ok())
             .ok_or_else(|| bad("'index' must be a non-negative integer"))?,
     };
-    let is_final = opt_flag(m, "final")?;
+    let is_final = opt_bool(m, "final", false)?;
     let turn = opt_str(m, "turn")?;
     // A question's lead-in (protocol 1.13, #323): one final delta.
-    let applied = if opt_flag(m, "lead_in")? {
+    let applied = if opt_bool(m, "lead_in", false)? {
         // One that comes after its question (protocol 1.16, #360).
         match opt_str(m, "lead_in_id")? {
             Some(id) => a.late_lead_in(ch, turn, delta, id, opt_t(m)?),
@@ -194,23 +181,27 @@ pub fn ask(a: &Agent, m: &Map<String, Value>) -> Handled {
     let owned = |f: &str| opt_str(m, f).map(|o| o.map(str::to_string));
     let mut ask = Ask::new(kind, opt_str(m, "text")?.unwrap_or(""));
     ask.options = options(m)?;
-    ask.multi = opt_flag(m, "multi_select")?;
+    ask.multi = opt_bool(m, "multi_select", false)?;
     ask.notes = owned("notes")?;
     ask.hint = owned("hint")?;
     ask.hint_once = owned("hint_once")?;
     ask.set = set(m)?;
     // Its lead-in comes later (protocol 1.16, #360).
-    ask.lead_in_pending = opt_flag(m, "lead_in_pending")?;
+    ask.lead_in_pending = opt_bool(m, "lead_in_pending", false)?;
     ask.lead_in_id = owned("lead_in_id")?;
     // The same question of the same tool use again is dropped (additive,
     // no protocol minor).
     ask.tool_use_id = owned("tool_use_id")?;
+    ask.t = opt_t(m)?;
     a.ask(ch, &ask).map_err(failure)?;
     ok(Map::new())
 }
 
+/// The most questions one set may have (`set_size`).
+const SET_MAX: usize = 100;
+
 /// `set_index` and `set_size` (#283): both or neither, the index below the
-/// size.
+/// size, the size at most `SET_MAX`.
 fn set(m: &Map<String, Value>) -> Result<Option<(usize, usize)>, Failure> {
     let num = |f: &str| match m.get(f) {
         None | Some(Value::Null) => Ok(None),
@@ -222,6 +213,8 @@ fn set(m: &Map<String, Value>) -> Result<Option<(usize, usize)>, Failure> {
     };
     match (num("set_index")?, num("set_size")?) {
         (None, None) => Ok(None),
+        // Every question of a set gets a slot at once.
+        (_, Some(n)) if n > SET_MAX => Err(bad(format!("'set_size' must be at most {SET_MAX}"))),
         (Some(i), Some(n)) if i < n => Ok(Some((i, n))),
         (Some(_), Some(_)) => Err(bad("'set_index' must be below 'set_size'")),
         _ => Err(bad("'set_index' and 'set_size' go together")),
@@ -280,8 +273,11 @@ pub fn tool(a: &Agent, m: &Map<String, Value>) -> Handled {
     let ch = channel(m)?;
     let name = opt_str(m, "name")?.unwrap_or("");
     let summary = opt_str(m, "summary")?.unwrap_or("");
-    a.tool(ch, name, summary).map_err(failure)?;
-    ok(Map::new())
+    let subagent = opt_bool(m, "subagent", false)?;
+    let applied = a
+        .tool_from(ch, name, summary, subagent, opt_t(m)?)
+        .map_err(failure)?;
+    stale(applied)
 }
 
 /// `question_shown` (#323, protocol 1.12): the terminal shows `text` (a
@@ -294,7 +290,7 @@ pub fn question_shown(a: &Agent, m: &Map<String, Value>) -> Handled {
     // newest session of that tab with a question set, and only that one (an
     // older session of the tab may still have a set it never closed).
     let chan: Option<String> = match (opt_str(m, "channel")?, opt_str(m, "host_tab")?) {
-        (Some(c), _) => Some(c.to_string()),
+        (Some(_), _) => Some(channel(m)?.to_string()),
         (None, Some(tab)) if !tab.is_empty() => {
             let ch = a.channels();
             let tabbed: Vec<String> = ch
@@ -312,11 +308,7 @@ pub fn question_shown(a: &Agent, m: &Map<String, Value>) -> Handled {
         _ => return Err(bad("question_shown needs 'channel' or 'host_tab'")),
     };
     let text = opt_str(m, "text")?;
-    let review = match m.get("review") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(bad("'review' is true or false")),
-    };
+    let review = opt_bool(m, "review", false)?;
     let shown = match (text, review) {
         (Some(t), false) => Shown::Text(t),
         (None, true) => Shown::Review,
@@ -498,13 +490,25 @@ pub fn settings_from(store: &Store) -> Settings {
     s
 }
 
+/// Before `read_mode` becomes `final`: keep the mode the user had. None set
+/// is none kept (the default applies), and `final` again changes nothing.
+fn keep_replaced_read_mode(store: &Store) {
+    match store.user("read_mode") {
+        Some(old) if old.as_str() == Some(ReadMode::Final.as_str()) => {}
+        Some(old) => store.record("read_mode_before_final", &old),
+        None => store.forget("read_mode_before_final"),
+    }
+}
+
 /// `set`/`get` of an extension key (`value` is `None` for `get`). A `set`
 /// that succeeds is persisted (`summaries`: only the fields given, and the
 /// custom prompts).
 pub fn setting(a: &Agent, store: &Store, key: &str, value: Option<&Value>) -> Handled {
     if let Some(v) = value {
         match key {
-            "earcons" => return Err(bad("'earcons' is read-only")),
+            "earcons" | "read_mode_before_final" => {
+                return Err(bad(format!("'{key}' is read-only")))
+            }
             "mute_level" => {
                 let n = v
                     .as_u64()
@@ -524,6 +528,9 @@ pub fn setting(a: &Agent, store: &Store, key: &str, value: Option<&Value>) -> Ha
                     .as_str()
                     .and_then(ReadMode::parse)
                     .ok_or_else(|| bad("'read_mode' is \"immediate\", \"queue\" or \"done\""))?;
+                if m == ReadMode::Final {
+                    keep_replaced_read_mode(store);
+                }
                 a.set_read_mode(m);
             }
             "minqueue" => {
@@ -593,6 +600,7 @@ pub fn setting(a: &Agent, store: &Store, key: &str, value: Option<&Value>) -> Ha
         "mute_level" => json!(s.mute_level),
         "verbosity" => json!(s.verbosity.as_str()),
         "read_mode" => json!(s.read_mode.as_str()),
+        "read_mode_before_final" => store.value(key),
         "minqueue" => json!(s.minqueue),
         "background_policy" => json!(s.background.as_str()),
         "flush_scope" => json!(s.flush_scope.as_str()),
@@ -704,11 +712,15 @@ mod tests {
         let cases = [
             json!({"type": "stream", "channel": "a"}),
             json!({"type": "stream", "channel": "", "delta": "x"}),
+            json!({"type": "question_shown", "channel": "", "text": "x"}),
+            json!({"type": "question_shown", "channel": "", "host_tab": "t1", "text": "x"}),
             json!({"type": "stream", "channel": "a", "delta": "x", "index": -1}),
             json!({"type": "stream", "channel": "a", "delta": "x", "t": "soon"}),
             json!({"type": "stream", "channel": "a", "delta": "x", "final": 1}),
             json!({"type": "stream", "channel": "a", "delta": "x", "label": 5}),
             json!({"type": "tool", "channel": "a", "name": "Bash", "label": true}),
+            json!({"type": "tool", "channel": "a", "name": "Bash", "subagent": 1}),
+            json!({"type": "tool", "channel": "a", "name": "Bash", "t": "soon"}),
             json!({"type": "turn_start"}),
             json!({"type": "ask", "channel": "a"}),
             json!({"type": "ask", "channel": "a", "kind": "quiz"}),
@@ -738,6 +750,21 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_question_set_is_refused_and_the_runtime_still_answers() {
+        let (s, mut a) = enabled();
+        let ask = |size: u64| {
+            json!({"type": "ask", "channel": "a", "kind": "question", "text": "Which?",
+                   "set_index": 0, "set_size": size})
+        };
+        for size in [101, 1 << 40, u64::MAX] {
+            let r = call(&s, &mut a, ask(size));
+            assert_eq!(code(&r), "E_BAD_REQUEST", "{size}: {r}");
+        }
+        let r = call(&s, &mut a, ask(100));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    #[test]
     fn late_text_is_reported_stale() {
         let (s, mut a) = enabled();
         let r = call(
@@ -758,6 +785,14 @@ mod tests {
             json!({"type": "turn_end", "channel": "a", "t": 9.9}),
         );
         assert_eq!(r["stale"], true);
+        for (t, stale) in [(json!(9.9), true), (json!(11), false), (Value::Null, false)] {
+            let r = call(
+                &s,
+                &mut a,
+                json!({"type": "tool", "channel": "a", "name": "Bash", "t": t}),
+            );
+            assert_eq!(r["stale"], stale, "{t}");
+        }
     }
 
     #[test]

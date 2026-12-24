@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
+import threading
 import time
+from typing import Optional, get_type_hints
 
 import pytest
 from conftest import wait_until
 
 import sonara_client
 from sonara_client import SonaraError, connect
-from sonara_client.discovery import pid_alive, resolve_home, start_runtime
+from sonara_client.discovery import OWNER_CHECK, pid_alive, port_holder, resolve_home, start_runtime
 
 
 def _open(home, **kw):
@@ -222,6 +225,10 @@ def test_a_slow_engine_test_or_refresh_outlasts_the_request_timeout(home, fake):
         assert c.engines.voices("slow", refresh=True)[0]["id"] == "fake-1"
         assert c.engines.models("slow", refresh=True)["echoed"] == "engine_models"
         assert c.engines.models(profile={"kind": "gemini"})["echoed"] == "engine_models"
+        # Without refresh too: the runtime asks the provider itself when its
+        # list is missing or older than 10 minutes.
+        assert c.voices("slow")[0]["id"] == "fake-1"
+        assert c.engines.models("slow")["echoed"] == "engine_models"
         assert not c.closed
         assert c.speak("still open") == 1
 
@@ -314,6 +321,109 @@ def test_extension_namespaces_send_their_message_types(home, fake):
     ]
 
 
+def test_a_channel_message_that_waits_has_no_item_id(home, fake):
+    fake(waiting=True)
+    with _open(home) as c:
+        assert c.channels.speak("tab-1", "Later.") is None
+    assert get_type_hints(c.channels.speak)["return"] == Optional[int]
+
+
+def test_next_channel_returns_the_channel_it_switched_to(home, fake):
+    fake(next_channel="tab-2")
+    with _open(home) as c:
+        assert c.channels.next_channel() == "tab-2"
+
+
+def test_next_channel_is_none_when_no_channel_is_open(home, fake):
+    fake()
+    with _open(home) as c:
+        assert c.channels.next_channel() is None
+
+
+@pytest.fixture
+def foreign_port(home):
+    """runtime.json names a live process, but another one (this one) listens
+    on its port. The list holds what that listener was sent."""
+    if not OWNER_CHECK:
+        pytest.skip("no owner check on this platform")
+    srv = socket.create_server(("127.0.0.1", 0))
+    got: list = []
+
+    def accept():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2)
+                try:
+                    got.append(conn.recv(65536))
+                except OSError:
+                    got.append(b"")
+
+    threading.Thread(target=accept, daemon=True).start()
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    (home / "runtime.json").write_text(json.dumps(
+        {"pid": other.pid, "port": srv.getsockname()[1], "token": "t0k3n"}), encoding="utf-8")
+    yield got
+    srv.close()
+    other.kill()
+    other.wait(10)
+
+
+def test_a_port_held_by_another_process_is_not_the_runtime(home, foreign_port):
+    # As the Rust client does (#56): nothing is sent, and it counts as no runtime.
+    with pytest.raises(SonaraError) as e:
+        _open(home, timeout=1.0)
+    assert e.value.code == "E_NOT_RUNNING"
+    assert wait_until(lambda: foreign_port, 5)
+    assert foreign_port == [b""]
+
+
+def test_no_takeover_is_sent_to_a_port_held_by_another_process(home, foreign_port):
+    connect_mod = sys.modules["sonara_client.connect"]
+    connect_mod._take_over(str(home), "unit", None, "too old", 0.2, 0.05)
+    assert wait_until(lambda: foreign_port, 5)
+    assert foreign_port == [b""]
+
+
+def test_a_takeover_is_retried_while_the_ports_holder_is_unknown(home, fake, monkeypatch):
+    # No row in the TCP table (the runtime is closing, or the table could not
+    # be read) is not another process: the runtime still runs, so starting a
+    # second one would fail.
+    connection_mod = sys.modules["sonara_client.connection"]
+    connect_mod = sys.modules["sonara_client.connect"]
+    pid = fake().pid
+    asked = []
+
+    def port_holder(_pid, server_port, _client_port):
+        asked.append(server_port)
+        return None if len(asked) == 1 else pid
+
+    monkeypatch.setattr(connection_mod, "OWNER_CHECK", True)
+    monkeypatch.setattr(connection_mod, "port_holder", port_holder)
+    connect_mod._take_over(str(home), "unit", None, "too old", 5.0, 0.05)
+    assert len(asked) == 2
+
+
+def test_the_holder_of_a_port_is_found():
+    if not OWNER_CHECK:
+        pytest.skip("no owner check on this platform")
+    with socket.create_server(("127.0.0.1", 0)) as srv:
+        port = srv.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port)) as c:
+            mine = c.getsockname()[1]
+            assert port_holder(os.getpid(), port, mine) == os.getpid()
+            other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            try:
+                time.sleep(0.5)
+                assert port_holder(other.pid, port, mine) != other.pid
+            finally:
+                other.kill()
+                other.wait(10)
+
+
 def test_resolve_home_order():
     env = {"SONARA_HOME": r"C:\s", "LOCALAPPDATA": r"C:\l"}
     assert resolve_home(r"C:\h", env) == r"C:\h"
@@ -369,7 +479,7 @@ def test_requests_use_the_callers_timeout_not_the_connect_cap(home, fake, monkey
     connect_mod = sys.modules["sonara_client.connect"]
 
     monkeypatch.setattr(connect_mod, "CONNECT_TIMEOUT", 0.2)
-    fake(delays={"voices": 0.5})
+    fake(delays={"get": 0.5})
     with _open(home, timeout=3.0) as c:
         assert c._conn._timeout == 3.0
-        assert c.request("voices")["voices"]
+        assert c.request("get", {"key": "volume"})["value"] == 100

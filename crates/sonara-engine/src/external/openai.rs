@@ -1,7 +1,9 @@
 //! Kind `openai-compatible` (spec 5.4, 13.1, 13.2): `POST {url}/audio/speech`
 //! for OpenAI and the local servers that copy its API (Kokoro-FastAPI,
 //! LocalAI, Speaches, openedai-speech, the two Chatterbox servers). WAV is
-//! asked for by default (D8); the body is sniffed anyway.
+//! asked for by default (D8), but OpenAI itself is asked for `pcm` in send
+//! mode `message`, so a message plays as it comes; the body is sniffed
+//! anyway.
 //!
 //! No model id and no voice in code (#235): models and voices change
 //! upstream. The model list is `GET {url}/models` (for OpenAI the ids that
@@ -18,13 +20,16 @@ use super::keys::Secret;
 use super::profile::{Kind, Preset, Profile};
 use super::rate;
 use super::split::Limit;
-use crate::Reason;
+use crate::{Reason, SendMode};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The field a model may refuse (OpenAI's older speech models take no
 /// `instructions`), as `ExtError::refused_param` names it.
 const INSTRUCTIONS: &str = "instructions";
+
+/// The rate of OpenAI's `pcm` answers.
+const OPENAI_PCM_RATE: u32 = 24_000;
 
 /// 429 codes that mean the account is out of credit, not busy.
 const QUOTA_CODES: &[&str] = &[
@@ -61,13 +66,22 @@ impl OpenAi {
             .strip_suffix("/v1")
             .map(str::to_string)
             .unwrap_or_else(|| base.clone());
+        let sample_rate = p.option_u64("sample_rate").map(|r| r as u32);
         let response_format = match (preset, p.option_str("response_format")) {
             // Chatterbox-TTS-Server refuses pcm (422).
             (Preset::ChatterboxServer, _) => "wav",
             (_, Some("pcm")) => "pcm",
+            // A WAV answer is waited for whole; raw PCM plays as it comes.
+            // OpenAI's is always 24 kHz, so another `sample_rate` (unused
+            // with WAV) would mislabel it.
+            (Preset::OpenAi, None)
+                if p.send_mode() == SendMode::Message
+                    && sample_rate.is_none_or(|r| r == OPENAI_PCM_RATE) =>
+            {
+                "pcm"
+            }
             _ => "wav",
         };
-        let sample_rate = p.option_u64("sample_rate").map(|r| r as u32);
         OpenAi {
             preset,
             base,
@@ -116,6 +130,11 @@ impl OpenAi {
 
     /// The request body (tests check it per preset).
     pub fn body(&self, text: &str, voice: &str, wpm: u32) -> Value {
+        self.body_for(text, voice, wpm, false)
+    }
+
+    /// `body`; `stream`: the answer is read as it comes (`bytes_request`).
+    fn body_for(&self, text: &str, voice: &str, wpm: u32, stream: bool) -> Value {
         let mut b = Map::new();
         match &self.model {
             Some(m) => {
@@ -146,7 +165,7 @@ impl OpenAi {
             }
         }
         if self.preset == Preset::KokoroFastApi {
-            b.insert("stream".into(), json!(false));
+            b.insert("stream".into(), json!(stream));
         }
         if self.preset == Preset::Speaches {
             b.insert(
@@ -203,8 +222,8 @@ impl Adapter for OpenAi {
         self.with_key(req, key)
     }
 
-    /// Raw `pcm` comes as it is made (OpenAI's chunked answer, #235); WAV
-    /// is waited for whole.
+    /// Raw `pcm` comes as it is made (OpenAI's chunked answer, #235;
+    /// Kokoro-FastAPI's with `stream: true`); WAV is waited for whole.
     fn bytes_request(
         &self,
         text: &str,
@@ -212,8 +231,15 @@ impl Adapter for OpenAi {
         wpm: u32,
         key: Option<&Secret>,
     ) -> Option<HttpRequest> {
-        self.raw_pcm()
-            .then(|| self.synth_request(text, voice, wpm, key))
+        self.raw_pcm().then(|| {
+            self.with_key(
+                HttpRequest::post_json(
+                    format!("{}/audio/speech", self.base),
+                    &self.body_for(text, voice, wpm, true),
+                ),
+                key,
+            )
+        })
     }
 
     fn requested_rate(&self) -> Option<u32> {
@@ -585,7 +611,7 @@ mod tests {
         assert_eq!(
             openai.body("Hi.", "v1", 250),
             json!({"model": "m1", "input": "Hi.", "voice": "v1",
-                "response_format": "wav", "speed": 1.25, "instructions": "Calm."})
+                "response_format": "pcm", "speed": 1.25, "instructions": "Calm."})
         );
         assert_eq!(
             openai.body("Hi.", "voice_abc123", 200)["voice"],
@@ -814,5 +840,59 @@ mod tests {
             }
         );
         assert!(ids(json!({"nothing": 1})).is_empty());
+    }
+
+    #[test]
+    fn openai_messages_ask_for_pcm_that_plays_as_it_comes() {
+        let openai = |extra: Value| {
+            let mut v = json!({"id": "p", "kind": "openai-compatible", "model": "m1",
+                "options": {"preset": "openai"}});
+            for (k, x) in extra.as_object().unwrap() {
+                if k == "options" {
+                    for (ok, ov) in x.as_object().unwrap() {
+                        v["options"][ok] = ov.clone();
+                    }
+                } else {
+                    v[k] = x.clone();
+                }
+            }
+            adapter(v)
+        };
+        let format = |a: &OpenAi| a.body("a", "v1", 200)["response_format"].clone();
+        let default = openai(json!({}));
+        assert_eq!(format(&default), "pcm");
+        assert!(default.bytes_request("a", "v1", 200, None).is_some());
+        for wav in [
+            json!({"options": {"response_format": "wav"}}),
+            json!({"send_mode": "sentence"}),
+            // OpenAI's pcm is always 24 kHz: another rate would mislabel it.
+            json!({"options": {"sample_rate": 16000}}),
+        ] {
+            assert_eq!(format(&openai(wav.clone())), "wav", "{wav}");
+        }
+        // Another server may not know pcm: it is still asked for WAV.
+        assert_eq!(
+            format(&preset("generic", json!({"send_mode": "message"}))),
+            "wav"
+        );
+    }
+
+    #[test]
+    fn kokoro_fastapi_streams_only_the_request_read_as_it_comes() {
+        let body = |r: HttpRequest| -> Value { serde_json::from_slice(&r.body.unwrap()).unwrap() };
+        let a = preset(
+            "kokoro-fastapi",
+            json!({"options": {"response_format": "pcm"}}),
+        );
+        let streamed = body(a.bytes_request("a", "v1", 200, None).unwrap());
+        assert_eq!(streamed["stream"], true);
+        assert_eq!(body(a.synth_request("a", "v1", 200, None))["stream"], false);
+        // The user's own field wins in both.
+        let own = preset(
+            "kokoro-fastapi",
+            json!({"options": {"response_format": "pcm", "extra": {"stream": false}}}),
+        );
+        let streamed = body(own.bytes_request("a", "v1", 200, None).unwrap());
+        assert_eq!(streamed["stream"], false);
     }
 }

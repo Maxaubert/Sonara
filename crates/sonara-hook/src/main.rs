@@ -7,8 +7,9 @@
 use serde_json::Value;
 use sonara_client::{deliver, home, runtime_args, runtime_exe, spawn_detached, Delivery};
 use sonara_hook::{
-    agy, agy_transcript, debug_log, follow_job, follow_message, log, log_line, map_event_full,
-    outcome, parse_args, stamp, transcript, Host, FOLLOW_ARG, FOLLOW_FOR, HELLO, START_BUDGET,
+    agy, agy_reply, agy_transcript, debug_log, follow_job, follow_message, host_of, log, log_line,
+    map_event_full, outcome, parse_args, stamp, transcript, Host, FOLLOW_ARG, FOLLOW_FOR, HELLO,
+    START_BUDGET, TOOL_NOTICE,
 };
 use std::io::{Read, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,16 +21,17 @@ fn env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-fn run(host: Host, event: &str, t0: f64, started: Instant) {
+/// Handle one event. Returns the payload (null when it was not read).
+fn run(given: Host, event: &str, t0: f64, started: Instant) -> Value {
     // Hooks fired inside the summarizer's own headless session (it sets
     // SONARA_SUMMARIZER) are not a user session: send nothing, or the
     // runtime would summarize its own summarizer.
     if env("SONARA_SUMMARIZER").is_some_and(|v| !v.is_empty()) {
-        return;
+        return Value::Null;
     }
     if event == FOLLOW_ARG {
         follow(&std::env::args().nth(2).unwrap_or_default(), started);
-        return;
+        return Value::Null;
     }
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
@@ -52,6 +54,7 @@ fn run(host: Host, event: &str, t0: f64, started: Instant) {
         .and_then(|t| serde_json::from_str(t).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| Value::Object(Default::default()));
+    let host = host_of(given, &payload);
     let mut msgs = match host {
         Host::Claude => {
             // A question's lead-in (#283): one look; a question not on disk yet
@@ -63,12 +66,18 @@ fn run(host: Host, event: &str, t0: f64, started: Instant) {
         Host::Agy => {
             let lead_in = |path: &std::path::Path| agy_transcript::look_question_lead_in(path);
             let stop_text = |path: &std::path::Path| agy_transcript::stop_text(path);
+            // The imported Claude hooks: one for every tool.
+            let event = if event == TOOL_NOTICE {
+                "PreToolUse"
+            } else {
+                event
+            };
             agy::map_event_full(event, &payload, &env, &lead_in, &stop_text)
         }
     };
     stamp(&mut msgs, t0);
     let Some(home) = home(&env) else {
-        return;
+        return payload;
     };
     let delivery = if msgs.is_empty() {
         None
@@ -106,6 +115,7 @@ fn run(host: Host, event: &str, t0: f64, started: Instant) {
         debug_log(&home),
     );
     log(&home, &line);
+    payload
 }
 
 /// The lead-in follow-up of a question (#360): wait for the question to
@@ -151,18 +161,11 @@ fn main() {
         .unwrap_or(0.0);
     let started = Instant::now();
     let (host, event) = parse_args(std::env::args().skip(1));
-    let _ = std::panic::catch_unwind(|| run(host, &event, t0, started));
-    if host == Host::Agy {
-        // AGY parses hook stdout with strict protojson. PreToolUse requires
-        // an explicit decision ("allow" on ask_question; an empty object is
-        // treated as a denial). All other events take an empty object.
-        let reply: &[u8] = if event == "PreToolUse" {
-            b"{\"decision\":\"allow\"}\n"
-        } else {
-            b"{}\n"
-        };
+    let payload =
+        std::panic::catch_unwind(|| run(host, &event, t0, started)).unwrap_or(Value::Null);
+    if let Some(reply) = agy_reply(host, &event, &payload) {
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(reply);
+        let _ = writeln!(out, "{reply}");
         let _ = out.flush();
     }
     std::process::exit(0);

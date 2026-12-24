@@ -71,7 +71,7 @@ Sonara has nine built-in sounds. They play one after the other, never on top of 
 | `step` | A tap on Ctrl+Alt+Up or Down moved one section or code line | The light tick |
 | `nav_edge` | A tap had nothing to move to | The light tick alone |
 | `error` | Speech failed | Low falling knock pair |
-| `summary_failed` | A summary-mode turn had no text to read | Short, soft falling knock |
+| `summary_failed` | A summary could not be made, so the original text is read | Short, soft falling knock |
 
 Muting changes the sounds too: **Muted** silences speech but keeps the sounds, **Super muted** silences both (see [Hotkeys](hotkeys.md)).
 

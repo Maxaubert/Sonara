@@ -83,12 +83,17 @@ const ONNXRUNTIME: &str = "onnxruntime.dll";
 /// builds have no library next to them).
 fn onnxruntime_dll() -> PathBuf {
     if let Some(p) = std::env::var_os("SONARA_ORT_DYLIB").filter(|p| !p.is_empty()) {
-        return PathBuf::from(p);
+        return absolute(PathBuf::from(p));
     }
     std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|d| d.join(ONNXRUNTIME)))
         .unwrap_or_else(|| PathBuf::from(ONNXRUNTIME))
+}
+
+/// `p` from the folder `sonarad` was started from (`start` leaves it).
+fn absolute(p: PathBuf) -> PathBuf {
+    std::path::absolute(&p).unwrap_or(p)
 }
 
 /// The engines, the one to start with, and what external engine profiles
@@ -247,9 +252,13 @@ fn system_platform(kind: SystemKind, home: &Home) -> Option<sonara_system::Platf
     }
 }
 
-fn start(args: args::Args) -> Result<(), (u8, String)> {
+fn start(mut args: args::Args) -> Result<(), (u8, String)> {
     let fail = |m: String| (EXIT_STARTUP, m);
-    let home = home::resolve(args.home.as_deref()).map_err(fail)?;
+    let mut home = home::resolve(args.home.as_deref()).map_err(fail)?;
+    home.dir = absolute(home.dir);
+    if let OutputKind::Wav(dir) = args.output {
+        args.output = OutputKind::Wav(absolute(dir));
+    }
     let sid = instance::user_sid().map_err(fail)?;
     let key = if home.is_default {
         None
@@ -299,6 +308,14 @@ fn start(args: args::Args) -> Result<(), (u8, String)> {
         .and_then(|v| v.as_str().map(str::to_string));
     let wanted = args.engine.clone().or(saved.clone());
     let built = build_registry(wanted.as_deref(), &home, args.external_engines).map_err(fail)?;
+    // A hook starts sonarad in the session's project folder. A process
+    // holds its working folder (Windows cannot delete or rename it), so
+    // stay in the home from here on: every relative path given (the home,
+    // the migration folder, ONNX Runtime, the WAV folder) is resolved by
+    // now. Not the runtime's own folder, which an upgrade removes.
+    if let Err(e) = std::env::set_current_dir(&home.dir) {
+        home.log(&format!("cannot leave the start folder: {e}"));
+    }
     // External engine profiles, registered before the reader starts so a
     // saved `engine` naming one works on the first sentence.
     let engines = args.external_engines.then(|| {
@@ -448,6 +465,14 @@ async fn run(
     if let Some(e) = engines {
         server = server.with_engines(e);
     }
+    if let Some(k) = kokoro.clone() {
+        // The model left memory while idle: back before the reply.
+        server = server.with_turn_start(Arc::new(move |engine: &str| {
+            if engine == kokoro::ID.as_str() {
+                k.prepare();
+            }
+        }));
+    }
     if let Some(platform) = system_platform(args.system, home) {
         server = server.with_system(SystemHost {
             platform,
@@ -496,9 +521,18 @@ async fn run(
         extensions: server.offered().iter().map(|s| s.to_string()).collect(),
         started_at: runtime_file::rfc3339(SystemTime::now()),
     };
-    runtime_file::write(&home.runtime_json(), &info, |p| {
-        instance::restrict_to_user(p, sid)
-    })?;
+    // `sonara stop` finds no runtime before runtime.json is there: a stop
+    // made while the plugin's runtime (`--standalone`) starts ends it here.
+    // Looked at again after the write, so no stop falls in between.
+    let stopped = || args.standalone && sonara_client::stopped(&home.dir);
+    if !stopped() {
+        runtime_file::write(&home.runtime_json(), &info, |p| {
+            instance::restrict_to_user(p, sid)
+        })?;
+    }
+    if stopped() {
+        life.request_exit(ExitReason::Stopped);
+    }
     // The idle countdown starts once clients can find the runtime: a slow
     // start (the startup sweep, the migration) must not use up the idle
     // time before the first client could connect (#194).

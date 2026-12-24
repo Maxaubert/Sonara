@@ -239,3 +239,64 @@ fn a_huge_block_of_words_is_read_in_linear_time() {
         start.elapsed()
     );
 }
+
+#[test]
+fn a_prefixed_single_quoted_python_string_is_a_string() {
+    assert_eq!(
+        line("print(f'Hello {name}')", "python", 1).as_deref(),
+        Some("Line one: print, open paren, f, quote Hello {name} end quote, close paren.")
+    );
+    assert_eq!(
+        inline("f(rb'a b', F'c')"),
+        "f, open paren, rb, quote a b end quote, comma, F, quote c end quote, close paren"
+    );
+    // The same words as with double quotes.
+    assert_eq!(inline("f'hi'"), inline("f\"hi\""));
+    // An apostrophe in a word or a prime after a name opens no string.
+    assert_eq!(inline("u're sure it's"), "u're sure it's");
+    for primes in ["f'(x) = g'(x)", "f' = g'", "f' + g' = h'"] {
+        assert!(!inline(primes).contains("quote"), "{}", inline(primes));
+    }
+    assert_eq!(inline("f' - {name}'"), "f, quote - {name} end quote");
+    assert_eq!(inline("don't"), "don't");
+}
+
+#[test]
+fn triple_quotes_are_one_string() {
+    assert_eq!(
+        line("\"\"\"Return the user.\"\"\"", "python", 1).as_deref(),
+        Some("Line one: quote Return the user. end quote.")
+    );
+    assert_eq!(
+        line("x = f'''it's {n}''' + y", "python", 1).as_deref(),
+        Some("Line one: x, equals, f, quote it's {n} end quote, plus, y.")
+    );
+    assert_eq!(
+        line("\"\"\"", "python", 1).as_deref(),
+        Some("Line one: quote.")
+    );
+    assert_eq!(
+        line("\"\"\"Return the user", "python", 1).as_deref(),
+        Some("Line one: quote, Return the user.")
+    );
+    // An empty string is still one.
+    assert_eq!(
+        inline("f(\"\", 1)"),
+        "f, open paren, quote end quote, comma, 1, close paren"
+    );
+}
+
+#[test]
+fn an_include_or_a_template_is_not_a_tag() {
+    for code in [
+        "#include <stdio.h>",
+        "#import <Foundation/Foundation.h>",
+        "template <typename T>",
+        "template<class T>",
+    ] {
+        assert!(!inline(code).contains("tag"), "{}", inline(code));
+        let l = line(code, "", 1).unwrap();
+        assert!(!l.contains("tag"), "{l}");
+    }
+    assert!(inline("return <h1>").contains("open tag h1"));
+}

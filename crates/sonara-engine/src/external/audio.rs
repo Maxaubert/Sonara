@@ -5,9 +5,10 @@
 //! has no decoder for compressed audio and never plays an error page. When
 //! the adapter asked for raw PCM, only the reply's `Content-Type` can say
 //! it is compressed: headerless samples often start with bytes that look
-//! like a magic number (sample -1 is an MP3 frame sync).
+//! like a magic number (sample -1 is an MP3 frame sync). Nor are they taken
+//! for text when that type says audio; without one a JSON error is refused.
 use super::error::ExtError;
-use crate::{PcmChunk, Reason};
+use crate::{PcmChunk, Reason, SAMPLE_RATES};
 
 /// Used when neither the reply nor the request names a rate.
 pub const DEFAULT_RATE: u32 = 24_000;
@@ -21,6 +22,7 @@ pub fn rate_from_content_type(ct: &str) -> Option<u32> {
         (k == "rate" || k == "samplerate" || k == "sample_rate")
             .then(|| v.trim().trim_matches('"').parse().ok())
             .flatten()
+            .filter(|r| *r > 0)
     })
 }
 
@@ -37,6 +39,13 @@ fn named_compressed(ct: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Whether a `Content-Type` is an audio one.
+fn names_audio(ct: &str) -> bool {
+    ct.trim_start()
+        .get(..6)
+        .is_some_and(|t| t.eq_ignore_ascii_case("audio/"))
 }
 
 /// A full MPEG audio frame header: sync, a version and layer that are not
@@ -79,30 +88,41 @@ fn sniff_text(body: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Streamed WAVs carry 0 or 0xFFFFFFFF as the data size: point it at the
-/// bytes that are there, so `wav::decode` reads them all.
-fn fix_streamed_sizes(bytes: &[u8]) -> Vec<u8> {
-    let mut out = bytes.to_vec();
-    let mut at = 12;
-    while at + 8 <= out.len() {
-        let size =
-            u32::from_le_bytes([out[at + 4], out[at + 5], out[at + 6], out[at + 7]]) as usize;
-        if &out[at..at + 4] == b"data" {
-            let present = out.len() - (at + 8);
-            if size == 0 || size > present {
-                out[at + 4..at + 8].copy_from_slice(&(present as u32).to_le_bytes());
-            }
-            break;
-        }
-        at = at + 8 + size + (size & 1);
+/// Whether a body that was asked for as raw PCM and starts with `head` is a
+/// WAV or text after all (the same rules as `decode_body`), so it must be
+/// read whole; `None` while `head` is too short to tell.
+pub(super) fn starts_unlike_pcm(head: &[u8], content_type: Option<&str>) -> Option<bool> {
+    let n = head.len().min(4);
+    if head[..n] == b"RIFF"[..n] {
+        return head.get(8..12).map(|w| w == b"WAVE");
     }
-    out
+    if content_type.is_some_and(names_audio) {
+        return Some(false);
+    }
+    if sniff_text(head).is_some() {
+        return Some(true);
+    }
+    let first = head.iter().find(|b| !b.is_ascii_whitespace());
+    let open = head.len() < 16 && matches!(first, None | Some(b'{' | b'<'));
+    (!open).then_some(false)
+}
+
+/// `rate` when speech can have it, else a `format` error: a reply's header
+/// is not trusted with the memory and time a resample takes.
+pub(super) fn checked_rate(rate: u32, label: &str) -> Result<u32, ExtError> {
+    if SAMPLE_RATES.contains(&rate) {
+        return Ok(rate);
+    }
+    Err(ExtError::new(
+        Reason::Format,
+        format!("{label} sent audio at {rate} Hz, not a sample rate of speech"),
+    ))
 }
 
 /// Decode a 2xx body. `content_type` is the reply's header, `requested`
 /// the rate Sonara asked for (raw PCM only), `raw_pcm` whether the request
 /// asked for headerless PCM (then the body's first bytes are not sniffed
-/// for compressed formats).
+/// for compressed formats, nor for text when the header names audio).
 pub fn decode_body(
     body: &[u8],
     content_type: Option<&str>,
@@ -117,12 +137,13 @@ pub fn decode_body(
         ));
     }
     if body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WAVE") {
-        let pcm = crate::wav::decode(&fix_streamed_sizes(body)).map_err(|e| {
+        let pcm = crate::wav::decode(body).map_err(|e| {
             ExtError::new(
                 Reason::Format,
                 format!("{label} sent a WAV Sonara cannot read: {e}"),
             )
         })?;
+        checked_rate(pcm.sample_rate, label)?;
         return Ok(to_mono(pcm));
     }
     let compressed = match content_type.and_then(named_compressed) {
@@ -130,7 +151,12 @@ pub fn decode_body(
         None if raw_pcm => None,
         None => sniff_compressed(body),
     };
-    if let Some(kind) = compressed.or_else(|| sniff_text(body)) {
+    let text = if raw_pcm && content_type.is_some_and(names_audio) {
+        None
+    } else {
+        sniff_text(body)
+    };
+    if let Some(kind) = compressed.or(text) {
         return Err(ExtError::new(
             Reason::Format,
             format!("{label} sent {kind}, not WAV/PCM; set response_format to wav"),
@@ -140,6 +166,7 @@ pub fn decode_body(
         .and_then(rate_from_content_type)
         .or(requested)
         .unwrap_or(DEFAULT_RATE);
+    let rate = checked_rate(rate, label)?;
     let (pairs, _) = body.as_chunks::<2>();
     Ok(PcmChunk {
         samples: pairs.iter().map(|p| i16::from_le_bytes(*p)).collect(),
@@ -284,6 +311,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sample_rate_no_speech_has_is_refused() {
+        for rate in [1, 7_999, 192_001, 1_000_000_000] {
+            let ct = format!("audio/pcm; rate={rate}");
+            let e = decode(&[1, 0], Some(&ct)).unwrap_err();
+            assert_eq!(e.reason, Reason::Format, "header, {rate} Hz");
+            let e = decode(&wav::encode(&pcm(vec![1], rate)), None).unwrap_err();
+            assert_eq!(e.reason, Reason::Format, "WAV, {rate} Hz");
+            let e = decode_body(&[1, 0], None, Some(rate), true, "T").unwrap_err();
+            assert_eq!(e.reason, Reason::Format, "requested, {rate} Hz");
+        }
+        for rate in [8_000, 192_000] {
+            let ct = format!("audio/pcm; rate={rate}");
+            assert_eq!(decode(&[1, 0], Some(&ct)).unwrap().sample_rate, rate);
+            assert!(decode(&wav::encode(&pcm(vec![1], rate)), None).is_ok());
+        }
+    }
+
+    #[test]
     fn odd_trailing_byte_dropped() {
         let out = decode(&[1, 0, 2, 0, 9], None).unwrap();
         assert_eq!(out.samples, vec![1, 2]);
@@ -335,5 +380,18 @@ mod tests {
             channels: 2,
         });
         assert_eq!(decode(&b, None).unwrap(), pcm(vec![200, -20], 24_000));
+    }
+
+    #[test]
+    fn requested_raw_pcm_named_as_audio_is_never_taken_for_text() {
+        for body in [b"\x7B\x22\x01\x00", b"\x3C\x41\x01\x00"] {
+            for ct in ["audio/L16;codec=pcm;rate=24000", "Audio/PCM"] {
+                assert_eq!(decode_raw(body, Some(ct)).unwrap().samples.len(), 2, "{ct}");
+            }
+            // Without an audio type it may be an error page.
+            for ct in [None, Some("application/octet-stream")] {
+                assert_eq!(decode_raw(body, ct).unwrap_err().reason, Reason::Format);
+            }
+        }
     }
 }

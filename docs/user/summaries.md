@@ -65,9 +65,9 @@ Settle time is the quiet time after a reply ends before Sonara asks for the reca
 
 | What happened | What you get |
 |---|---|
-| The call fails, times out or returns nothing | Sonara reads the original reply instead |
+| The call fails, times out or returns nothing | The `summary_failed` chime (a short, soft falling knock), then Sonara reads the original text instead, also the text before a question or plan |
 | You send a new prompt or stop before the recap arrives | The recap is dropped |
-| The turn had no text at all | The `summary_failed` chime (a short, soft falling knock) and nothing is read |
+| The turn had no text at all | Nothing is read |
 
 If the recap never works, check that `claude` (or `codex`) runs in a normal terminal on this PC and that you are logged in. The reason is in `logs\sonarad.log`; see [Troubleshooting](troubleshooting.md#logs). The `summaries` row of `/sonara:doctor` shows whether summaries are on, and with which style and model.
 

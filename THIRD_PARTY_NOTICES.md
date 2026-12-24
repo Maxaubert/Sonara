@@ -103,8 +103,8 @@ The npm packages `@sonara/client` and `@sonara/runtime-win32-x64` and the Python
 | typenum | 1.20.1 | MIT OR Apache-2.0 | MIT | the typenum authors | https://github.com/paholg/typenum |
 | unicode-ident | 1.0.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | MIT AND Unicode-3.0 | David Tolnay | https://github.com/dtolnay/unicode-ident |
 | untrusted | 0.9.0 | ISC | ISC | Brian Smith | https://github.com/briansmith/untrusted |
-| ureq | 3.4.2 | MIT OR Apache-2.0 | MIT | Martin Algesten, Jacob Hoffman-Andrews | https://github.com/algesten/ureq |
-| ureq-proto | 0.6.4 | MIT OR Apache-2.0 | MIT | Martin Algesten | https://github.com/algesten/ureq-proto |
+| ureq | 3.5.2 | MIT OR Apache-2.0 | MIT | Martin Algesten, Jacob Hoffman-Andrews | https://github.com/algesten/ureq |
+| ureq-proto | 0.7.2 | MIT OR Apache-2.0 | MIT | Martin Algesten | https://github.com/algesten/ureq-proto |
 | utf8-zero | 0.8.1 | MIT OR Apache-2.0 | MIT | Simon Sapin, Martin Algesten | https://github.com/algesten/utf8-zero |
 | windows | 0.54.0 | MIT OR Apache-2.0 | MIT | Microsoft | https://github.com/microsoft/windows-rs |
 | windows | 0.62.2 | MIT OR Apache-2.0 | MIT | the windows authors | https://github.com/microsoft/windows-rs |

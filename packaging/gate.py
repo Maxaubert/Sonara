@@ -61,8 +61,9 @@ bump_version = _load_bump_version()
 # The ci.yml jobs every PR must pass (branch protection, #250).
 REQUIRED_CHECKS = ("check", "rust", "conformance", "clients", "deny")
 # The other ci.yml jobs: advisory until branch protection requires them
-# (moving one to REQUIRED_CHECKS goes with that settings change).
-ADVISORY_CHECKS = ("macos",)
+# (moving one to REQUIRED_CHECKS goes with that settings change). Only the
+# required ones hold back a release (packaging/release_gate.py).
+ADVISORY_CHECKS = ("macos", "e2e")
 # The executables' suffix on this platform.
 EXE = ".exe" if sys.platform == "win32" else ""
 
@@ -82,7 +83,7 @@ CONFORMANCE = RUST + ("conformance/", "bin/", "hooks/", "packaging/release_zip.p
 E2E = ("crates/sonarad/assets/settings/", "crates/sonarad/src/settings_page.rs",
        "crates/sonarad/src/config.rs", "tests/e2e/")
 SDK = ("clients/", "packaging/npm-runtime/", "packaging/smoke/", "examples/",
-       "packaging/build_packages.py") + tuple(bump_version.all_paths())
+       "packaging/build_packages.py", "packaging/requirements-publish.txt") + tuple(bump_version.all_paths())
 # What an app that embeds Sonara runs: the runtime and the crates it speaks
 # with, the SDKs and packages, and the docs the raw host is written from.
 EMBED = ("clients/", "packaging/npm-runtime/", "packaging/release_zip.py", "packaging/runtime_dlls.py",

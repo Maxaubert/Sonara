@@ -74,9 +74,10 @@ class Client:
     def request(self, type_: str, fields: Optional[dict] = None, timeout: Optional[float] = None) -> dict:
         """Send any protocol message; the ``ok: true`` reply. ``timeout``
         (seconds) bounds this one request; by default the ``connect``
-        timeout, and at least 90 s for ``engine_test`` and a provider
-        ``refresh``. A request with no reply in time closes the client (a
-        late reply would answer the next one)."""
+        timeout, and at least 90 s for ``engine_test``, ``voices`` and
+        ``engine_models``, which may wait on a provider. A request with no
+        reply in time closes the client (a late reply would answer the next
+        one)."""
         return self._conn.request(type_, fields, timeout)
 
     def speak(self, text: str, mode: Optional[str] = None, interrupt: Optional[bool] = None,

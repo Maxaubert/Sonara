@@ -35,8 +35,8 @@ Protocol 1.2, capability `engines` (runtime 0.15.0, #224; the kinds `elevenlabs`
 (protocol 1.3) since 0.17.0, #226; `gemini` since 0.19.0, #235). The user adds speech engines that are not part of
 Sonara: a cloud API (OpenAI, ElevenLabs, Azure AI Speech, Google Cloud Text-to-Speech, Gemini,
 Cartesia, Deepgram), a local server that speaks OpenAI's speech API, or a program of the user's own
-on this PC (`command`). Each is a **profile** that becomes an engine next to `kokoro` and `onecore`
-(licence class `external`), chosen with `set engine` like any other. Adding one sends nothing
+on this PC (`command`). Each is a **profile** that becomes an engine (licence class
+`external`) next to `kokoro` and the OS engine (`onecore` on Windows, `macos` on macOS), chosen with `set engine` like any other. Adding one sends nothing
 anywhere: text goes to it only while it is the current engine (or in `engine_test`, a voice list).
 The messages are core (no extension to enable) and work over TCP and HTTP (`POST /v1/engine_add`); a
 runtime started with `--no-external-engines` answers each with `E_UNSUPPORTED`
@@ -47,14 +47,15 @@ runtime started with `--no-external-engines` answers each with `E_UNSUPPORTED`
 **Never silent.** When the provider cannot speak a sentence (no key, a refused key, no credit, rate
 limited, unreachable, a timeout, a server error, an unknown voice, bad settings, audio that is not
 WAV or PCM), the runtime speaks that sentence with its built-in engine (Kokoro, which itself falls
-back to OneCore) and, once per episode, prepends a short cue:
+back to the OS engine) and, once per episode, prepends a short cue:
 `<label> cannot be reached. Reading with the built-in voice.` (`has no key`, `refused the key`,
 `is out of credit`, `is busy`, `has a server problem`, `does not know this voice`,
 `settings do not work`). An episode ends with a success or a change of the profile or key.
 `state.engine_status` of the engine shows the `reason` and the `fallback`: `waiting` while it will
 try again by itself (the breaker after two transient failures in a row: 30 s, doubling to 300 s,
 with no network wait meanwhile; `quota`: 10 minutes), `unavailable` while the user must change
-something (`no_key`, `auth`, `bad_voice` for that voice, `bad_config`, `format`). A sentence goes to
+something (`no_key`, `auth`, `bad_voice` for that voice, `bad_config`, which another voice
+may still end, `format`). A sentence goes to
 the provider once (a 429 or 503 with a `Retry-After` of at most 1.5 s is tried once more); a longer
 wait the provider asks for (`Retry-After`, Gemini's `retryDelay`) is kept from the first failure on:
 nothing is sent before it ends (a rate limit up to 300 s; `quota` at least 10 minutes, up to 24
@@ -68,7 +69,7 @@ engine, 1 for a local one), and short repeated texts (spoken cues) are kept in m
 mute hotkey without `agent`) or the agent's `mute_level` is 1 or 2 (also a saved level, from the
 moment `agent` is enabled), no request of any kind goes to an external engine: every sentence (the
 one playing, the ones synthesized ahead, a core `speak`, a "Session changed" announcement) and every
-[spoken cue](protocol-v1.md#spoken-cues) is read with the built-in engine (Kokoro, else OneCore),
+[spoken cue](protocol-v1.md#spoken-cues) is read with the built-in engine (Kokoro, else the OS engine),
 which is not a failure (no cue, no `reason`, no breaker), and voice lists are not fetched (`voices`
 above). Muting cuts a request in flight at once, and that sentence is read with the built-in engine
 too, so nothing more is sent or billed. The cues of a mute change (`"Muted."`, `"Super muted."`,
@@ -119,7 +120,7 @@ origin has no path, so a replace that changes only the path on the same host kee
 
 | field | rule |
 |---|---|
-| `id` | 1 to 32 of `a-z`, `0-9`, `-`, `_`, starting with a letter or digit; not `kokoro`, `onecore`, `fake`, nor starting with `sonara` |
+| `id` | 1 to 32 of `a-z`, `0-9`, `-`, `_`, starting with a letter or digit; not `kokoro`, `onecore`, `fake` (on macOS also not `macos`), nor starting with `sonara` |
 | `kind` | `openai-compatible`, `elevenlabs`, `azure`, `google`, `gemini`, `cartesia`, `deepgram` or `command` in this runtime (`engine_list.kinds`); a profile of another kind (from a newer release) is kept and listed with `supported: false` |
 | `label` | 1 to 40 characters; spoken in cues. Default: the preset's name (`openai-compatible`), else `ElevenLabs`, `Azure Speech`, `Google Text-to-Speech`, `Gemini`, `Cartesia`, `Deepgram` or `The speech program` |
 | `url` | `openai-compatible`: the base URL with the API version, e.g. `https://api.openai.com/v1`, `http://127.0.0.1:8880/v1`; the cloud kinds: optional, below; `command`: none. HTTPS, or plain HTTP to a loopback host (`localhost`, `127.0.0.0/8`, `::1`), or with `options.allow_http` to a server on the network (then never with a key); no user, query or fragment. A loopback server is reached without a proxy, IPv4 first (so `localhost` reaches a server on 127.0.0.1 at once), with a 0.5 s connect timeout (a stopped server falls back quickly; remote providers get 5 s) |
@@ -144,7 +145,7 @@ and paragraphs with a blank line. The text is split only past the provider's inp
 few requests as possible; Previous and Next move by these parts, and Restart (Up) replays the whole
 message. The audio plays as it arrives: Gemini's events, and a raw PCM answer read as it comes
 (ElevenLabs' `/stream` endpoint with a `pcm_*` format, OpenAI-compatible `response_format: "pcm"`,
-Cartesia); Azure, Google, Deepgram and a WAV answer are read whole before they play. No audio within
+Azure, Cartesia, Deepgram); Google and a WAV answer are read whole before they play. No audio within
 `first_audio_ms` (a streamed answer) or the request's time limit (a whole answer) is a failure of
 that request: the built-in engine reads the whole text (the cue first, once per episode; one
 `fallback` log line per request), playing as it is made. A request's time limit is `timeout_ms` plus
@@ -153,7 +154,8 @@ cut for its length; a streamed answer is cut only when it stalls (no audio for `
 past that limit. An answer cut after audio came (a stall, a broken connection) keeps the audio
 played, and the rest of the text is read with the built-in engine (the cue first, once per episode;
 one `fallback` log line) from the start of the sentence the audio had reached: the place is
-estimated from the seconds played at 12 characters a second, slower than most voices, so a sentence
+estimated from the seconds played at 12 characters a second (a Chinese, Japanese or Korean character
+counts as three), slower than most voices, so a sentence
 may be read twice but none is dropped. A mute during a message reads the rest locally the same way
 (no cue, no log line: a mute is no failure). The following requests of the message go on. A skip, a
 flush, a new turn or a stop ends the item: its request is cancelled, a streamed answer's connection
@@ -176,7 +178,9 @@ request takes in send mode `message`, when lower than the provider's input limit
 default, about two minutes of speech), `first_audio_ms` (1000 to 60000, default 12000, never more
 than `timeout_ms`: the longest a streamed answer may go without audio, before its first audio and
 between two pieces). Options of `openai-compatible`: `preset` (below, default `generic`),
-`response_format` (`wav`, the default, or `pcm`), `sample_rate` (8000 to 48000; raw PCM, and sent to
+`response_format` (`wav` or `pcm`; default `wav`, but `pcm` for the `openai` preset in send mode
+`message` with no `sample_rate` other than 24000, so a message plays as it comes), `sample_rate`
+(8000 to 48000; raw PCM, and sent to
 Speaches), `instructions` (never sent to `kokoro-fastapi` or the Chatterbox presets; sent as set to
 any other server, such as LocalAI's expressive backends; a model that refuses it, a 400 naming
 `instructions`, gets the sentence once more without it and none from then on), `extra` (an object
@@ -190,13 +194,13 @@ a `generic` server).
 | preset | model | voice list |
 |---|---|---|
 | `openai` | required | none (OpenAI has no voice list API: the voice is typed, from OpenAI's text-to-speech guide); default URL `https://api.openai.com/v1` |
-| `kokoro-fastapi` | optional | `GET {url}/audio/voices`; sends `stream: false` |
+| `kokoro-fastapi` | optional | `GET {url}/audio/voices`; sends `stream: false` (`true` for a `pcm` answer read as it arrives) |
 | `localai` | required | `GET {url}/audio/voices?model=<model>` |
 | `speaches` | required | `GET {url}/audio/voices`; sends `sample_rate` |
 | `openedai-speech` | optional | none (typed) |
 | `chatterbox-api` | optional | `GET {root}/voices` (`{root}`: the URL without `/v1`); the voice id is the library `name` the speech route takes (a voice saved before 0.21.6 is a file name such as `narrator.wav`, which the server does not know and answers with its default voice: pick the voice again) |
 | `chatterbox-server` | optional | `GET {root}/get_predefined_voices` (file names); always WAV; without a model, an empty `model` (the server's schema requires the field, its route ignores it) |
-| `generic` | optional | `GET {url}/audio/voices` (or `voices_path`); a failure is an empty list |
+| `generic` | optional | `GET {url}/audio/voices` (or `voices_path`); a server without it is an empty list, one that is down or busy an error (the known list stays) |
 
 The model list of every preset is `GET {url}/models` (`{data: [{id}]}`): for `openai` the ids that
 name `tts`; for a server, the models it marks as text-to-speech (`task`/`type`), else all it lists;
@@ -210,7 +214,9 @@ A sentence is `POST {url}/audio/speech` with `{model?, input, voice, response_fo
 raw 16-bit mono PCM (rate from the `Content-Type` `rate=`, else `sample_rate`, else 24000); MP3,
 Ogg, FLAC, JSON or HTML with a 200 status is `format`. With `response_format: "pcm"` (and for the
 ElevenLabs, Azure, Google, Gemini, Cartesia and Deepgram kinds, which always ask for raw PCM) only
-the `Content-Type` can name MP3, Ogg or FLAC: samples are never taken for a magic number.
+the `Content-Type` can name MP3, Ogg or FLAC: samples are never taken for a magic number, nor for
+JSON or HTML when that type is `audio/*`. An answer read as it arrives is checked the same way: one
+that starts as a WAV, JSON or HTML is read whole and then decoded or refused.
 
 ### ElevenLabs (`elevenlabs`)
 
@@ -251,9 +257,11 @@ starts with its locale). Options: `language_code` (default the voice name's loca
 `model_name` (`voice.modelName`, for Gemini TTS voices; not verified live). A sentence is
 `POST {url}/v1/text:synthesize` with
 `{input: {text}, voice: {languageCode, name}, audioConfig: {audioEncoding: "PCM", sampleRateHertz, speakingRate}}`
-(`speakingRate` the rate / 200 from 0.25 to 2.0) and `X-goog-api-key: <key>` (an API key of a
+(`speakingRate` the rate / 200 from 0.25 to 2.0; a voice that refuses it gets the sentence once more
+without it, and none from then on) and `X-goog-api-key: <key>` (an API key of a
 project with the Text-to-Speech API on; never in the URL); the answer's `audioContent` is base64
-PCM. A sentence over 5000 UTF-8 bytes is sent in parts. Voice list: `GET {url}/v1/voices`.
+PCM. A sentence over 5000 UTF-8 bytes is sent in parts; a 400 that calls the
+text too long is `server` for that text only. Voice list: `GET {url}/v1/voices`.
 
 ### Gemini (`gemini`)
 
@@ -398,11 +406,11 @@ A request's `id` is its correlation id (echoed in the reply), so these messages 
 
 | message | fields | reply |
 |---|---|---|
-| `engine_list` | none | `{engines: [view...], builtin: ["kokoro", "onecore"], kinds: ["openai-compatible", "elevenlabs", "azure", "google", "gemini", "cartesia", "deepgram", "command"], presets: [...]}` |
-| `engine_add` | `engine` (the profile), `secret?` (stored as its key; sets `key_ref` to the OS key store, `credman` or `keychain`, when absent, `E_BAD_REQUEST` with `env:` or `none`), `replace?` (default `false`) | `{engine: view}`. Validates, saves `engines.json`, stores the key, registers the engine; it does not select it. Kind `command`, or an id that is a `command` profile, is `E_FORBIDDEN` (protocol 1.3; above). An existing id without `replace: true` is `E_BAD_REQUEST`; a replace keeps the stored key unless `secret` is given or the origin changes (then the key is deleted, see Keys), forgets the engine's failures and cached audio, and applies to the next sentence when it is the current engine |
-| `engine_remove` | `engine`, `forget_key?` (default `true`) | `{removed: "<id>", engine: "<engine now in force>"}`. The current engine is first switched to the default choice (Kokoro when installed, else OneCore; saved like any `set`); then the engine is unregistered, removed from `engines.json` and its stored key deleted |
-| `engine_key` | `engine`, `secret` (a string, or `null` to delete) | `{engine, key_present}`; the key is bound to the profile's origin now; clears a `no_key` or `auth` block. `E_BAD_REQUEST` for a profile whose `key_ref` is `env:` or `none` |
-| `engine_reload` | none (protocol 1.3; any other field is ignored: it never takes a profile) | `engine_list`'s fields plus `problems` (the lines also logged). Reads `engines.json` again after the user or `sonara engines add --kind command` changed it: an unchanged profile keeps its engine, a changed one is replaced (applies to the next sentence when current), one that is gone or now unusable is unregistered, and a current engine that went away is switched to the default choice (saved like any `set`). A stored key whose address (or, for a `command`, program) is no longer its entry's is deleted (see Keys); other keys are untouched. A file that is not JSON is `E_BAD_REQUEST` and changes nothing. `engine_add` and `engine_remove` first read `engines.json` again when it changed on disk since the runtime last read or saved it, so a save never writes an older list over the user's edit (a file that is not JSON fails them the same way and is not overwritten) |
+| `engine_list` | none | `{engines: [view...], builtin: ["kokoro", "onecore"], kinds: ["openai-compatible", "elevenlabs", "azure", "google", "gemini", "cartesia", "deepgram", "command"], presets: [...]}`; on macOS `builtin` is `["kokoro", "macos"]` |
+| `engine_add` | `engine` (the profile), `secret?` (stored as its key, without the white space around it; sets `key_ref` to the OS key store, `credman` or `keychain`, when absent, `E_BAD_REQUEST` with `env:` or `none`), `replace?` (default `false`) | `{engine: view}`. Validates, saves `engines.json`, stores the key, registers the engine; it does not select it. Kind `command`, or an id that is a `command` profile, is `E_FORBIDDEN` (protocol 1.3; above). An existing id without `replace: true` is `E_BAD_REQUEST`; a replace keeps the stored key unless `secret` is given or the origin changes (then the key is deleted, see Keys), forgets the engine's failures and cached audio, and applies to the next sentence when it is the current engine |
+| `engine_remove` | `engine`, `forget_key?` (default `true`) | `{removed: "<id>", engine: "<engine now in force>"}`. The current engine is first switched to the default choice (Kokoro when installed, else the OS engine; saved like any `set`); then the engine is unregistered, removed from `engines.json` and its stored key deleted |
+| `engine_key` | `engine`, `secret` (a string, stored without the white space around it, or `null` to delete) | `{engine, key_present}`; the key is bound to the profile's origin now; clears a `no_key` or `auth` block. `E_BAD_REQUEST` for a profile whose `key_ref` is `env:` or `none` |
+| `engine_reload` | none (protocol 1.3; any other field is ignored: it never takes a profile) | `engine_list`'s fields plus `problems` (the lines also logged). Reads `engines.json` again after the user or `sonara engines add --kind command` changed it: an unchanged profile keeps its engine, a changed one is replaced (applies to the next sentence when current), one that is gone or now unusable is unregistered, and a current engine that went away is switched to the default choice (saved like any `set`). A stored key whose address (or, for a `command`, program) is no longer its entry's is deleted (see Keys); other keys are untouched, also when the entry's address is not valid. A file that cannot be read or is not JSON is `E_BAD_REQUEST` and changes nothing. `engine_add` and `engine_remove` first read `engines.json` again when it changed on disk since the runtime last read or saved it, so a save never writes an older list over the user's edit (a file that cannot be read or is not JSON fails them the same way and is not overwritten) |
 | `engine_test` | `engine`, `text?` (default "Hello. This is how Sonara sounds with this voice.", at most 300 characters), `voice?`, `play?` (default `true`) | `{engine, voice, ms, sample_rate, duration_ms}`. One synthesis at the current rate with no fallback and no cache, with the voice of [the voice rule](#the-voice-rule), played as a clip over whatever is read (as `preview`) when `play`; it is sent even while Sonara is muted (the user asked for it). A success clears the engine's blocks and breaker; a failure is `E_ENGINE` with `reason` |
 | `engine_models` | `engine` and `refresh?`, or `profile` (an unsaved profile, as for `voices`) and `secret?` (protocol 1.5, #235) | `{models: [{id, name}], list, takes_model, required, error?}`: the provider's models now (`list`: it has a model list API; else the model is typed, and `models` holds only the profile's own). A saved engine's list is cached as its voices are (fetched again after 10 minutes or with `refresh`; a failure is not retried for a minute); a failed fetch keeps the known models and adds `error: {reason, message}`. Nothing is fetched while Sonara is muted (`error.reason` `muted`). A draft is built for this request only, with `secret` as its only key, as for `voices`; never logged |
 

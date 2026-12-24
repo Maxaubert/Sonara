@@ -135,7 +135,7 @@ async function change(key, value, label, done) {
 }
 
 const KEYS = ["volume", "rate", "voice", "engine", "audio_mode", "duck_level", "hotkeys", "runtime",
-              "mute_level", "verbosity", "read_mode", "flush_scope", "minqueue", "background_policy", "summaries", "channel_announce", "announce_voice",
+              "mute_level", "verbosity", "read_mode", "read_mode_before_final", "flush_scope", "minqueue", "background_policy", "summaries", "channel_announce", "announce_voice",
               "channel_prefs", "earcons", "debug_log", "code_speed", "code_pause", "code_step", "question_step", "paths", "pronunciations"];
 let voices = [];
 let engineData = null;   // the engine_list reply, when this runtime allows external engines
@@ -169,6 +169,8 @@ async function refresh() {
   const fresh = {hello};
   KEYS.forEach((k, i) => { fresh[k] = got[i].status === "fulfilled" ? got[i].value : undefined; });
   state = fresh;
+  // Taken from a poll only: after a local change the kept mode is an old one.
+  if (state.read_mode === "final" && state.read_mode_before_final) lastNonFinalReadMode = state.read_mode_before_final;
   voices = vs;
   render();
 }
@@ -263,6 +265,7 @@ const SUMMARY_MODELS = [
 ];
 
 const SUMMARY_GATED = new Set(["prompt-card", "model-row", "timeout-row", "settle-row", "read-row", "minqueue-row"]);
+// The Reading choice Result only replaced: seen here, or kept by the runtime.
 let lastNonFinalReadMode = "done";
 
 function voiceOptions(engine, withDefault) {
@@ -479,7 +482,6 @@ function renderSummary(sm) {
   const resultOnly = state.read_mode === "final";
   gate($("read-row"), active !== "off" || resultOnly);
   gate($("minqueue-row"), active !== "off" || resultOnly);
-  gate($("minqueue-row"), active !== "off");
   setVal("timeout", sm.timeout);
   setVal("settle", sm.settle_ms);
 }
@@ -631,6 +633,29 @@ function keyName(k) {
 }
 const KEY_ALIASES = {arrowup: "up", arrowdown: "down", arrowleft: "left", arrowright: "right",
                      ".": "period", "[": "leftbracket", "]": "rightbracket"};
+// The key of a capture, as the runtime registers it. A letter is the one the
+// layout types (`keyCode` follows it, and AltGr or Option does not change it);
+// the position counts only without a key code. The period and the brackets are
+// virtual keys on Windows and positions on macOS.
+const PUNCT_CODES = {190: "period", 219: "leftbracket", 221: "rightbracket"};
+const PUNCT_POSITIONS = {Period: "period", BracketLeft: "leftbracket", BracketRight: "rightbracket"};
+const NO_KEY = "unsupported";   // no key's name, so the capture is refused
+// Firefox gives a key that types no ASCII character (the Norwegian a-ring, a dead
+// key) the US key code of its position: not its virtual key.
+const FIREFOX = /\bFirefox\//.test(navigator.userAgent);
+function guessedCode(key) { return FIREFOX && !/^[ -~]$/.test(key); }
+function capturedKey(e) {
+  if (e.keyCode >= 65 && e.keyCode <= 90) return String.fromCharCode(e.keyCode).toLowerCase();
+  if ((!e.keyCode || e.keyCode === 229) && /^Key[A-Z]$/.test(e.code)) return e.code.slice(3).toLowerCase();
+  if (/^Digit[0-9]$/.test(e.code)) return e.code.slice(5);
+  const key = e.key.toLowerCase();
+  // The number pad's own characters are other keys than the ones they name.
+  if (/^Numpad/.test(e.code) && key.length === 1) return NO_KEY;
+  if (MAC && PUNCT_POSITIONS[e.code]) return PUNCT_POSITIONS[e.code];
+  if (!MAC && PUNCT_CODES[e.keyCode] && !guessedCode(key)) return PUNCT_CODES[e.keyCode];
+  // On macOS a period or bracket elsewhere is not the key registered for it.
+  return MAC && ".[]".includes(key) ? NO_KEY : KEY_ALIASES[key] || key;
+}
 let activeCapture = null;   // one capture at a time (#38)
 function cancelCapture() {
   if (!activeCapture) return;
@@ -647,6 +672,8 @@ function armCapture(row, action) {
   row.querySelector(".kbd").setAttribute("aria-pressed", "true");
   announce("Press the new shortcut for " + (ACTION_NAMES[action] || action) + ", or Escape to cancel.");
   const h = e => {
+    // Tab leaves the capture and moves the focus as everywhere else.
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) { cancelCapture(); return; }
     e.preventDefault();
     e.stopPropagation();
     if (["Control", "Alt", "Shift", "Meta", "AltGraph"].includes(e.key)) return;
@@ -662,10 +689,7 @@ function armCapture(row, action) {
       showState("Add " + NEEDED_MODS + ": a hotkey without one would block that key in every app", true);
       return;
     }
-    let key = e.key.toLowerCase();
-    if (/^Key[A-Z]$/.test(e.code)) key = e.code.slice(3).toLowerCase();
-    else if (/^Digit[0-9]$/.test(e.code)) key = e.code.slice(5);
-    key = KEY_ALIASES[key] || key;
+    const key = capturedKey(e);
     const valid = state.hotkeys && state.hotkeys.keys;
     if (valid && !valid.includes(key)) { showState('Key "' + e.key + '" is not supported', true); return; }
     const sorted = JSON.stringify([...mods].sort());
@@ -952,13 +976,19 @@ function renderEngines() {
   if (sig === enginesSig) return;
   const rows = $("profile-rows");
   const ae = document.activeElement;
-  const refocus = ae && rows.contains(ae) ? ae.getAttribute("aria-label") : null;
+  const was = ae && rows.contains(ae) ? ae.closest(".eng-row") : null;
+  const at = was ? [...rows.children].indexOf(was) : -1;
   enginesSig = sig;
   rows.textContent = "";
   for (const v of list) rows.appendChild(buildEngineRow(v));
-  if (refocus) {
-    const again = [...rows.querySelectorAll("[aria-label]")].find(n => n.getAttribute("aria-label") === refocus && !n.hidden);
-    if (again) again.focus();
+  if (was) {
+    // Keep the keyboard where it was: the same button, else the first of the
+    // engine's row, else of the row now in its place, else Add.
+    const own = [...rows.children].find(r => r.dataset.engine === was.dataset.engine);
+    const row = own || rows.children[Math.min(at, rows.children.length - 1)];
+    const buttons = row ? [...row.querySelectorAll("button")].filter(b => !b.hidden) : [];
+    const same = own && buttons.find(b => b.className === ae.className);
+    (same || buttons[0] || $("engine-new")).focus();
   }
 }
 

@@ -6,7 +6,9 @@
 //! `transcript_full.jsonl` holding unclipped fields whenever a row sets
 //! `truncated_fields`).
 //!
-//! Each turn starts at the latest `USER_INPUT` (or `CHECKPOINT`) row.
+//! Each turn starts at the latest `USER_INPUT` (or `CHECKPOINT`) row, or at
+//! the first response after a `SYSTEM_MESSAGE` that follows the final reply
+//! (it wakes the agent).
 //! Within that turn, `PLANNER_RESPONSE` rows carry optional visible `content`,
 //! optional internal `thinking` (never spoken as a reply), and optional
 //! `tool_calls`. This module reads the tail of `transcript.jsonl` statelessly
@@ -103,6 +105,8 @@ fn extract_stop_candidates(tail: &str) -> (Option<Candidate>, Option<Candidate>)
     let mut final_prose: Option<Candidate> = None;
     let mut last_with_tools: Option<Candidate> = None;
     let mut last_any: Option<Candidate> = None;
+    // A system message came after the final reply.
+    let mut woken = false;
 
     for line in tail.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -111,11 +115,21 @@ fn extract_stop_candidates(tail: &str) -> (Option<Candidate>, Option<Candidate>)
         let kind = row.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "USER_INPUT" | "CHECKPOINT" => {
+                woken = false;
                 final_prose = None;
                 last_with_tools = None;
                 last_any = None;
             }
+            // One after the final reply (a background task ended) wakes the
+            // agent. The reply counts until the agent goes on: its own
+            // `Stop` may read the file only now.
+            "SYSTEM_MESSAGE" => woken = final_prose.is_some(),
             "PLANNER_RESPONSE" => {
+                if std::mem::take(&mut woken) {
+                    final_prose = None;
+                    last_with_tools = None;
+                    last_any = None;
+                }
                 let content = row.get("content").and_then(Value::as_str).unwrap_or("");
                 let truncated = has_truncated_content(&row);
                 if content.trim().is_empty() && !truncated {
@@ -320,6 +334,35 @@ mod tests {
         let st = stop_text_from(&tail, None);
         assert_eq!(st.reply.as_deref(), Some("All tests pass."));
         assert_eq!(st.before_reply.as_deref(), Some("Checking the tests now."));
+    }
+
+    #[test]
+    fn a_woken_run_without_prose_does_not_send_the_reply_before_it() {
+        let call = json!([{"name": "run_command", "args": {}}]);
+        let mut rows = vec![
+            json!({"step_index": 1, "type": "USER_INPUT", "content": "go"}),
+            json!({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Starting.", "tool_calls": call}),
+            json!({"step_index": 3, "type": "SYSTEM_MESSAGE", "content": "in the run"}),
+            json!({"step_index": 4, "type": "PLANNER_RESPONSE", "content": "Old reply."}),
+        ];
+        // A system message in the middle of a run changes nothing.
+        let st = stop_text_from(&lines(&rows), None);
+        assert_eq!(st.reply.as_deref(), Some("Old reply."));
+        assert_eq!(st.before_reply.as_deref(), Some("Starting."));
+        // One after the reply wakes the agent: what follows is a new run.
+        // Until then it may have come before the reply's own Stop hook read
+        // the file, which must not lose the reply.
+        rows.push(json!({"step_index": 5, "type": "SYSTEM_MESSAGE", "content": "task done"}));
+        let st = stop_text_from(&lines(&rows), None);
+        assert_eq!(st.reply.as_deref(), Some("Old reply."));
+        assert_eq!(st.before_reply.as_deref(), Some("Starting."));
+        rows.push(json!({"step_index": 6, "type": "PLANNER_RESPONSE", "tool_calls": call}));
+        assert_eq!(stop_text_from(&lines(&rows), None), StopText::default());
+        rows.pop();
+        rows.push(json!({"step_index": 6, "type": "PLANNER_RESPONSE", "content": "New text.", "tool_calls": call}));
+        let st = stop_text_from(&lines(&rows), None);
+        assert_eq!(st.reply.as_deref(), Some("New text."));
+        assert_eq!(st.before_reply, None);
     }
 
     #[test]

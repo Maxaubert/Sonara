@@ -5,8 +5,8 @@
 //!   store), no bundled root certificates.
 //! - `http_status_as_error(false)`: 4xx and 5xx bodies are read, so callers
 //!   can map the provider's error.
-//! - `agent` (the model download) follows redirects and uses the system
-//!   proxy. `provider_agent` (external engines, spec 6.4) follows none, so
+//! - `agent` and `download_agent` (the model download) follow redirects and
+//!   use the system proxy. `provider_agent` (external engines, spec 6.4) follows none, so
 //!   a key header never goes to a host named in a `Location`, and with
 //!   `direct` (a loopback profile) skips the proxy, which `ureq` would
 //!   otherwise use for `127.0.0.1` too (it ignores Windows' `<local>`
@@ -59,9 +59,15 @@ fn builder(t: Timeouts) -> ureq::config::ConfigBuilder<ureq::typestate::AgentSco
 }
 
 /// An agent with these timeouts and Sonara's user agent: follows redirects,
-/// uses the system proxy (the Kokoro model download).
+/// uses the system proxy.
 pub fn agent(t: Timeouts) -> ureq::Agent {
     builder(t).build().into()
+}
+
+/// `agent` for a long download (the Kokoro model): it also fails once
+/// nothing arrives for `silence`, however much of `recv_body` is left.
+pub fn download_agent(t: Timeouts, silence: Duration) -> ureq::Agent {
+    builder(t).timeout_per_read(Some(silence)).build().into()
 }
 
 /// The agent of an external engine: never follows a redirect (a 3xx is the

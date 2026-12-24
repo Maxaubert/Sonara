@@ -48,6 +48,9 @@ LOCKFILES: Tuple[Tuple[str, str, int], ...] = (
     # The package itself: the top level and the packages[""] entry.
     ("clients/ts/package-lock.json", r'("name": "@sonara/client",\r?\n\s*"version": ")([^"]+)(")', 2),
     ("clients/player/package-lock.json", r'("name": "@sonara/player",\r?\n\s*"version": ")([^"]+)(")', 2),
+    # The two SDKs the player demo links.
+    ("examples/player-demo/package-lock.json",
+     r'("name": "@sonara/(?:client|player)",\r?\n\s*"version": ")([^"]+)(")', 2),
 )
 
 _FLAGS = re.M | re.S

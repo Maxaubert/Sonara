@@ -36,10 +36,6 @@ use std::sync::Arc;
 /// the real one is `osascript` with `CALL_TIMEOUT`).
 pub type Runner = Arc<dyn Fn(&str) -> PResult<String> + Send + Sync>;
 
-/// The MediaRemote command ids (`MRCommand`).
-pub const PLAY: u8 = 0;
-pub const PAUSE: u8 = 1;
-
 /// The real backend: `backend()` gives `snap` (the now-playing app, title
 /// and state, or null), `send` (a MediaRemote command) and `wait` (run the
 /// run loop, so a command goes out and its effect is seen). Tests swap in
@@ -98,6 +94,7 @@ function decide(mode, want) {
     var pause = mode === 'pause';
     if (pause ? !playing(now) : !resumable(now)) return out;
     out.tried = true;
+    // MediaRemote's command ids (`MRCommand`): 0 plays, 1 pauses.
     out.sent = b.send(pause ? 1 : 0);
   } catch (e) {
     out.why = String(e);

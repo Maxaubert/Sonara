@@ -7,6 +7,7 @@
 use crate::agent_ext;
 use crate::channels_ext::{self, Slot};
 use crate::config::{self, Store};
+use crate::controls::Controls;
 use crate::engines::Engines;
 use crate::engines_ext;
 use crate::events::{self, EngineName, EventSet, WireEvent};
@@ -83,6 +84,7 @@ const EXTENSION_KEYS: &[&str] = &[
     "mute_level",
     "verbosity",
     "read_mode",
+    "read_mode_before_final",
     "flush_scope",
     "minqueue",
     "background_policy",
@@ -197,7 +199,12 @@ pub struct Server {
     engines: Option<Arc<Engines>>,
     /// Muted: external engines send nothing (#227, `crate::quiet`).
     quiet: Quiet,
+    /// Told the current engine at every `turn_start` (`with_turn_start`).
+    on_turn_start: Option<TurnStartFn>,
 }
+
+/// Called with the current engine's id when a turn starts; must not block.
+pub type TurnStartFn = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub(crate) type Handled = Result<(Map<String, Value>, After), Failure>;
 
@@ -238,11 +245,24 @@ pub(crate) fn opt_str<'a>(
     }
 }
 
-fn opt_bool(m: &Map<String, Value>, field: &str) -> Result<bool, Failure> {
+/// An optional `true`/`false` field; `default` when it is missing or null.
+pub(crate) fn opt_bool(
+    m: &Map<String, Value>,
+    field: &str,
+    default: bool,
+) -> Result<bool, Failure> {
     match m.get(field) {
-        None | Some(Value::Null) => Ok(false),
+        None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad(format!("'{field}' must be true or false"))),
+    }
+}
+
+/// The required `channel` field: a non-empty string.
+pub(crate) fn channel(m: &Map<String, Value>) -> Result<&str, Failure> {
+    match opt_str(m, "channel")? {
+        Some(c) if !c.is_empty() => Ok(c),
+        _ => Err(bad("'channel' must be a non-empty string")),
     }
 }
 
@@ -304,7 +324,15 @@ impl Server {
             origins: Origins::default(),
             engines: None,
             quiet,
+            on_turn_start: None,
         }
+    }
+
+    /// Call `f` when a turn starts: its reply comes soon, so an engine can
+    /// load a model it dropped while idle.
+    pub fn with_turn_start(mut self, f: TurnStartFn) -> Self {
+        self.on_turn_start = Some(f);
+        self
     }
 
     /// Allow external engine profiles (capability `engines`).
@@ -561,7 +589,12 @@ impl Server {
                     .unwrap_or(0);
                 let allowed = session.authed || trace_log::unauthed_allowed(now);
                 if allowed && trace_log::logged(k, over_http) {
-                    self.trace(&trace_log::failed_line(k, f.code.as_str(), &f.message));
+                    self.trace(&trace_log::failed_line(
+                        k,
+                        f.code.as_str(),
+                        &f.message,
+                        trace_log::debug(),
+                    ));
                 }
                 let after = if f.code == Code::Auth && session.transport == Transport::Tcp {
                     After::Close
@@ -607,7 +640,12 @@ impl Server {
                 }
                 match k {
                     "stream" => agent_ext::stream(a, m),
-                    "turn_start" => agent_ext::turn_start(a, m),
+                    "turn_start" => {
+                        if let Some(f) = &self.on_turn_start {
+                            f(&self.current_engine());
+                        }
+                        agent_ext::turn_start(a, m)
+                    }
                     "turn_end" => agent_ext::turn_end(a, m),
                     "ask" => {
                         let r = agent_ext::ask(a, m);

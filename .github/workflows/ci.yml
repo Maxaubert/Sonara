@@ -1,9 +1,8 @@
 # CI gate on every PR and every push to main: the Python repo checks
 # (ruff, tests/repo, the release version dry run), the Rust workspace,
-# protocol conformance, the SDKs, and cargo-deny. The e2e settings-page tests
-# (tests/e2e) skip here (no playwright installed); they are the local PR gate
-# for UI changes (python packaging/gate.py runs them when needed).
-# release.yml runs only after this workflow succeeded on a push to main (#250).
+# protocol conformance, the SDKs, cargo-deny and the settings-page e2e tests.
+# release.yml runs after this workflow on a push to main, and releases when
+# the required jobs succeeded (#250).
 # The job names (check, rust, conformance, clients, deny) are the required
 # checks of the branch protection: rename one only together with it
 # (packaging/gate.py REQUIRED_CHECKS, tests/repo/test_gate.py).
@@ -32,6 +31,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # The merge commit's parents and the release tags, for "Version bump".
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -45,7 +46,14 @@ jobs:
       # [workspace.package] and every other version file agree.
       - name: Release version
         run: python packaging/bump_version.py --check
-      - name: Repo checks and e2e (skipped without playwright)
+      # A warning, not a failure: stacked PRs may share one bump.
+      - name: Version bump
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed.txt"
+          python packaging/release_gate.py bump "$RUNNER_TEMP/changed.txt"
+      - name: Repo checks (the e2e tests have their own job)
         run: python -m pytest -q
 
   rust:
@@ -77,6 +85,35 @@ jobs:
           python-version: "3.12"
       - name: Notices up to date
         run: python packaging/notices/gen_notices.py --check
+
+  # The settings page in headless Chromium against a real sonarad (fake
+  # engine). Advisory (packaging/gate.py ADVISORY_CHECKS) until it has proved
+  # stable and branch protection requires it.
+  e2e:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install --group e2e
+      # Without playwright the tests would skip and the job would pass unrun.
+      - run: python -c "import playwright.sync_api"
+      - run: python -m playwright install chromium
+      - run: cargo build -p sonarad
+      - name: Settings page e2e
+        run: python -m pytest tests/e2e -q -rs
 
   # The macOS port (advisory until branch protection requires it; in
   # packaging/gate.py ADVISORY_CHECKS, not REQUIRED_CHECKS): the workspace,
@@ -226,7 +263,7 @@ jobs:
       # the wheel and sdist through twine check.
       - name: "Packages: build, check, publish dry run"
         run: |
-          python -m pip install build twine
+          python -m pip install -r packaging/requirements-publish.txt
           python packaging/build_packages.py --publish-dry-run
 
   # cargo-deny-action is a Docker action, which GitHub runs only on Linux

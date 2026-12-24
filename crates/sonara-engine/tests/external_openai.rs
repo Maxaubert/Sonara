@@ -281,7 +281,15 @@ fn a_failed_voice_list_is_an_error_except_for_generic() {
         json!({"voice": "v1", "options": {"preset": "generic"}}),
         None,
     );
-    assert_eq!(g.refresh_voices().unwrap().len(), 1);
+    // A generic server need not have the list; one that is down may.
+    assert!(g.refresh_voices().is_err());
+    for no_list in [404, 405, 401, 501] {
+        server.on(
+            "/v1/audio/voices",
+            Route::json(no_list, r#"{"detail": "no"}"#),
+        );
+        assert_eq!(g.refresh_voices().unwrap().len(), 1, "{no_list}");
+    }
 }
 
 #[test]
@@ -391,4 +399,47 @@ fn an_unknown_model_names_it() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_new_key_makes_lists_that_came_back_empty_due_at_once() {
+    // A refused key on an optional list is an empty list, not an error.
+    let server = ScriptServer::start();
+    let refused = Route::json(401, r#"{"detail": "no"}"#);
+    server.on("/v1/audio/voices", refused.clone());
+    server.on("/v1/models", refused);
+    let v = json!({"key_ref": "credman", "options": {"preset": "generic"}});
+    let e = engine(&server, v, Some("sk-old"));
+    assert!(e.refresh_voices().unwrap().is_empty());
+    assert!(e.refresh_models().unwrap().is_empty());
+    assert!(!e.voices_stale() && !e.models_stale());
+    e.key_changed();
+    assert!(e.voices_stale() && e.models_stale());
+    // A list that has entries stays fresh.
+    let list = json!({"voices": ["v1"]}).to_string();
+    server.on("/v1/audio/voices", Route::json(200, &list));
+    assert_eq!(e.refresh_voices().unwrap().len(), 1);
+    e.key_changed();
+    assert!(!e.voices_stale());
+}
+
+#[test]
+fn a_server_that_is_down_keeps_its_known_lists() {
+    let server = ScriptServer::start();
+    let list = json!({"voices": ["v1", "v2"]}).to_string();
+    server.queue("/v1/audio/voices", Route::json(200, &list));
+    server.queue(
+        "/v1/models",
+        Route::json(200, &json!({"data": [{"id": "m1"}]}).to_string()),
+    );
+    let e = engine(&server, json!({"options": {"preset": "generic"}}), None);
+    assert_eq!(e.refresh_voices().unwrap().len(), 2);
+    assert_eq!(e.refresh_models().unwrap().len(), 1);
+    let down = Route::json(503, r#"{"detail": "loading"}"#);
+    server.on("/v1/audio/voices", down.clone());
+    server.on("/v1/models", down);
+    assert!(e.refresh_voices().is_err());
+    assert!(e.refresh_models().is_err());
+    assert_eq!(e.voices().len(), 2, "the old list stays");
+    assert_eq!(e.models().len(), 1);
 }

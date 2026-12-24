@@ -52,7 +52,8 @@ def test_a_version_bump_runs_every_gate_but_the_e2e_and_earcons():
 
 def test_client_and_packaging_changes_run_the_sdk_gates():
     for path in ("clients/ts/src/client.ts", "clients/python/src/sonara_client/client.py",
-                 "packaging/npm-runtime/index.js", "packaging/smoke/run-node.mjs"):
+                 "packaging/npm-runtime/index.js", "packaging/smoke/run-node.mjs",
+                 "packaging/requirements-publish.txt"):
         assert "sdk" in gate.select([path]), path
 
 

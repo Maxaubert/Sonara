@@ -146,6 +146,17 @@ impl Host {
         });
     }
 
+    /// The device goes away with the loaded chunk on it.
+    pub fn lose_device(&mut self) {
+        let (gen, _, _) = self.out.playing.expect("lose_device: nothing playing");
+        self.out.playing = None;
+        self.out.paused = false;
+        self.audio(AudioEvent::DeviceLost {
+            gen,
+            reason: "unplugged".into(),
+        });
+    }
+
     /// Play everything until the reader is idle (or paused); bounded.
     pub fn play_out(&mut self) {
         for _ in 0..10_000 {

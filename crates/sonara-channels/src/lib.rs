@@ -10,7 +10,9 @@
 //!   time**, and only when the reader is idle: text spoken to the reader
 //!   directly (protocol core `speak`) is read first. When the fed item ends
 //!   (finished, skipped or failed), the next one is fed. So the item a
-//!   channel fed is always the reader's current item.
+//!   channel fed is always the reader's current item. The channel's next
+//!   entry is only synthesized ahead (`ReaderHandle::prepare`), so there is
+//!   no gap between two entries.
 //! - A switch between channels is announced by a short item (`"<label>."`,
 //!   or `"<label>, reading again."` for a replay) fed before the new
 //!   channel's first entry. `Config::announce` turns it off;
@@ -195,6 +197,8 @@ struct State {
     /// Drops waiting for the lock's release (`report`, `Locked`).
     dropped: RefCell<Vec<Dropped>>,
     in_flight: Option<InFlight>,
+    /// The entry the reader was told to synthesize ahead (`prepare_next`).
+    prepared: Option<Entry>,
     tags: VecDeque<(ItemId, Tag)>,
 }
 
@@ -202,6 +206,29 @@ struct State {
 /// the drops collected meanwhile to `on_drop` (module docs, #255).
 struct Locked<'a> {
     guard: Option<MutexGuard<'a, State>>,
+    reader: &'a ReaderHandle,
+}
+
+impl State {
+    /// The entry fed next when the item in flight ends: the next unread one
+    /// of its channel, which keeps the floor (#305).
+    fn next_entry(&self) -> Option<&Entry> {
+        let f = self.in_flight.as_ref()?;
+        let c = self.router.channel(&f.channel)?;
+        c.unread().next().filter(|_| !self.router.is_muted(&c.id))
+    }
+
+    /// Have the reader synthesize that entry ahead: only one item at a time
+    /// is fed, so its own prefetch sees nothing after it.
+    fn prepare_next(&mut self, reader: &ReaderHandle) {
+        let next = self.next_entry();
+        if next == self.prepared.as_ref() {
+            return;
+        }
+        self.prepared = next.cloned();
+        // A closed reader says so at the next call.
+        let _ = reader.prepare(self.prepared.as_ref().map(|e| e.text.clone()));
+    }
 }
 
 impl Deref for Locked<'_> {
@@ -222,6 +249,9 @@ impl Drop for Locked<'_> {
         let Some(st) = self.guard.as_mut() else {
             return;
         };
+        if !std::thread::panicking() {
+            st.prepare_next(self.reader);
+        }
         let dropped = st.dropped.take();
         let hook = st.on_drop.clone();
         drop(self.guard.take());
@@ -342,6 +372,7 @@ impl Channels {
                 on_drop: None,
                 dropped: RefCell::new(Vec::new()),
                 in_flight: None,
+                prepared: None,
                 tags: VecDeque::new(),
             }),
         });
@@ -388,7 +419,7 @@ impl Channels {
     }
 
     /// Close a channel. If it is being read, its item is cut and the next
-    /// channel's text follows.
+    /// channel's text follows (paused, if the user had paused).
     pub fn close(&self, channel: &str) -> Result<()> {
         let mut st = self.lock();
         let unread = unread(&st, channel);
@@ -402,7 +433,7 @@ impl Channels {
         {
             report(&st, channel, vec![e], "closed", Some(item));
         }
-        self.inner.cut_if(&mut st, channel, None)?;
+        self.inner.cut_and_go_on(&mut st, channel, None)?;
         self.inner.pump(&mut st)
     }
 
@@ -597,7 +628,7 @@ impl Channels {
         let mut st = self.lock();
         st.router.set_muted(channel, muted);
         if muted {
-            self.inner.cut_if(&mut st, channel, Some("muted"))?;
+            self.inner.cut_and_go_on(&mut st, channel, Some("muted"))?;
         }
         self.inner.pump(&mut st)
     }
@@ -681,10 +712,12 @@ impl Channels {
                         // (its only item was an answered decision): Up
                         // reads nothing, never the core's older item.
                         Some(e) if st.router.is_agent(&e) => Ok(()),
+                        // Muted: nothing is read, not the older item either.
+                        Some(e) if st.router.is_muted(&e) => Ok(()),
                         _ => Ok(reader.control(Control::Restart)?),
                     }
                 }
-                other => Ok(reader.control(other)?),
+                other => self.inner.reader_control(&mut st, other),
             };
         };
         if st.router.channel(ch).is_none() {
@@ -715,7 +748,7 @@ impl Channels {
                 }
                 Ok(())
             }
-            other if reading => Ok(reader.control(other)?),
+            other if reading => self.inner.reader_control(&mut st, other),
             _ => Ok(()),
         }
     }
@@ -742,7 +775,7 @@ impl Channels {
     /// another channel's cut entry is read again later (as for
     /// `next_channel`). A cut item is a user jump, not a drop: nothing goes
     /// to `on_drop`. False (nothing done) if there is no such channel,
-    /// entry or batch.
+    /// entry or batch, or the channel is muted.
     pub fn read_from(&self, channel: &str, entry: Option<u64>) -> Result<bool> {
         let mut st = self.lock();
         self.inner.read_from(&mut st, channel, entry)
@@ -750,10 +783,10 @@ impl Channels {
 
     /// Back one section (#299, a tap on Up): while a channel's entry is
     /// read, its item's previous chunk (a code line, a part of a long
-    /// item), else the batch's previous entry (a sentence in send mode
-    /// `sentence`), else that first section again (an entry no longer in
-    /// the batch: the batch from the top); the rest of the batch follows
-    /// as usual. A step is not a replay (`Router::step_to`). While no
+    /// item), else the batch's previous entry not set aside (a sentence in
+    /// send mode `sentence`), else that first section again (an entry no
+    /// longer in the batch: the batch from the top); the rest of the batch
+    /// follows as usual. A step is not a replay (`Router::step_to`). While no
     /// channel entry is read (idle, an
     /// announcement, text spoken to the reader directly) it is
     /// `control(Restart, None)`.
@@ -776,10 +809,12 @@ impl Channels {
             reader.control(Control::Previous)?;
             return Ok(Back::Chunk(f.channel));
         }
-        // `Some(previous)` while the entry is in the batch.
+        // `Some(previous)` while the entry is in the batch. Entries set
+        // aside (#323) are passed over.
         let found = st.router.channel(&f.channel).and_then(|c| {
             let at = c.entries().iter().position(|e| e.id == entry)?;
-            Some(at.checked_sub(1).map(|i| c.entries()[i].id))
+            let before = c.entries()[..at].iter().rev();
+            Some(before.map(|e| e.id).find(|e| !c.is_aside(*e)))
         });
         let previous = match found {
             Some(previous) => previous,
@@ -793,9 +828,16 @@ impl Channels {
                 return Ok(Back::First(f.channel));
             }
         };
-        if !self
-            .inner
-            .step_to(&mut st, &f.channel, previous.unwrap_or(entry))?
+        // The entry itself was set aside while it was read: the router
+        // would pass over it, so the reader starts its item again.
+        let aside = st
+            .router
+            .channel(&f.channel)
+            .is_some_and(|c| c.is_aside(entry));
+        if (previous.is_none() && aside)
+            || !self
+                .inner
+                .step_to(&mut st, &f.channel, previous.unwrap_or(entry))?
         {
             reader.control(Control::Restart)?;
             return Ok(Back::First(f.channel));
@@ -807,9 +849,9 @@ impl Channels {
     }
 
     /// On one section (#307, a tap on Right): while a channel's entry is
-    /// read, its item's next chunk, else the batch's next entry; on the
-    /// last section nothing changes (`Forward::End`), and while no channel
-    /// entry is read neither (`Forward::Nothing`).
+    /// read, its item's next chunk, else the batch's next entry not set
+    /// aside; on the last section nothing changes (`Forward::End`), and
+    /// while no channel entry is read neither (`Forward::Nothing`).
     pub fn forward(&self) -> Result<Forward> {
         let mut st = self.lock();
         let reader = &self.inner.reader;
@@ -830,7 +872,9 @@ impl Channels {
                 Some(at) => at + 1,
                 None => c.cursor(),
             };
-            c.entries().get(at).map(|e| e.id)
+            // Entries set aside (#323) are passed over.
+            let after = c.entries().iter().skip(at);
+            after.map(|e| e.id).find(|e| !c.is_aside(*e))
         });
         let Some(next) = next else {
             return Ok(Forward::End(f.channel));
@@ -1189,6 +1233,7 @@ impl Inner {
         // A panic under the lock already failed a test; keep serving.
         Locked {
             guard: Some(self.state.lock().unwrap_or_else(|e| e.into_inner())),
+            reader: &self.reader,
         }
     }
 
@@ -1300,6 +1345,61 @@ impl Inner {
             st.in_flight = Some(f.clone());
             return Ok(Some(f));
         }
+    }
+
+    /// A control passed on to the reader. A skip (`Next` on the last chunk
+    /// is one) of a paused channel item keeps the pause for what follows.
+    fn reader_control(&self, st: &mut State, c: Control) -> Result<()> {
+        let skips = match c {
+            Control::Skip => true,
+            Control::Next => self
+                .reader
+                .state()?
+                .now_playing
+                .is_some_and(|n| n.chunk + 1 >= n.chunks),
+            _ => false,
+        };
+        if skips && self.next_while_paused(st)? {
+            return Ok(());
+        }
+        Ok(self.reader.control(c)?)
+    }
+
+    /// While the item in flight is paused by the user: replace it with the
+    /// router's next item, which waits for `Play` like it. The reader holds
+    /// at most the item in flight, so a plain `Skip` finds its queue empty,
+    /// goes idle and drops the pause, and the next channel would be read
+    /// aloud. False (nothing done, or nothing left to read) when a plain
+    /// `Skip` is right: with core text queued it keeps the pause itself.
+    fn next_while_paused(&self, st: &mut State) -> Result<bool> {
+        let s = self.reader.state()?;
+        let ours = match (&s.now_playing, &st.in_flight) {
+            (Some(n), Some(f)) => n.item_id == f.id,
+            _ => false,
+        };
+        if !ours || !s.paused || s.stepping || s.queued > 0 {
+            return Ok(false);
+        }
+        st.in_flight = None;
+        st.router.done();
+        Ok(self.feed(st, true)?.is_some())
+    }
+
+    /// `cut_if` for a channel that goes away (closed or muted): a pause the
+    /// user made holds for what is read next.
+    fn cut_and_go_on(&self, st: &mut State, channel: &str, reason: Option<&str>) -> Result<()> {
+        if st.in_flight.as_ref().is_none_or(|f| f.channel != channel) {
+            return Ok(());
+        }
+        if let (Some(reason), Some((item, e))) = (reason, cut_entry(st, channel)) {
+            report(st, channel, vec![e], reason, Some(item));
+        }
+        if !self.next_while_paused(st)? {
+            st.in_flight = None;
+            st.router.done();
+            self.reader.control(Control::Skip)?;
+        }
+        Ok(())
     }
 
     /// Cut the item in flight if it belongs to `channel`, reporting its

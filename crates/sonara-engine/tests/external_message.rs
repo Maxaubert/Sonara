@@ -443,3 +443,115 @@ fn openai_pcm_and_cartesia_stream_in_message_mode() {
         assert_eq!(r.server.count(path), 1, "{path}");
     }
 }
+
+/// Every kind that answers raw PCM plays a message from its first piece.
+#[test]
+fn azure_deepgram_and_openai_messages_play_from_their_first_piece() {
+    let options = json!({"timeout_ms": 5000});
+    for (mut v, path) in [
+        (json!({"kind": "azure"}), "/cognitiveservices/v1"),
+        (json!({"kind": "deepgram"}), "/v1/speak"),
+        (
+            json!({"kind": "openai-compatible", "model": "m", "send_mode": "message",
+                "key_ref": "credman"}),
+            "/audio/speech",
+        ),
+    ] {
+        v["id"] = json!("el");
+        v["voice"] = json!("v");
+        v["options"] = options.clone();
+        if v["kind"] == "openai-compatible" {
+            v["options"]["preset"] = json!("openai");
+        }
+        let r = rig(v);
+        let mut route = pieces(1, Duration::ZERO);
+        route.pieces.push((Duration::from_millis(600), pcm(&[9])));
+        r.server.on(path, route);
+        let start = Instant::now();
+        let mut stream = r.engine.synthesize(MESSAGE, "", 200).unwrap();
+        let first = stream.next().unwrap().unwrap();
+        assert_eq!(first.samples, vec![0, 0], "{path}");
+        assert!(start.elapsed() < Duration::from_millis(500), "{path}");
+        let rest: Vec<_> = stream.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(rest[0].samples, vec![9], "{path}");
+        assert_eq!(r.server.count(path), 1, "{path}");
+    }
+}
+
+/// A raw answer that names its rate plays at that rate, not at the one
+/// asked for.
+#[test]
+fn a_streamed_answer_plays_at_the_rate_its_content_type_names() {
+    let r = rig(
+        json!({"id": "el", "kind": "openai-compatible", "voice": "v",
+        "send_mode": "message", "key_ref": "credman",
+        "options": {"preset": "openedai-speech", "response_format": "pcm"}}),
+    );
+    r.server.on(
+        "/audio/speech",
+        Route::raw(
+            "audio/pcm;rate=22050",
+            vec![
+                (Duration::ZERO, pcm(&[1, 2])),
+                (Duration::from_millis(100), pcm(&[3])),
+            ],
+        ),
+    );
+    let got = r
+        .engine
+        .synthesize(MESSAGE, "", 200)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|c| c.sample_rate == 22_050), "{got:?}");
+}
+
+/// A streamed body that is a WAV or an error page after all is judged as
+/// a whole answer is, not played as samples, even when it comes in small
+/// pieces.
+#[test]
+fn a_streamed_body_that_is_no_raw_pcm_is_not_played_as_samples() {
+    let azure = || json!({"id": "el", "kind": "azure", "voice": "v"});
+    let split = |b: &[u8]| -> Vec<(Duration, Vec<u8>)> {
+        let ms = Duration::from_millis(20);
+        vec![
+            (Duration::ZERO, b[..1].to_vec()),
+            (ms, b[1..6].to_vec()),
+            (ms, b[6..].to_vec()),
+        ]
+    };
+    let path = "/cognitiveservices/v1";
+    for body in [&br#" {"error": "no such thing"}"#[..], b"<html>busy</html>"] {
+        let r = rig(azure());
+        let route = Route::raw("application/octet-stream", split(body));
+        r.server.on(path, route);
+        r.engine.synthesize(MESSAGE, "", 200).unwrap().count();
+        let notices = r.notices.lock().unwrap();
+        assert_eq!(notices[0].reason, Some(Reason::Format));
+    }
+    let wav = Route::wav(&[5, 6, 7], 16_000).body;
+    for ct in ["application/octet-stream", "audio/pcm"] {
+        let r = rig(azure());
+        r.server.on(path, Route::raw(ct, split(&wav)));
+        let got = r.engine.synthesize(MESSAGE, "", 200).unwrap();
+        let got = got.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(got[0].samples, vec![5, 6, 7], "{ct}");
+        assert_eq!(got[0].sample_rate, 16_000, "{ct}");
+    }
+    // Samples that start like text or a WAV are still samples.
+    for (ct, body) in [
+        ("audio/pcm", &b"{\"<A"[..]),
+        ("application/octet-stream", b"{\x01"),
+        ("application/octet-stream", b"RI"),
+    ] {
+        let r = rig(azure());
+        r.server
+            .on(path, Route::raw(ct, vec![(Duration::ZERO, body.to_vec())]));
+        let want: Vec<i16> = body
+            .chunks(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        assert_eq!(all(&r.engine, MESSAGE), want, "{ct}");
+    }
+}

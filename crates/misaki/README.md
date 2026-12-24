@@ -9,5 +9,6 @@ Changes from upstream (also listed in `src/lib.rs`):
 - No espeak-ng fallback and no `espeak-rs` dependency (Sonara spec R2/R6). The host passes its own `Fallback`.
 - The unused `language-tokenizer` (WTFPL) and `fancy-regex` dependencies are gone, and so is a debug print.
 - `Lexicon::insert_gold` (a host's own words first) and `G2P::with_lexicon` (one lexicon shared with the host's fallback).
+- Words and numbers as people write them (2026-12-24, `tests/words_and_numbers.rs`): a typographic apostrophe inside a word is the ASCII one, an accented word the lexicon lacks is read as its plain spelling, "1,2,3" is a list and not a grouped number, and "grepping" is "grep" plus "ing" (upstream tested the wrong letters).
 
 Data provenance (espeak-assisted lexicon corrections, the tagger's training data) is recorded in `packaging/notices/models-and-data.md`.

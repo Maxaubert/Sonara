@@ -36,17 +36,6 @@ pub const PREFS_CAP: usize = 200;
 /// Longest channel label, in characters (as the Python plugin).
 pub const LABEL_MAX: usize = 60;
 
-/// Which layer a setting belongs to: it is applied when that layer starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Layer {
-    Reader,
-    Channels,
-    Agent,
-    System,
-    /// `sonarad` itself (the troubleshooting log).
-    Host,
-}
-
 #[derive(Debug, Clone, Copy)]
 enum Kind {
     /// An integer in this range.
@@ -71,7 +60,6 @@ enum Kind {
 #[derive(Debug, Clone, Copy)]
 pub struct Setting {
     pub key: &'static str,
-    pub layer: Layer,
     kind: Kind,
     default: &'static str,
 }
@@ -98,11 +86,13 @@ pub const COMMANDS: &[&str] = &["claude", "codex"];
 pub const BACKGROUND: &[&str] = &["all", "earcon_only"];
 /// When a turn's prose is spoken (#222).
 pub const READ_MODES: &[&str] = &["immediate", "queue", "done", "final"];
+/// The read modes that `final` can replace.
+const TIMED_READ_MODES: &[&str] = &["immediate", "queue", "done"];
 /// What the flush hotkey skips (#228).
 pub const FLUSH_SCOPES: &[&str] = &["session", "all"];
 const ON_OFF: &[&str] = &["on", "off"];
 
-/// Every persisted setting, its layer, validation and default (as JSON).
+/// Every persisted setting, its validation and default (as JSON).
 ///
 /// The defaults are the product's (#202, the maintainer's settings of the
 /// Python plugin): Kokoro's `af_sarah` at 250 words per minute, verbosity
@@ -115,7 +105,6 @@ const ON_OFF: &[&str] = &["on", "off"];
 pub const SCHEMA: &[Setting] = &[
     Setting {
         key: "engine",
-        layer: Layer::Reader,
         kind: Kind::Text,
         // The OS engine (`sonara_engine::OS_ENGINE`).
         default: if cfg!(target_os = "macos") {
@@ -126,19 +115,16 @@ pub const SCHEMA: &[Setting] = &[
     },
     Setting {
         key: "voice",
-        layer: Layer::Reader,
         kind: Kind::TextOrNull,
         default: "\"af_sarah\"",
     },
     Setting {
         key: "rate",
-        layer: Layer::Reader,
         kind: Kind::Range(100, 400),
         default: "250",
     },
     Setting {
         key: "volume",
-        layer: Layer::Reader,
         kind: Kind::Range(0, 100),
         default: "100",
     },
@@ -146,93 +132,85 @@ pub const SCHEMA: &[Setting] = &[
     // each code line in ms, step through code.
     Setting {
         key: "code_speed",
-        layer: Layer::Reader,
         kind: Kind::Range(50, 100),
         default: "80",
     },
     Setting {
         key: "code_pause",
-        layer: Layer::Reader,
         kind: Kind::Range(0, 2000),
         default: "500",
     },
     Setting {
         key: "code_step",
-        layer: Layer::Reader,
         kind: Kind::OneOf(ON_OFF),
         default: "\"off\"",
     },
     Setting {
         key: "channel_announce",
-        layer: Layer::Channels,
         kind: Kind::OneOf(ON_OFF),
         default: "\"on\"",
     },
     // The voice switch announcements are read in; null: the reading voice.
     Setting {
         key: "announce_voice",
-        layer: Layer::Channels,
         kind: Kind::VoicePick,
         default: "null",
     },
     Setting {
         key: "mute_level",
-        layer: Layer::Agent,
         kind: Kind::Range(0, 2),
         default: "0",
     },
     Setting {
         key: "verbosity",
-        layer: Layer::Agent,
         kind: Kind::OneOf(VERBOSITY),
         default: "\"skip_code\"",
     },
     Setting {
         key: "read_mode",
-        layer: Layer::Agent,
         kind: Kind::OneOf(READ_MODES),
+        default: "\"done\"",
+    },
+    // The mode `final` replaced, kept by the runtime (read-only to
+    // clients), so turning Result only off brings it back.
+    Setting {
+        key: "read_mode_before_final",
+        kind: Kind::OneOf(TIMED_READ_MODES),
         default: "\"done\"",
     },
     Setting {
         key: "flush_scope",
-        layer: Layer::Agent,
         kind: Kind::OneOf(FLUSH_SCOPES),
         default: "\"session\"",
     },
     Setting {
         key: "question_step",
-        layer: Layer::Agent,
         kind: Kind::OneOf(ON_OFF),
         default: "\"off\"",
     },
     Setting {
         key: "minqueue",
-        layer: Layer::Agent,
         kind: Kind::Range(0, 10),
         default: "5",
     },
     Setting {
         key: "background_policy",
-        layer: Layer::Agent,
         kind: Kind::OneOf(BACKGROUND),
         default: "\"all\"",
     },
     Setting {
         key: "summaries",
-        layer: Layer::Agent,
         kind: Kind::Summaries,
         default: "{\"enabled\": false, \"command\": \"claude\", \"model\": \"haiku\", \
                   \"timeout\": 60, \"settle_ms\": 600, \"style\": \"natural\", \"prompts\": {}}",
     },
     Setting {
         key: "audio_mode",
-        layer: Layer::System,
         kind: Kind::OneOf(AUDIO_MODES),
         default: "\"pause\"",
     },
     Setting {
         key: "duck_level",
-        layer: Layer::System,
         kind: Kind::Range(0, 100),
         default: "30",
     },
@@ -240,21 +218,18 @@ pub const SCHEMA: &[Setting] = &[
     // (#219). On by default for now, at the user's request.
     Setting {
         key: "debug_log",
-        layer: Layer::Host,
         kind: Kind::Bool,
         default: "true",
     },
     // How much of a file path is read (2026-10-14).
     Setting {
         key: "paths",
-        layer: Layer::Host,
         kind: Kind::OneOf(sonara_core::pronounce::PathDetail::NAMES),
         default: "\"short\"",
     },
     // Words said the user's way (#294), before every other text rule.
     Setting {
         key: "pronunciations",
-        layer: Layer::Host,
         kind: Kind::Pronunciations,
         default: "[]",
     },
@@ -472,6 +447,56 @@ pub fn validate_summaries(v: &Value) -> Result<Map<String, Value>, String> {
     Ok(out)
 }
 
+/// The stored `summaries` split per field (and `prompts` per style): the
+/// valid ones, and the ones to keep in the file unused (refused, or unknown
+/// to this release), with why for the log. The derived `prompt` is dropped.
+fn split_summaries(
+    stored: &Map<String, Value>,
+    problems: &mut Vec<String>,
+) -> (Map<String, Value>, Map<String, Value>) {
+    fn one(name: &str, v: &Value) -> Value {
+        Value::Object(Map::from_iter([(name.to_string(), v.clone())]))
+    }
+    let (mut valid, mut kept) = (Map::new(), Map::new());
+    let mut keep = |e: &str| problems.push(format!("config.json: {e}; kept in the file, not used"));
+    for (field, value) in stored {
+        if let ("prompts", Some(prompts)) = (field.as_str(), value.as_object()) {
+            let (mut used, mut unused) = (Map::new(), Map::new());
+            for (style, text) in prompts {
+                match validate_prompts(&one(style, text)) {
+                    Ok(_) if !text.is_string() => {
+                        keep(&format!("'summaries.prompts.{style}' is a string"));
+                        unused.insert(style.clone(), text.clone());
+                    }
+                    Ok(clean) => used.extend(clean),
+                    Err(e) => {
+                        keep(&e);
+                        unused.insert(style.clone(), text.clone());
+                    }
+                }
+            }
+            for (to, prompts) in [(&mut valid, used), (&mut kept, unused)] {
+                if !prompts.is_empty() {
+                    to.insert(field.clone(), Value::Object(prompts));
+                }
+            }
+            continue;
+        }
+        match validate_summaries(&one(field, value)) {
+            Ok(clean) if clean.is_empty() && field != "prompt" => {
+                keep(&format!("unknown field 'summaries.{field}'"));
+                kept.insert(field.clone(), value.clone());
+            }
+            Ok(clean) => valid.extend(clean),
+            Err(e) => {
+                keep(&e);
+                kept.insert(field.clone(), value.clone());
+            }
+        }
+    }
+    (valid, kept)
+}
+
 /// One channel's preferences.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Prefs {
@@ -545,7 +570,8 @@ struct Inner {
     /// Keys of `config.json` this runtime does not use: unknown ones (from a
     /// newer release) and values the schema refuses (a hand edit). They are
     /// written back unchanged, so a save never erases them; setting the key
-    /// replaces a refused value.
+    /// replaces a refused value. `summaries` holds only its refused fields
+    /// here (`split_summaries`), its valid ones are in `user`.
     extra: Map<String, Value>,
     /// `session_prefs.json`, oldest change first, with the time of the
     /// change (milliseconds since 1970, `changed` in the file: a JSON
@@ -591,7 +617,7 @@ fn keep_copy(path: &Path, bytes: &[u8]) -> std::io::Result<Option<PathBuf>> {
 /// Read a file, retrying a few times (well under a second in all) when it
 /// fails for another reason than not being there: a virus scanner or an
 /// editor can hold it for a moment on Windows.
-fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut tries = 0;
     loop {
         match std::fs::read(path) {
@@ -683,6 +709,18 @@ fn may_replace(path: &Path, guarded: &mut bool) -> bool {
     }
 }
 
+/// Put `over` on top of `under`, object by object.
+fn merge(under: &mut Value, over: &Value) {
+    match (under, over) {
+        (Value::Object(under), Value::Object(over)) => {
+            for (k, v) in over {
+                merge(under.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+        (under, over) => *under = over.clone(),
+    }
+}
+
 /// Write JSON atomically: a temp file next to it, then a rename (retried
 /// briefly: a reader holding the file can make it fail for a moment on
 /// Windows).
@@ -716,6 +754,16 @@ impl Store {
         for (key, value) in raw {
             if key.starts_with('_') {
                 user.insert(key, value);
+                continue;
+            }
+            if let ("summaries", Some(o)) = (key.as_str(), value.as_object()) {
+                let (valid, kept) = split_summaries(o, &mut problems);
+                if !valid.is_empty() {
+                    user.insert(key.clone(), Value::Object(valid));
+                }
+                if !kept.is_empty() {
+                    extra.insert(key, Value::Object(kept));
+                }
                 continue;
             }
             match validate(&key, &value) {
@@ -793,7 +841,8 @@ impl Store {
             .unwrap_or(Value::Null)
     }
 
-    /// The user's keys as stored (for tests and the page).
+    /// The user's keys as stored.
+    #[cfg(test)]
     pub fn user_keys(&self) -> Map<String, Value> {
         self.lock().user.clone()
     }
@@ -805,7 +854,14 @@ impl Store {
                 return;
             }
             let mut all = inner.extra.clone();
-            all.extend(inner.user.clone());
+            for (key, value) in &inner.user {
+                match all.get_mut(key) {
+                    Some(kept) if key == "summaries" => merge(kept, value),
+                    _ => {
+                        all.insert(key.clone(), value.clone());
+                    }
+                }
+            }
             if let Err(e) = write_json(&path, &Value::Object(all)) {
                 eprintln!("sonarad: cannot write {}: {e}", path.display());
             }
@@ -867,7 +923,8 @@ impl Store {
 
     /// Merge the `summaries` fields that were set. `prompts` replaces the
     /// stored prompts as a whole (the caller passes the merged map); an
-    /// empty map removes them.
+    /// empty map removes them. A refused field stays in the file until that
+    /// field is set.
     pub fn record_summaries(&self, fields: &Map<String, Value>) {
         let clean = match validate_summaries(&Value::Object(fields.clone())) {
             Ok(c) => c,
@@ -884,15 +941,34 @@ impl Store {
             .cloned()
             .unwrap_or_default();
         let before = stored.clone();
-        let refused = inner.extra.remove("summaries").is_some();
+        let mut kept = inner.extra.remove("summaries");
+        let refused = kept.clone();
+        if !kept.as_ref().is_some_and(Value::is_object) {
+            kept = None;
+        }
         for (k, v) in clean {
+            if let Some(kept) = kept.as_mut().and_then(Value::as_object_mut) {
+                match kept.get_mut(&k).and_then(Value::as_object_mut) {
+                    // Prompts of styles this release lacks stay.
+                    Some(prompts) if k == "prompts" => {
+                        prompts.retain(|style, _| !STYLES.contains(&style.as_str()));
+                    }
+                    _ => {
+                        kept.remove(&k);
+                    }
+                }
+            }
             if k == "prompts" && v.as_object().is_some_and(Map::is_empty) {
                 stored.remove("prompts");
             } else {
                 stored.insert(k, v);
             }
         }
-        if stored == before && inner.user.contains_key("summaries") && !refused {
+        let unchanged = kept == refused;
+        if let Some(kept) = kept.filter(|k| *k != json!({})) {
+            inner.extra.insert("summaries".into(), kept);
+        }
+        if stored == before && inner.user.contains_key("summaries") && unchanged {
             return;
         }
         if stored.is_empty() {
@@ -1264,8 +1340,6 @@ mod tests {
         );
         store.record("rate", &json!(9999));
         assert_eq!(read(&dir.join(CONFIG_FILE))["rate"], 250, "refused");
-        store.forget("volume");
-        assert_eq!(read(&dir.join(CONFIG_FILE)), json!({"rate": 250}));
         let (again, _) = Store::load(&dir);
         assert_eq!(again.value("rate"), json!(250));
         assert_eq!(again.value("volume"), json!(100));
@@ -1349,6 +1423,78 @@ mod tests {
             read(&dir.join(CONFIG_FILE))["summaries"],
             json!({"style": "brief", "timeout": 30})
         );
+    }
+
+    #[test]
+    fn a_refused_summaries_field_neither_drops_nor_loses_the_others() {
+        let dir = tmp();
+        std::fs::write(
+            dir.join(CONFIG_FILE),
+            r#"{"summaries": {"enabled": true, "style": "long", "later": 1,
+                "prompts": {"brief": "x", "poem": "y"}}}"#,
+        )
+        .unwrap();
+        let (store, problems) = Store::load(&dir);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        for field in ["style", "later", "poem"] {
+            assert!(problems.iter().any(|p| p.contains(field)), "{problems:?}");
+        }
+        assert_eq!(
+            Value::Object(store.summaries()),
+            json!({"enabled": true, "prompts": {"brief": "x"}}),
+            "the valid fields apply"
+        );
+        let saved = || read(&dir.join(CONFIG_FILE))["summaries"].clone();
+        store.record("volume", &json!(50));
+        store.record_summaries(json!({"timeout": 60}).as_object().unwrap());
+        assert_eq!(
+            saved(),
+            json!({"enabled": true, "style": "long", "later": 1, "timeout": 60,
+                "prompts": {"brief": "x", "poem": "y"}})
+        );
+        // Setting a refused field replaces it; the other ones stay.
+        store.record_summaries(
+            json!({"style": "brief", "prompts": {"tidy": "z"}})
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(
+            saved(),
+            json!({"enabled": true, "style": "brief", "later": 1, "timeout": 60,
+                "prompts": {"tidy": "z", "poem": "y"}})
+        );
+    }
+
+    #[test]
+    fn a_refused_summaries_value_is_replaced_by_the_field_that_is_set() {
+        for (file, set, want) in [
+            (json!(1), json!({"timeout": 60}), json!({"timeout": 60})),
+            (
+                json!({"style": "long"}),
+                json!({"style": "tidy"}),
+                json!({"style": "tidy"}),
+            ),
+            (
+                json!({"prompts": 5, "timeout": 30}),
+                json!({"prompts": {}}),
+                json!({"timeout": 30}),
+            ),
+            (
+                json!({"prompts": {"brief": 5}}),
+                json!({"prompts": {"brief": "x"}}),
+                json!({"prompts": {"brief": "x"}}),
+            ),
+        ] {
+            let dir = tmp();
+            std::fs::write(
+                dir.join(CONFIG_FILE),
+                json!({"summaries": file}).to_string(),
+            )
+            .unwrap();
+            let (store, _) = Store::load(&dir);
+            store.record_summaries(set.as_object().unwrap());
+            assert_eq!(read(&dir.join(CONFIG_FILE))["summaries"], want, "{file}");
+        }
     }
 
     #[test]

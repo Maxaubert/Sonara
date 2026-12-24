@@ -43,8 +43,7 @@ fn control(fake: &Fake, lines: &Lines) -> (AudioControl, std::path::PathBuf) {
             state_dir: dir.clone(),
             exclude_pids: vec![OWN_PID],
             idle_grace: Duration::ZERO,
-            shutdown_wait: sonara_system::audio::SHUTDOWN_WAIT,
-            log: None,
+            ..AudioConfig::new(dir.clone())
         }
         .with_log(Some(lines.sink())),
     );
@@ -189,8 +188,9 @@ fn a_failed_resume_is_logged_with_the_app() {
         all.contains(&"media resume failed apps=spotify".to_string()),
         "{all:?}"
     );
+    // F177: not named as resumed too.
     assert!(
-        all.contains(&"media resume apps=spotify (reason: idle)".to_string()),
+        !all.iter().any(|l| l.starts_with("media resume apps=")),
         "{all:?}"
     );
     fake.edit(|w| w.media[0].fail_play = false);
@@ -226,4 +226,83 @@ fn the_startup_sweep_names_what_it_restored() {
     let (c, _) = control(&fake, &lines);
     c.recover();
     assert!(lines.all().is_empty(), "{:?}", lines.all());
+}
+
+#[test]
+fn the_startup_sweep_names_only_the_media_it_played() {
+    // F177: closed and already playing apps were logged as resumed.
+    let fake = Fake::new();
+    fake.add_media("spotify", false);
+    fake.add_media("vlc", true);
+    let lines = Lines::default();
+    let (c, dir) = control(&fake, &lines);
+    std::fs::write(
+        dir.join("pause_state.json"),
+        json!({"apps": ["spotify", "vlc", "closed"]}).to_string(),
+    )
+    .unwrap();
+    c.recover();
+    assert_eq!(
+        lines.all(),
+        vec!["startup sweep: media resume apps=spotify"]
+    );
+}
+
+#[test]
+fn a_retry_that_works_is_logged_and_one_that_fails_is_not() {
+    // F68
+    let fake = Fake::new();
+    fake.add_media("spotify", true);
+    let lines = Lines::default();
+    let (c, _) = control(&fake, &lines);
+    c.set_mode(AudioMode::Pause);
+    c.arm(true);
+    c.set_activity(Activity::Speaking);
+    c.sync();
+    fake.edit(|w| w.media[0].fail_play = true);
+    c.set_activity(Activity::Idle);
+    c.sync();
+    let plays = fake.media("spotify").unwrap().plays;
+    assert!(eventually(|| fake.media("spotify").unwrap().plays > plays));
+    fake.edit(|w| w.media[0].fail_play = false);
+    std::thread::sleep(Duration::from_millis(100));
+    c.shutdown();
+    let all = lines.all();
+    let failed = all.iter().filter(|l| l.contains("failed")).count();
+    assert_eq!(failed, 1, "{all:?}");
+    assert!(
+        all.last().unwrap().starts_with("media resume apps=spotify"),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn restore_names_only_the_apps_whose_volume_it_set() {
+    // F53, F177 review: an app left at the user's level, and one whose
+    // restore failed, were logged as restored.
+    let fake = Fake::new();
+    fake.add_audio(100, "vlc.exe", 0.8);
+    fake.add_audio(200, "zen.exe", 0.9);
+    fake.add_audio(300, "game.exe", 0.7);
+    let lines = Lines::default();
+    let (c, _) = control(&fake, &lines);
+    c.set_mode(AudioMode::Duck);
+    c.arm(true);
+    c.set_activity(Activity::Speaking);
+    c.sync();
+    fake.edit(|w| {
+        w.audio[0].volume = 0.1;
+        w.audio[2].broken = true;
+    });
+    c.set_activity(Activity::Idle);
+    c.sync();
+    let all = lines.all();
+    assert!(
+        all.contains(&"restore apps=zen.exe (reason: idle)".to_string()),
+        "{all:?}"
+    );
+    assert!(
+        all.contains(&"restore failed apps=game.exe".to_string()),
+        "{all:?}"
+    );
 }

@@ -1346,3 +1346,204 @@ fn an_interrupt_with_nothing_speakable_still_cuts_and_reads_the_cut_entry_once()
     r.read("From alpha.");
     r.stays_idle();
 }
+
+/// A queue channel `a` with four entries; the second one is being read and
+/// the entries at `aside` (0-based) are set aside.
+fn with_entries_aside(aside: &[usize]) -> Rig {
+    let r = Rig::new();
+    r.ch.open("a", None, None, Some(Policy::Queue)).unwrap();
+    let ids: Vec<u64> = [
+        "One is here.",
+        "Two is here.",
+        "Three is here.",
+        "Four is here.",
+    ]
+    .iter()
+    .map(|t| r.ch.speak("a", t, None, false, None).unwrap().entry)
+    .collect();
+    r.read("One is here.");
+    r.wait_for("Two is here.");
+    for &i in aside {
+        assert!(r.ch.set_aside("a", ids[i], true));
+    }
+    r
+}
+
+#[test]
+fn forward_passes_over_an_entry_set_aside() {
+    let r = with_entries_aside(&[2]);
+    assert_eq!(r.ch.forward().unwrap(), Forward::Entry("a".into()));
+    r.wait_for("Four is here.");
+}
+
+#[test]
+fn forward_with_only_set_aside_entries_left_keeps_reading() {
+    let r = with_entries_aside(&[0, 2, 3]);
+    let loaded = r.out.loaded();
+    assert_eq!(r.ch.forward().unwrap(), Forward::End("a".into()));
+    assert_eq!(r.out.loaded(), loaded, "the entry read is not cut");
+    assert_eq!(r.playing().as_deref(), Some("Two is here."));
+}
+
+#[test]
+fn back_passes_over_an_entry_set_aside() {
+    let r = with_entries_aside(&[1]);
+    // The entry being read was set aside meanwhile: on to the third.
+    r.read("Two is here.");
+    r.wait_for("Three is here.");
+    assert_eq!(r.ch.back().unwrap(), Back::Entry("a".into()));
+    r.wait_for("One is here.");
+}
+
+#[test]
+fn back_with_only_set_aside_entries_before_starts_the_entry_again() {
+    let r = with_entries_aside(&[0, 2, 3]);
+    let loaded = r.out.loaded();
+    assert_eq!(r.ch.back().unwrap(), Back::First("a".into()));
+    r.wait_for("Two is here.");
+    assert_ne!(r.out.loaded(), loaded, "read again from its start");
+}
+
+#[test]
+fn back_on_a_first_entry_set_aside_meanwhile_starts_it_again() {
+    let r = with_entries_aside(&[0, 1]);
+    assert_eq!(r.ch.back().unwrap(), Back::First("a".into()));
+    r.wait_for("Two is here.");
+}
+
+// -- A pause holds when the paused item is cut -------------------------------
+
+/// Alpha's message is paused; Beta has unread text.
+fn alpha_paused_beta_waiting() -> Rig {
+    let r = Rig::two();
+    r.speak("a", "From alpha.");
+    r.wait_for("From alpha.");
+    r.out.start();
+    r.speak("b", "From beta.");
+    r.ch.control(Control::Pause, None).unwrap();
+    r
+}
+
+/// Beta is next, waits for Play, and is then read whole.
+fn beta_waits_for_play(r: &Rig) {
+    let end = Instant::now() + TIMEOUT;
+    while r.playing().as_deref() != Some("Beta.") {
+        assert!(Instant::now() < end, "playing {:?}", r.playing());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(r.reader().state().unwrap().paused, "still paused");
+    assert_eq!(r.out.loaded(), None, "nothing is heard");
+    r.ch.control(Control::Play, None).unwrap();
+    r.read("Beta.");
+    r.read("From beta.");
+    r.stays_idle();
+}
+
+#[test]
+fn closing_the_paused_channel_keeps_the_pause_for_the_next_one() {
+    let r = alpha_paused_beta_waiting();
+    r.ch.close("a").unwrap();
+    beta_waits_for_play(&r);
+}
+
+#[test]
+fn muting_the_paused_channel_keeps_the_pause_for_the_next_one() {
+    let r = alpha_paused_beta_waiting();
+    r.ch.set_muted("a", true).unwrap();
+    beta_waits_for_play(&r);
+}
+
+#[test]
+fn skipping_a_paused_item_keeps_the_pause_for_the_next_channel() {
+    for (action, channel) in [
+        (Control::Skip, None),
+        (Control::Skip, Some("a")),
+        // On the last chunk `next` is `skip`.
+        (Control::Next, None),
+    ] {
+        let r = alpha_paused_beta_waiting();
+        r.ch.control(action, channel).unwrap();
+        beta_waits_for_play(&r);
+        // The skipped message counts as read.
+        assert_eq!(r.ch.pending(), 0);
+    }
+}
+
+#[test]
+fn cutting_a_paused_item_with_nothing_left_is_idle_and_unpaused() {
+    let cuts: [fn(&Rig); 3] = [
+        |r| r.ch.close("a").unwrap(),
+        |r| r.ch.set_muted("a", true).unwrap(),
+        |r| r.ch.control(Control::Skip, None).unwrap(),
+    ];
+    for cut in cuts {
+        let r = Rig::two();
+        r.speak("a", "From alpha.");
+        r.wait_for("From alpha.");
+        r.ch.control(Control::Pause, None).unwrap();
+        cut(&r);
+        r.wait_idle();
+        assert!(!r.reader().state().unwrap().paused);
+        r.speak("b", "From beta.");
+        r.read("Beta.");
+        r.read("From beta.");
+        r.stays_idle();
+    }
+}
+
+#[test]
+fn cutting_a_paused_item_keeps_queued_core_text_first() {
+    let r = alpha_paused_beta_waiting();
+    r.reader()
+        .speak("Core text.", QueueMode::Append, false, None)
+        .unwrap();
+    r.ch.close("a").unwrap();
+    let s = r.reader().state().unwrap();
+    assert_eq!(s.now_playing.map(|n| n.text).as_deref(), Some("Core text."));
+    assert!(s.paused);
+    r.ch.control(Control::Play, None).unwrap();
+    r.read("Core text.");
+    r.read("Beta.");
+    r.read("From beta.");
+    r.stays_idle();
+}
+
+// -- A muted channel is not replayed -----------------------------------------
+
+#[test]
+fn a_restart_of_a_muted_channel_leaves_the_channel_being_read_alone() {
+    let r = Rig::two();
+    r.speak("b", "From beta.");
+    r.read("From beta.");
+    r.wait_idle();
+    r.ch.set_muted("b", true).unwrap();
+    r.speak("a", "From alpha.");
+    r.read("Alpha.");
+    r.wait_for("From alpha.");
+    let loaded = r.out.loaded();
+    r.ch.control(Control::Restart, Some("b")).unwrap();
+    assert!(!r.ch.read_from("b", None).unwrap());
+    assert_eq!(r.out.loaded(), loaded, "not cut, not restarted");
+    assert_eq!(r.playing().as_deref(), Some("From alpha."));
+    r.read("From alpha.");
+    r.stays_idle();
+}
+
+#[test]
+fn restart_with_the_engaged_channel_muted_reads_nothing() {
+    let r = Rig::two();
+    r.reader()
+        .speak("Core text.", QueueMode::Append, false, None)
+        .unwrap();
+    r.read("Core text.");
+    r.speak("a", "From alpha.");
+    r.read("From alpha.");
+    r.wait_idle();
+    r.ch.set_muted("a", true).unwrap();
+    r.ch.control(Control::Restart, None).unwrap();
+    r.stays_idle();
+    // Unmuted it is not left half replayed.
+    r.ch.set_muted("a", false).unwrap();
+    r.stays_idle();
+}

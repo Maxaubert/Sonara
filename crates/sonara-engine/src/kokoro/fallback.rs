@@ -1,6 +1,7 @@
 //! The permissive fallback for words misaki does not know (no espeak, spec
 //! R2): split into lexicon words, then a small letter-to-sound rule set,
 //! then spell the letters (M0, candidate A).
+use super::text::digits_spoken;
 use misaki::fallback::{Fallback, FallbackError};
 use misaki::Lexicon;
 use std::sync::Arc;
@@ -83,14 +84,24 @@ impl WordFallback {
         self.lex.get_word(w, "NN", None, None).map(|(p, _)| p)
     }
 
-    /// Letter names, one after the other ("SQL" is "S Q L").
+    /// Letter and digit names, one after the other ("SQL" is "S Q L", "1.5"
+    /// "one point five"): the lexicon has no entry with a digit in it.
     fn spell(&self, word: &str) -> String {
-        word.chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| {
-                let u = c.to_ascii_uppercase().to_string();
-                self.known(&u).unwrap_or_default()
+        let chars: Vec<char> = word.chars().collect();
+        let digit = |i: Option<usize>| {
+            i.and_then(|i| chars.get(i))
+                .is_some_and(char::is_ascii_digit)
+        };
+        chars
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| match c {
+                '0'..='9' => Some(digits_spoken(&c.to_string())),
+                '.' if digit(i.checked_sub(1)) && digit(Some(i + 1)) => Some("point".into()),
+                c if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase().to_string()),
+                _ => None,
             })
+            .map(|name| self.known(&name).unwrap_or_default())
             .collect::<Vec<_>>()
             .join(" ")
     }

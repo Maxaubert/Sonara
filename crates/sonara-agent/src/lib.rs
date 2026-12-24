@@ -190,8 +190,8 @@ pub const EARCON_QUEUE: usize = sequencer::MAX;
 
 /// Which of a session's decisions so far a message answers (module docs,
 /// #243): `answered` and `turn_start` all of them; a `tool` only those
-/// read aloud (a parallel tool or a subagent's tool shares the session, so
-/// a decision still unread or stored while muted may be waiting); the
+/// read aloud (a parallel tool shares the session, so a decision still
+/// unread or stored while muted may be waiting; a `subagent tool` none); the
 /// `turn_end` every one read or stored (the turn could not end with one
 /// pending).
 fn resolves(source: &str) -> Option<Resolved> {
@@ -242,7 +242,8 @@ pub fn default_summarizer() -> Option<Arc<dyn Summarizer>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trace {
     /// What caused it: the message (`stream`, `turn_start`, `turn_end`,
-    /// `ask question`, `ask permission`, `ask plan`, `tool`, `answered`,
+    /// `ask question`, `ask permission`, `ask plan`, `tool`,
+    /// `subagent tool`, `answered`,
     /// `earcon`, `mute_level`, `stop`, `flush`, `question`, `restart`), a
     /// `timer` or a `summary` landing.
     pub source: String,
@@ -469,16 +470,16 @@ impl Agent {
         channel: Option<&str>,
         f: impl FnOnce(&mut Rules) -> std::result::Result<Vec<Action>, Stale>,
     ) -> Result<bool> {
-        self.apply_as(source, channel, None, f)
+        self.apply_as(source, channel, |_| false, f)
     }
 
-    /// `apply`; `ask`: the decision `f` applies, which starts no new turn
-    /// when the rules drop it as the same question again.
+    /// `apply`; `drops`: the rules drop the decision or tool `f` applies
+    /// (the same question again, a late tool), so it starts no new turn.
     fn apply_as(
         &self,
         source: &str,
         channel: Option<&str>,
-        ask: Option<&Ask>,
+        drops: impl FnOnce(&Rules) -> bool,
         f: impl FnOnce(&mut Rules) -> std::result::Result<Vec<Action>, Stale>,
     ) -> Result<bool> {
         if let Some(c) = channel {
@@ -488,8 +489,9 @@ impl Agent {
         self.inner.seen(&mut rules, channel);
         self.inner.sync_whole(&mut rules);
         if let Some(c) = channel {
-            let repeat = ask.is_some_and(|a| rules.repeated_ask(c, a));
-            if (source == "tool" || source.starts_with("ask ")) && !repeat && rules.take_new_turn(c)
+            if (source == "tool" || source.starts_with("ask "))
+                && !drops(&rules)
+                && rules.take_new_turn(c)
             {
                 // A new turn without a turn_start: a new latest message.
                 self.inner.channels.end_batch(c);
@@ -501,8 +503,9 @@ impl Agent {
                     // Its decisions were answered: a replay skips them.
                     self.inner.channels.drop_decisions(c, which);
                 }
-                self.inner.execute(&mut rules, source, channel, actions)?;
-                Ok(true)
+                let done = self.inner.execute(&mut rules, source, channel, actions);
+                self.inner.land_dead(&mut rules);
+                done.map(|()| true)
             }
             Err(Stale) => {
                 self.inner.trace(source, channel, Traced::Late);
@@ -590,20 +593,48 @@ impl Agent {
     /// A decision.
     pub fn ask(&self, channel: &str, ask: &Ask) -> Result<()> {
         let source = format!("ask {}", ask.kind.as_str());
-        self.apply_as(&source, Some(channel), Some(ask), |r| {
-            Ok(r.ask(channel, ask))
-        })
+        self.apply_as(
+            &source,
+            Some(channel),
+            |r| r.repeated_ask(channel, ask),
+            |r| Ok(r.ask(channel, ask)),
+        )
         .map(|_| ())
     }
 
     /// A tool runs.
     pub fn tool(&self, channel: &str, name: &str, summary: &str) -> Result<()> {
-        self.apply(
-            "tool",
+        self.tool_from(channel, name, summary, false, None)
+            .map(|_| ())
+    }
+
+    /// A tool runs, of a `subagent` of the session (only announced,
+    /// `Rules::subagent_tool`) or of its main agent, started at `t`.
+    /// Returns false when it is late (dropped, `Rules::late_tool`).
+    pub fn tool_from(
+        &self,
+        channel: &str,
+        name: &str,
+        summary: &str,
+        subagent: bool,
+        t: Option<f64>,
+    ) -> Result<bool> {
+        // A subagent's answers no decision (`resolves`) and starts no turn.
+        let source = if subagent { "subagent tool" } else { "tool" };
+        self.apply_as(
+            source,
             Some(channel),
-            |r| Ok(r.tool(channel, name, summary)),
+            |r| r.late_tool(channel, t),
+            |r| {
+                if r.late_tool(channel, t) {
+                    Err(Stale)
+                } else if subagent {
+                    Ok(r.subagent_tool(channel, name, summary))
+                } else {
+                    Ok(r.tool(channel, name, summary))
+                }
+            },
         )
-        .map(|_| ())
     }
 
     /// The user answered the question.
@@ -623,7 +654,9 @@ impl Agent {
         let mut rules = self.lock();
         rules.close(channel);
         self.inner.forget_seen(channel);
-        Ok(self.inner.channels.close(channel)?)
+        let closed = self.inner.channels.close(channel);
+        self.inner.land_dead(&mut rules);
+        Ok(closed?)
     }
 
     /// Forget a channel at once (a session that died without
@@ -637,6 +670,7 @@ impl Agent {
         if self.inner.channels.channel(channel).is_some() {
             self.inner.channels.close(channel)?;
         }
+        self.inner.land_dead(&mut rules);
         Ok(())
     }
 
@@ -682,10 +716,12 @@ impl Agent {
         self.inner
             .trace("stop", None, Traced::Wiped { reason: "stop" });
         self.inner.execute(&mut rules, "stop", None, Vec::new())?;
-        Ok(self
+        let stopped = self
             .inner
             .channels
-            .control_because(Control::Stop, None, "stop")?)
+            .control_because(Control::Stop, None, "stop");
+        self.inner.land_dead(&mut rules);
+        Ok(stopped?)
     }
 
     /// The flush hotkey (#228). The session being read is stopped: its
@@ -761,6 +797,7 @@ impl Agent {
                 }
             }
         }
+        self.inner.land_dead(&mut rules);
         first?;
         Ok(report)
     }
@@ -786,11 +823,15 @@ impl Agent {
     /// move the question set of the first session in `targets` that has
     /// one. Returns the session and where it landed (`edge`: `Next` on the
     /// last question, nothing moved), or `None` when no session has a set
-    /// that was spoken.
+    /// that was spoken. A muted session is passed over: it is not read, so
+    /// its set must not move on unheard.
     pub fn question(&self, step: Step) -> Result<Option<(String, Nav)>> {
         let mut rules = self.lock();
         let ch = &self.inner.channels;
         for target in self.targets() {
+            if ch.is_muted(&target) {
+                continue;
+            }
             let Some(entry) = rules.question_entry(&target) else {
                 continue;
             };
@@ -950,16 +991,18 @@ impl Agent {
     /// from the top with question 1 (the set's entry shows question 1
     /// again) and the session is returned. Otherwise it is L2's
     /// `control(Restart)` (the message being read again from the top, #299,
-    /// or while idle the engaged session's) and `None` is returned.
+    /// or while idle the engaged session's) and `None` is returned; for a
+    /// muted session nothing is read and its set stays where it is.
     pub fn restart(&self) -> Result<Option<String>> {
         let mut rules = self.lock();
         let ch = &self.inner.channels;
         if let Some(target) = self.targets().into_iter().next() {
             let entry = rules.question_entry(&target);
-            let present = entry.is_some_and(|e| {
-                ch.channel(&target)
-                    .is_some_and(|c| c.entries().iter().any(|x| x.id == e))
-            });
+            let present = !ch.is_muted(&target)
+                && entry.is_some_and(|e| {
+                    ch.channel(&target)
+                        .is_some_and(|c| c.entries().iter().any(|x| x.id == e))
+                });
             if present {
                 if let Some(nav) = rules.rewind_questions(&target) {
                     self.inner.trace(
@@ -1059,15 +1102,56 @@ impl Agent {
         Ok(Section::Forward(self.inner.channels.forward()?))
     }
 
+    /// `skip_message` from the text (`reading`) before a set read in order
+    /// (`question_step` off), whose question is still unread.
+    fn skip_to_read_set(&self, rules: &Rules, ch: &str, reading: u64) -> Result<Option<Nav>> {
+        let Some((entry, index, size)) = rules.read_set_entry(ch) else {
+            return Ok(None);
+        };
+        let in_text = rules.first_set_entry(ch).is_some_and(|e| reading < e);
+        let text = self.inner.channels.channel(ch).and_then(|c| {
+            let unread = &c.entries()[c.cursor()..];
+            unread
+                .iter()
+                .find(|e| e.id == entry)
+                .map(|e| e.text.clone())
+        });
+        let Some(text) = text.filter(|_| in_text) else {
+            return Ok(None);
+        };
+        self.inner.trace(
+            "question",
+            Some(ch),
+            Traced::Note(Note {
+                channel: Some(ch.to_string()),
+                kind: "question",
+                what: format!("question {} of {size}", index + 1),
+                text: None,
+            }),
+        );
+        let moved = self.inner.channels.read_from(ch, Some(entry))?;
+        Ok(moved.then_some(Nav {
+            entry,
+            text,
+            index,
+            size,
+            edge: false,
+        }))
+    }
+
     /// A hold on Right (#307): the rest of the message is skipped. From
-    /// its text, a question set that follows is read from question 1;
+    /// its text, a question set that follows is read from question 1 (a
+    /// set a host follows on screen: from the question shown there);
     /// else the session being read is flushed (only that one, whatever
     /// the flush scope) and reading goes on as after the flush hotkey.
     pub fn skip_message(&self) -> Result<Skip> {
         let rules = self.lock();
-        let Some((ch, _)) = self.inner.channels.reading() else {
+        let Some((ch, entry)) = self.inner.channels.reading() else {
             return Ok(Skip::Nothing);
         };
+        if let Some(nav) = self.skip_to_read_set(&rules, &ch, entry)? {
+            return Ok(Skip::Questions(ch, nav));
+        }
         let questions = self.on_question(&rules).is_none()
             && rules.question_entry(&ch).is_some_and(|e| {
                 self.inner
@@ -1382,29 +1466,47 @@ impl Inner {
             return;
         }
         seen.swept = now;
-        let dead: Vec<String> = rules
-            .channels()
-            .into_iter()
-            .filter(|c| {
-                seen.at
-                    .get(c)
-                    .is_none_or(|t| now.duration_since(*t) >= self.forget_after)
-            })
-            .collect();
+        // A channel whose turn state went in an earlier sweep but which was
+        // busy then is only known by its `seen` entry.
+        let mut dead: Vec<String> = rules.channels();
+        dead.extend(seen.at.keys().cloned());
+        dead.sort();
+        dead.dedup();
+        dead.retain(|c| {
+            seen.at
+                .get(c)
+                .is_none_or(|t| now.duration_since(*t) >= self.forget_after)
+        });
         if dead.is_empty() {
             return;
         }
         let focused = self.channels.focused();
         let engaged = self.channels.engaged();
         for c in dead {
-            seen.at.remove(&c);
             rules.close(&c);
+            let Some(ch) = self.channels.channel(&c) else {
+                seen.at.remove(&c);
+                continue;
+            };
             let busy = focused.as_deref() == Some(c.as_str())
                 || engaged.as_deref() == Some(c.as_str())
-                || self.channels.channel(&c).is_none_or(|ch| ch.pending() > 0);
-            if !busy {
+                || ch.pending() > 0;
+            if busy {
+                // A later sweep closes it.
+                seen.at.entry(c).or_insert(now);
+            } else {
                 let _ = self.channels.close(&c);
+                seen.at.remove(&c);
             }
+        }
+    }
+
+    /// Read what waited only for summaries that were cancelled
+    /// (`Rules::land_dead`).
+    fn land_dead(self: &Arc<Self>, rules: &mut Rules) {
+        let actions = rules.land_dead();
+        if let Err(e) = self.execute(rules, "summary", None, actions) {
+            eprintln!("[agent] the summaries behind a cancelled one: {e}");
         }
     }
 
@@ -1528,6 +1630,7 @@ impl Inner {
                     }
                 }
             }
+            Action::EndBatch { channel } => ch.end_batch(&channel),
             Action::Silence => {
                 self.skipping_sets(rules);
                 self.trace(source, None, Traced::Wiped { reason: "mute" });
@@ -1572,15 +1675,11 @@ impl Inner {
                         Some(s) => s.summarize(&job.text, &settings),
                         None => Err("no summarizer".into()),
                     };
-                    let summary = match result {
-                        Ok(s) => Some(s),
-                        Err(reason) => {
-                            eprintln!("[summary] {reason}");
-                            None
-                        }
-                    };
+                    if let Err(reason) = &result {
+                        eprintln!("[summary] {reason}");
+                    }
                     if let Some(inner) = weak.upgrade() {
-                        inner.digest_done(&job, summary);
+                        inner.digest_done(&job, result);
                     }
                 }
             });
@@ -1591,16 +1690,20 @@ impl Inner {
             let weak = Arc::downgrade(self);
             std::thread::spawn(move || {
                 if let Some(inner) = weak.upgrade() {
-                    inner.digest_done(&job, None);
+                    inner.digest_done(&job, Err("no summarizer thread".into()));
                 }
             });
         }
     }
 
-    fn digest_done(self: &Arc<Self>, job: &Job, summary: Option<String>) {
+    fn digest_done(self: &Arc<Self>, job: &Job, result: std::result::Result<String, String>) {
         let mut rules = self.lock();
         self.sync_whole(&mut rules);
-        let actions = rules.digest_done(job, summary);
+        let actions = match result {
+            Ok(s) => rules.digest_done(job, Some(s)),
+            Err(reason) if reason == summarizer::SKIPPED => rules.digest_done(job, None),
+            Err(_) => rules.digest_failed(job),
+        };
         if let Err(e) = self.execute(&mut rules, "summary", Some(&job.channel), actions) {
             eprintln!("[agent] summary for {}: {e}", job.channel);
         }

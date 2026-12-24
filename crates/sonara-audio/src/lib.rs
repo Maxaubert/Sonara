@@ -5,8 +5,10 @@
 //! through its effects (`PlayChunk`, `PauseOutput`, `ResumeOutput`,
 //! `StopOutput`, `Mute`/`Unmute`/`SetVolume`), and the output answers on its
 //! event channel with `AudioEvent`s tagged with the `gen` of the play they
-//! belong to. Device problems are reported as `AudioEvent::Failed`, never as
-//! a panic or an error return: the reader skips the chunk and moves on.
+//! belong to. Device problems are reported as events, never as a panic or an
+//! error return: with no device to open a play is `AudioEvent::Failed` and
+//! the reader skips the chunk; a device that goes away under a chunk is
+//! `AudioEvent::DeviceLost` and the reader plays the chunk again, once.
 mod dump;
 mod rodio_output;
 
@@ -24,7 +26,8 @@ pub use test_output::{OutputCall, TestOutput};
 /// `std::sync::mpsc::Receiver<AudioEvent>` when it is created.
 ///
 /// Per `play`, the output sends `ChunkStarted` when the audio begins and
-/// `ChunkFinished` when it ended on its own, or `Failed` instead. A `play`
+/// `ChunkFinished` when it ended on its own, or `Failed` or `DeviceLost`
+/// instead. A `play`
 /// replaces whatever was loaded; after `stop` or a replacing `play` the old
 /// `gen` sends nothing more that matters (the reader ignores stale gens).
 pub trait Output: Send {

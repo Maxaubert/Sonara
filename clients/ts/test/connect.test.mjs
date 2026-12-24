@@ -334,6 +334,24 @@ describe("events", () => {
 });
 
 describe("extension namespaces", () => {
+  it("speak on a channel gives null while the message waits there", async () => {
+    fake = await startFake(home, { waiting: true });
+    const c = await open();
+    assert.equal(await c.channels.speak("tab-1", "Later."), null);
+  });
+
+  it("nextChannel gives the channel it switched to", async () => {
+    fake = await startFake(home, { nextChannel: "tab-2" });
+    const c = await open();
+    assert.equal(await c.channels.nextChannel(), "tab-2");
+  });
+
+  it("nextChannel gives null when no channel is open", async () => {
+    fake = await startFake(home);
+    const c = await open();
+    assert.equal(await c.channels.nextChannel(), null);
+  });
+
   it("send the extension message types unchanged", async () => {
     fake = await startFake(home);
     const c = await open();

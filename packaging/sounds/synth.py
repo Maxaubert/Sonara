@@ -102,10 +102,6 @@ def lowpass(x, fc, order=2):
     return signal.sosfilt(signal.butter(order, fc, "lowpass", fs=FS, output="sos"), x)
 
 
-def highpass(x, fc, order=2):
-    return signal.sosfilt(signal.butter(order, fc, "highpass", fs=FS, output="sos"), x)
-
-
 def modal(f0: float, ratios, amps, taus, dur: float, attack: float = 0.0004) -> np.ndarray:
     """Sum of exponentially decaying sine modes (struck object)."""
     t = tvec(dur)

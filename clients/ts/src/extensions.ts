@@ -46,10 +46,13 @@ export class ChannelsApi {
     return this.send("focus", defined({ ...extra, channel }));
   }
 
-  /** `speak` on a channel; resolves with the item id. */
-  async speak(channel: string, text: string, opts: SpeakOptions = {}, extra: Extra = {}): Promise<number> {
+  /**
+   * `speak` on a channel; resolves with the item id, or null while the message
+   * waits in its channel (behind other messages or an announcement).
+   */
+  async speak(channel: string, text: string, opts: SpeakOptions = {}, extra: Extra = {}): Promise<number | null> {
     const r = await this.send("speak", defined({ ...extra, ...opts, text, channel }));
-    return r.item_id as number;
+    return r.item_id as number | null;
   }
 
   /** `control` scoped to a channel. */
@@ -57,9 +60,10 @@ export class ChannelsApi {
     await this.send("control", defined({ ...extra, action, channel }));
   }
 
-  /** `control` `next_channel`. */
-  async nextChannel(extra: Extra = {}): Promise<void> {
-    await this.send("control", defined({ ...extra, action: "next_channel" }));
+  /** `control` `next_channel`; resolves with the channel switched to, or null when no channel is open. */
+  async nextChannel(extra: Extra = {}): Promise<string | null> {
+    const r = await this.send("control", defined({ ...extra, action: "next_channel" }));
+    return r.channel as string | null;
   }
 
   /** `control` `flush`: stop only the session being read (the flush hotkey, #228). */

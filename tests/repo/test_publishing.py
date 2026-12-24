@@ -123,6 +123,25 @@ def test_ci_dry_runs_the_publish_in_the_clients_job():
     assert "python packaging/build_packages.py --publish-dry-run" in run
 
 
+def test_the_publishing_tools_are_pinned_wherever_the_packages_are_built():
+    yaml = pytest.importorskip("yaml")
+    mod = _module()
+    pins = (REPO / mod.BUILD_PINS).read_text(encoding="utf-8")
+    lines = [x for x in pins.splitlines() if x.strip() and not x.startswith("#")]
+    assert sorted(x.split("==")[0] for x in lines) == ["build", "setuptools", "twine"]
+    assert all(re.fullmatch(r"[a-z]+==\d+(\.\d+)+", x) for x in lines), lines
+    for wf in ("ci.yml", "release.yml"):
+        text = (REPO / ".github" / "workflows" / wf).read_text(encoding="utf-8")
+        assert "pip install -r " + mod.BUILD_PINS in text, wf
+        assert "pip install build" not in text, wf
+    # The isolated build environment gets the pinned setuptools too.
+    assert mod.build_env()["PIP_CONSTRAINT"] == mod.BUILD_PINS
+    # Dependabot updates the pins.
+    bot = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+    pip = next(u for u in bot["updates"] if u["package-ecosystem"] == "pip")
+    assert "/packaging" in pip["directories"]
+
+
 def test_a_runtime_tarball_without_sonarad_fails_the_check(tmp_path):
     import io
     import tarfile

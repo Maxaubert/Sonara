@@ -289,3 +289,74 @@ fn rapid_controls_mixed_storm_keeps_the_contract() {
         assert_eq!(s.queued, 0);
     }
 }
+
+// ---- a lost device ----
+
+#[test]
+fn a_chunk_that_lost_its_device_plays_again_once() {
+    let mut h = Host::new();
+    let a = h.speak(THREE);
+    h.finish_chunk();
+    let old = h.gen().unwrap();
+    h.lose_device();
+    assert_eq!(h.playing(), Some((a, 1)), "the same chunk again");
+    assert!(h.gen().unwrap() > old, "under a new gen");
+    assert!(h.synth_in_last().is_empty(), "not synthesized again");
+    // Lost again: the reader goes on rather than loop on a bad device.
+    h.lose_device();
+    assert_eq!(h.playing(), Some((a, 2)));
+    // The next chunk has a retry of its own.
+    h.lose_device();
+    assert_eq!(h.playing(), Some((a, 2)));
+    h.finish_chunk();
+    assert_eq!(h.items.last(), Some(&(a, ItemPhase::Finished)));
+    assert_eq!(h.heard, [(a, 0), (a, 2)]);
+}
+
+#[test]
+fn a_one_chunk_item_survives_a_lost_device() {
+    let mut h = Host::new();
+    let a = h.speak("One is here.");
+    h.lose_device();
+    h.finish_chunk();
+    assert_eq!(h.heard, [(a, 0)]);
+    assert_eq!(h.items.last(), Some(&(a, ItemPhase::Finished)));
+}
+
+#[test]
+fn a_failure_after_a_lost_device_skips_the_chunk() {
+    let mut h = Host::new();
+    let a = h.speak(THREE);
+    h.lose_device();
+    h.fail_chunk();
+    assert_eq!(h.playing(), Some((a, 1)));
+}
+
+#[test]
+fn a_device_lost_while_paused_keeps_the_pause_and_the_chunk() {
+    let mut h = Host::new();
+    let a = h.speak(THREE);
+    h.ctl(Control::Pause);
+    h.lose_device();
+    assert_eq!(h.playing(), None, "nothing plays while paused");
+    assert!(h.state().paused);
+    h.ctl(Control::Play);
+    assert_eq!(h.playing(), Some((a, 0)));
+    // Moving in the item gives the chunk landed on a retry again.
+    h.ctl(Control::Restart);
+    h.lose_device();
+    assert_eq!(h.playing(), Some((a, 0)));
+}
+
+#[test]
+fn a_stale_device_lost_is_ignored() {
+    let mut h = Host::new();
+    h.speak(THREE);
+    let old = h.gen().unwrap();
+    h.ctl(Control::Next);
+    h.audio(AudioEvent::DeviceLost {
+        gen: old,
+        reason: "late".into(),
+    });
+    assert!(h.last.is_empty());
+}

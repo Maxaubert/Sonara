@@ -61,10 +61,6 @@ def find_runtime() -> Optional[Path]:
     return exe if exe.is_file() else None
 
 
-def has_kokoro_dlls(runtime: Path) -> bool:
-    return (runtime.parent / ORT).is_file()
-
-
 def kokoro_models() -> Optional[Path]:
     """A folder with the two Kokoro model files: ``SONARA_KOKORO_MODELS``,
     else the one the user's runtime already downloaded (only read)."""

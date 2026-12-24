@@ -5,7 +5,7 @@
 //! the `state` additions. `protocol` calls in here once a client enabled
 //! the extension; before that its messages are `E_UNSUPPORTED`.
 use crate::config::{PrefsUpdate, Store};
-use crate::protocol::{bad, opt_str, reader_failure, After, Handled};
+use crate::protocol::{bad, channel, opt_bool, opt_str, reader_failure, After, Handled};
 use crate::wire::{Code, Failure};
 use serde_json::{json, Map, Value};
 use sonara_agent::FlushScope;
@@ -43,25 +43,13 @@ fn ok(fields: Map<String, Value>) -> Handled {
     Ok((fields, After::Nothing))
 }
 
-/// The required `channel` field: a non-empty string.
-fn channel(m: &Map<String, Value>) -> Result<&str, Failure> {
-    match opt_str(m, "channel")? {
-        Some(c) if !c.is_empty() => Ok(c),
-        _ => Err(bad("'channel' must be a non-empty string")),
-    }
-}
-
 /// `control back` (#299, protocol 1.10): back one section of the message
 /// being read (`Channels::back`; with the agent extension `Agent::back`,
 /// so while idle a message with a question set starts again with question
 /// 1). `channel` is the session it stepped in (null for a replay while
 /// idle) and `to` what it did: `chunk`, `entry`, `first` or `replay`.
-pub fn back(ch: &Channels, agent: Option<&sonara_agent::Agent>) -> Handled {
-    let done = match agent {
-        Some(a) => a.back().map_err(crate::agent_ext::failure)?,
-        None => ch.back().map_err(failure)?,
-    };
-    let (channel, to) = back_fields(&done);
+pub fn back(done: &Back) -> Handled {
+    let (channel, to) = back_fields(done);
     let mut f = Map::new();
     f.insert("channel".into(), json!(channel));
     f.insert("to".into(), json!(to));
@@ -86,11 +74,7 @@ pub fn back_fields(b: &Back) -> (Option<&str>, &'static str) {
 pub fn open(ch: &Channels, store: &Store, m: &Map<String, Value>) -> Handled {
     let id = channel(m)?;
     let mut client_label = opt_str(m, "label")?.map(str::to_string);
-    let keep = match m.get("keep_label") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(bad("'keep_label' must be true or false")),
-    };
+    let keep = opt_bool(m, "keep_label", false)?;
     if keep {
         let had = ch
             .channel(id)

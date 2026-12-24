@@ -402,6 +402,7 @@ mod tests {
                 chunk,
                 chunks,
                 code: false,
+                line_before: false,
             }),
             queued: 0,
             paused: false,

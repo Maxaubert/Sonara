@@ -70,6 +70,19 @@ def test_add_list_remove_round_trip(client, profile, provider):
     assert r["error"]["code"] == "E_NOT_FOUND"
 
 
+def test_a_refused_remove_keeps_the_current_engine(rt, client, profile, provider):
+    add(client, profile)
+    ok(client, {"type": "set", "key": "engine", "value": "local"})
+    file = rt.home / "engines.json"
+    utf16 = file.read_text(encoding="utf-8").encode("utf-16")
+    file.write_bytes(utf16)
+    r = client.request({"type": "engine_remove", "engine": "local"})
+    assert r["error"]["code"] == "E_BAD_REQUEST"
+    assert file.read_bytes() == utf16
+    lst = ok(client, {"type": "engine_list"})
+    assert [(e["id"], e["current"]) for e in lst["engines"]] == [("local", True)]
+
+
 def test_speak_with_profile_hits_the_server_with_bearer(client, profile, provider):
     add(client, profile)
     assert ok(client, {"type": "set", "key": "engine", "value": "local"})["value"] == "local"

@@ -154,14 +154,6 @@ impl LogDir {
         self
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    pub fn budget(&self) -> u64 {
-        self.budget
-    }
-
     /// `<stream>.log`, the file a stream appends to.
     pub fn path(&self, stream: &str) -> PathBuf {
         self.dir.join(format!("{stream}.log"))

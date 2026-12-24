@@ -271,19 +271,28 @@ fn unbind_of_an_action_without_a_default_drops_its_binding() {
 }
 
 #[test]
-fn a_rewrite_prunes_unknown_and_legacy_names() {
+fn a_rewrite_keeps_unknown_entries_and_replaces_a_legacy_name() {
+    // F52: an entry this build cannot parse (an action of a newer runtime)
+    // survives a change of another one.
     let path = tmp("km-prune").join("keymap.json");
+    let newer = json!({"key": "left", "mods": ["ctrl", "alt"], "hold": true});
     std::fs::write(
         &path,
-        json!({"nav_prev": {"key": "left", "mods": ["ctrl", "alt"]},
+        json!({"from_a_newer_runtime": newer, "pause": "odd",
                "next_session": {"key": "j", "mods": ["ctrl", "alt"]}})
         .to_string(),
     )
     .unwrap();
     keymap::unbind(&path, Action::Mute).unwrap();
     let on_disk = read_json(&path);
-    let keys: Vec<_> = on_disk.as_object().unwrap().keys().cloned().collect();
-    assert_eq!(keys, vec!["mute".to_string(), "next_channel".to_string()]);
+    assert_eq!(on_disk["from_a_newer_runtime"], newer);
+    assert_eq!(on_disk["pause"], "odd");
+    assert_eq!(on_disk["next_session"]["key"], "j", "not touched");
+    keymap::bind(&path, Action::NextChannel, "k", &mods(&["ctrl", "alt"])).unwrap();
+    let on_disk = read_json(&path);
+    assert!(on_disk.get("next_session").is_none(), "the old name went");
+    assert_eq!(on_disk["next_channel"]["key"], "k");
+    assert_eq!(on_disk["from_a_newer_runtime"], newer);
 }
 
 #[test]
@@ -363,4 +372,83 @@ fn action_names_and_ids_round_trip() {
     }
     assert_eq!(Action::from_id(0), None);
     assert_eq!(Action::parse("bogus"), None);
+}
+
+#[test]
+fn a_keymap_saved_with_a_byte_order_mark_is_read() {
+    // F52: Notepad's "UTF-8 with BOM" silently reset every hotkey.
+    let path = tmp("km-bom").join("keymap.json");
+    std::fs::write(
+        &path,
+        "\u{feff}{\"mute\": {\"key\": \"k\", \"mods\": [\"ctrl\"]}}",
+    )
+    .unwrap();
+    assert_eq!(
+        keymap::load(&path).get(Action::Mute),
+        &Binding::new("k", &["ctrl"])
+    );
+    assert_eq!(keymap::file_problem(&path), None);
+}
+
+#[test]
+fn a_broken_keymap_is_reported_and_copied_before_it_is_replaced() {
+    // F52: a typo lost every binding at the next change, without a word.
+    type Change = fn(&std::path::Path) -> Result<(), String>;
+    let changes: [Change; 3] = [
+        |p| keymap::bind(p, Action::Faster, "f", &mods(&["ctrl", "alt"])),
+        |p| keymap::unbind(p, Action::Mute),
+        |p| keymap::reset(p),
+    ];
+    let utf16: Vec<u8> = "\u{feff}{}"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let broken = [
+        b"{\"mute\": {\"key\": \"k\",}".to_vec(),
+        b"[1]".to_vec(),
+        utf16,
+    ];
+    for (change, bytes) in changes.iter().zip(broken) {
+        let path = tmp("km-broken").join("keymap.json");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(keymap::file_problem(&path).is_some());
+        change(&path).unwrap();
+        assert_eq!(
+            std::fs::read(path.with_file_name("keymap.json.bad")).unwrap(),
+            bytes
+        );
+        assert_eq!(keymap::file_problem(&path), None);
+    }
+    let none = tmp("km-broken").join("keymap.json");
+    assert_eq!(keymap::file_problem(&none), None, "no file is no problem");
+}
+
+#[test]
+fn a_broken_keymap_that_cannot_be_copied_is_not_replaced() {
+    // F52
+    let path = tmp("km-nocopy").join("keymap.json");
+    std::fs::write(&path, "{ not json").unwrap();
+    std::fs::create_dir(path.with_file_name("keymap.json.bad")).unwrap();
+    keymap::unbind(&path, Action::Mute).unwrap_err();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+}
+
+#[test]
+fn a_hand_edited_entry_without_ctrl_alt_or_win_is_skipped_and_reported() {
+    // F108: a bare or Shift-only letter stopped typing in every app.
+    let path = tmp("km-bare").join("keymap.json");
+    std::fs::write(
+        &path,
+        json!({"mute": {"key": "m", "mods": []},
+               "pause": {"key": "x", "mods": ["shift"]}})
+        .to_string(),
+    )
+    .unwrap();
+    let (r, problems) = keymap::resolve(&keymap::load(&path));
+    assert!(!r
+        .iter()
+        .any(|r| matches!(r.action, Action::Mute | Action::Pause)));
+    assert!(r.iter().any(|r| r.action == Action::Flush));
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].contains("Ctrl"), "{problems:?}");
 }

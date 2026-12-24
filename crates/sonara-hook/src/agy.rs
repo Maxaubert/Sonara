@@ -111,6 +111,19 @@ fn map_unlabelled(
         s => s,
     };
     let empty = Value::Object(Map::new());
+    // A subagent's conversation names the top-level one (CLI 1.5.22 and
+    // later). It is no session of the user's: only its question is passed
+    // on, in the session the user is in.
+    let channel = match text(payload, "rootConversationId") {
+        root if !root.is_empty() && root != channel => {
+            let tool = payload.get("toolCall").map_or("", |c| text(c, "name"));
+            if !matches!(event, "PreToolUse" | "PostToolUse") || tool != "ask_question" {
+                return Vec::new();
+            }
+            root
+        }
+        _ => channel,
+    };
     match event {
         "SessionStart" => vec![
             open(channel, label().as_deref(), env),
@@ -193,15 +206,18 @@ fn map_unlabelled(
                     let st = stop_text(Path::new(path));
                     if let Some(reply) = st.reply {
                         // AGY has no MessageDisplay streaming hook. Emit the
-                        // final reply as a stream block before turn_end so
-                        // non-final read modes (including the default `done`
-                        // mode) speak it, while `read_mode: final` drops held
-                        // stream blocks and reads `turn_end.reply` once.
-                        let mut s = msg("stream", channel);
-                        s.insert("delta".into(), json!(reply));
-                        s.insert("index".into(), json!(0));
-                        s.insert("final".into(), json!(true));
-                        out.push(Value::Object(s));
+                        // text before the reply and the reply as stream
+                        // blocks before turn_end so non-final read modes
+                        // (including the default `done` mode) speak them,
+                        // while `read_mode: final` drops held stream blocks
+                        // and reads `turn_end.reply` once.
+                        for text in st.before_reply.iter().chain([&reply]) {
+                            let mut s = msg("stream", channel);
+                            s.insert("delta".into(), json!(text));
+                            s.insert("index".into(), json!(0));
+                            s.insert("final".into(), json!(true));
+                            out.push(Value::Object(s));
+                        }
                         m.insert("reply".into(), json!(reply));
                         if let Some(before) = st.before_reply {
                             m.insert("before_reply".into(), json!(before));
@@ -327,13 +343,19 @@ mod tests {
             reply: Some("All done.".into()),
             before_reply: Some("Ran the suite.".into()),
         });
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0]["type"], "stream");
-        assert_eq!(msgs[0]["delta"], "All done.");
-        assert_eq!(msgs[0]["final"], true);
-        assert_eq!(msgs[1]["type"], "turn_end");
-        assert_eq!(msgs[1]["reply"], "All done.");
-        assert_eq!(msgs[1]["before_reply"], "Ran the suite.");
+        // The text before the reply is a block of its own, read first.
+        assert_eq!(msgs.len(), 3);
+        for (m, text) in msgs.iter().zip(["Ran the suite.", "All done."]) {
+            assert_eq!(m["type"], "stream");
+            assert_eq!(m["delta"], text);
+            assert_eq!(
+                (m["index"].clone(), m["final"].clone()),
+                (json!(0), json!(true))
+            );
+        }
+        assert_eq!(msgs[2]["type"], "turn_end");
+        assert_eq!(msgs[2]["reply"], "All done.");
+        assert_eq!(msgs[2]["before_reply"], "Ran the suite.");
 
         let canceled = json!({
             "conversationId": "c",
@@ -347,5 +369,49 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["type"], "turn_end");
         assert!(msgs[0].get("reply").is_none());
+    }
+
+    #[test]
+    fn a_subagent_opens_no_session_and_only_its_question_reaches_the_main_one() {
+        let map = |event: &str, root: Option<&str>, tool: &str| {
+            let mut p = json!({"conversationId": "sub", "transcriptPath": "t.jsonl",
+                               "toolCall": {"name": tool, "args": {"questions": ["Which?"]}}});
+            if let Some(root) = root {
+                p["rootConversationId"] = json!(root);
+            }
+            map_event_full(event, &p, &no_env, &|_| Lead::None, &|_| StopText {
+                reply: Some("Internal.".into()),
+                before_reply: None,
+            })
+        };
+        let quiet = [
+            "SessionStart",
+            "PreInvocation",
+            "Stop",
+            "PostToolUse",
+            "PreToolUse",
+        ];
+        for event in quiet {
+            assert!(
+                map(event, Some("root"), "run_command").is_empty(),
+                "{event}"
+            );
+            // The top-level conversation, or a CLI that does not say.
+            for root in [Some("sub"), Some(""), None] {
+                let msgs = map(event, root, "run_command");
+                assert!(!msgs.is_empty(), "{event}");
+                assert!(msgs.iter().all(|m| m["channel"] == "sub"), "{event}");
+            }
+        }
+        let ask = map("PreToolUse", Some("root"), "ask_question");
+        assert_eq!(
+            (ask[0]["type"].clone(), ask[0]["channel"].clone()),
+            (json!("ask"), json!("root"))
+        );
+        let done = map("PostToolUse", Some("root"), "ask_question");
+        assert_eq!(
+            (done[0]["type"].clone(), done[0]["channel"].clone()),
+            (json!("answered"), json!("root"))
+        );
     }
 }

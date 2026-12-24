@@ -13,11 +13,21 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "",
+        "matcher": "AskUserQuestion|ExitPlanMode",
         "hooks": [
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/sonara-hook-launch\" PreToolUse"
+          }
+        ]
+      },
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/sonara-hook-launch\" ToolNotice",
+            "async": true
           }
         ]
       }
@@ -51,6 +61,17 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/sonara-hook-launch\" Stop"
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/sonara-hook-launch\" StopFailure"
           }
         ]
       }

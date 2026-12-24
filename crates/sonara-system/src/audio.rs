@@ -72,6 +72,26 @@ pub const STEP_GRACE: Duration = Duration::from_secs(30);
 /// and Windows gives a session end about 5 s.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
 
+/// How often the crash record of paused media gets a new time, so its age
+/// (`pausing::PENDING_MAX_AGE`) counts from the end of a long reading.
+pub const PAUSE_REFRESH: Duration = Duration::from_secs(60);
+
+/// When a restore or resume that failed is tried again while nothing is
+/// read: these waits one after the other, then not until the next command.
+pub const RETRY_AFTER: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// How often a session resumed just before a pause is looked at again
+/// (`MediaPauser::pause_late`).
+const LATE_POLL: Duration = Duration::from_millis(200);
+
+/// How long the exit waits for media whose pause was not reported yet.
+const SETTLE_AT_EXIT: Duration = Duration::from_secs(1);
+
 /// File names in the state folder.
 pub const DUCK_STATE: &str = "duck_state.json";
 pub const PAUSE_STATE: &str = "pause_state.json";
@@ -109,6 +129,8 @@ pub struct AudioConfig {
     pub idle_grace: Duration,
     /// How long `shutdown` waits for the worker (`SHUTDOWN_WAIT`).
     pub shutdown_wait: Duration,
+    /// How often the time of the pause record is renewed (`PAUSE_REFRESH`).
+    pub pause_refresh: Duration,
     /// Where the activity lines go (else stderr).
     pub log: Option<LogFn>,
 }
@@ -120,6 +142,7 @@ impl AudioConfig {
             exclude_pids: vec![std::process::id()],
             idle_grace: IDLE_GRACE,
             shutdown_wait: SHUTDOWN_WAIT,
+            pause_refresh: PAUSE_REFRESH,
             log: None,
         }
     }
@@ -198,6 +221,10 @@ impl AudioControl {
                     idle_since: None,
                     log: config.log,
                     reason: None,
+                    pause_refresh: config.pause_refresh,
+                    refreshed: Instant::now(),
+                    retry_at: None,
+                    retries: 0,
                 };
                 w.run(rx);
             })
@@ -247,9 +274,14 @@ impl AudioControl {
         self.send(Cmd::Activity(a, reason));
     }
 
+    /// The mode in force again changes nothing: other apps are not brought
+    /// back and engaged once more.
     pub fn set_mode(&self, mode: AudioMode) {
-        self.update(|s| s.mode = mode);
-        self.send(Cmd::Mode);
+        let mut changed = false;
+        self.update(|s| changed = std::mem::replace(&mut s.mode, mode) != mode);
+        if changed {
+            self.send(Cmd::Mode);
+        }
     }
 
     pub fn set_duck_level(&self, level: u8) {
@@ -355,6 +387,13 @@ struct Worker {
     log: Option<LogFn>,
     /// Why the reader speaks (the item read), for the engage lines.
     reason: Option<String>,
+    pause_refresh: Duration,
+    /// When the pause record got its time.
+    refreshed: Instant,
+    /// When what is still owed is tried again (`RETRY_AFTER`), and how
+    /// often that was done since the last command.
+    retry_at: Option<Instant>,
+    retries: usize,
 }
 
 impl Worker {
@@ -389,33 +428,44 @@ impl Worker {
     }
 
     fn restore(&mut self, why: &str) {
-        let apps = app_names(&self.ducker.saved());
-        self.ducker.restore();
+        let apps = app_names(&self.ducker.restore());
+        self.note_restored(&apps, why);
+    }
+
+    fn note_restored(&self, apps: &[String], why: &str) {
         if !apps.is_empty() {
             self.note(&format!(
                 "restore apps={} (reason: {why})",
-                activity::apps(&apps)
+                activity::apps(apps)
             ));
         }
     }
 
     fn pause(&mut self, why: &str) {
         self.pauser.pause();
-        let apps = self.pauser.paused_apps();
+        self.refreshed = Instant::now();
+        self.note_paused(&self.pauser.paused_apps(), why);
+    }
+
+    fn note_paused(&self, apps: &[String], why: &str) {
         if !apps.is_empty() {
             self.note(&format!(
                 "media pause apps={} (reason: {why})",
-                activity::apps(&apps)
+                activity::apps(apps)
             ));
         }
     }
 
     fn resume(&mut self, why: &str) {
         let apps = self.pauser.resume();
+        self.note_resumed(&apps, why);
+    }
+
+    fn note_resumed(&self, apps: &[String], why: &str) {
         if !apps.is_empty() {
             self.note(&format!(
                 "media resume apps={} (reason: {why})",
-                activity::apps(&apps)
+                activity::apps(apps)
             ));
         }
     }
@@ -430,11 +480,92 @@ impl Worker {
         self.idle_since = None;
     }
 
+    /// Try once more what an earlier restore could not do.
+    fn retry_volume(&mut self) {
+        let apps = app_names(&self.ducker.retry());
+        self.note_restored(&apps, "retry");
+    }
+
+    /// The same for an earlier resume.
+    fn retry_media(&mut self) {
+        let apps = self.pauser.retry();
+        self.note_resumed(&apps, "retry");
+    }
+
+    /// The runtime exits: restore, with a last try for what an earlier
+    /// restore left and for media that reports its pause late. The volumes
+    /// go first: a media app that hangs holds up the rest.
+    fn finish(&mut self) {
+        let paused = self.pauser.is_paused();
+        self.retry_volume();
+        self.restore_all("shutdown");
+        if !paused {
+            self.retry_media();
+        }
+        let apps = self.pauser.settle(SETTLE_AT_EXIT);
+        self.note_resumed(&apps, "shutdown");
+        self.publish();
+    }
+
+    /// Other apps are to be ducked or paused now.
+    fn wanted(&self, s: &Status) -> bool {
+        s.armed && s.activity == Activity::Speaking && s.mode != AudioMode::Off
+    }
+
+    /// Plan the next retry: only while nothing is read or engaged (media
+    /// must not start over a message) and while something is owed.
+    fn plan_retry(&mut self) {
+        let owed = !self.ducker.pending().is_empty() || self.pauser.has_pending();
+        if !owed || self.engaged() || self.wanted(&self.snapshot()) {
+            self.retry_at = None;
+        } else if self.retry_at.is_none() {
+            self.retry_at = RETRY_AFTER
+                .get(self.retries)
+                .map(|after| Instant::now() + *after);
+        }
+    }
+
+    /// How long to wait for a command before `tick` has work; `None`: until
+    /// one comes.
+    fn next_tick(&self) -> Option<Duration> {
+        let grace = self.idle_since.map(|since| {
+            self.grace_for(self.snapshot().activity)
+                .unwrap_or(self.grace)
+                .saturating_sub(since.elapsed())
+        });
+        let retry = self
+            .retry_at
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        let refresh = self
+            .pauser
+            .is_paused()
+            .then(|| self.pause_refresh.saturating_sub(self.refreshed.elapsed()));
+        let late = self.pauser.awaits_late().then_some(LATE_POLL);
+        [grace, retry, refresh, late].into_iter().flatten().min()
+    }
+
+    /// The work of the timers (the idle grace is `reconcile`'s).
+    fn tick(&mut self) {
+        if self.retry_at.is_some_and(|at| at <= Instant::now()) {
+            self.retry_at = None;
+            self.retries += 1;
+            self.retry_volume();
+            self.retry_media();
+        }
+        if self.pauser.awaits_late() {
+            let apps = self.pauser.pause_late();
+            self.note_paused(&apps, &self.engage_reason());
+        }
+        if self.pauser.is_paused() && self.refreshed.elapsed() >= self.pause_refresh {
+            self.pauser.refresh();
+            self.refreshed = Instant::now();
+        }
+    }
+
     /// Bring the platform in line with the status.
     fn reconcile(&mut self) {
         let s = self.snapshot();
-        let want = s.armed && s.activity == Activity::Speaking && s.mode != AudioMode::Off;
-        if want {
+        if self.wanted(&s) {
             self.idle_since = None;
             let mode = match s.mode {
                 AudioMode::Duck if !self.can_duck => AudioMode::Pause,
@@ -502,32 +633,24 @@ impl Worker {
 
     fn run(mut self, rx: Receiver<Cmd>) {
         loop {
-            let cmd = match self.idle_since {
-                Some(since) => {
-                    let grace = self
-                        .grace_for(self.snapshot().activity)
-                        .unwrap_or(self.grace);
-                    let left = grace.saturating_sub(since.elapsed());
-                    match rx.recv_timeout(left) {
-                        Ok(c) => Some(c),
-                        Err(RecvTimeoutError::Timeout) => None,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            self.restore_all("shutdown");
-                            return;
-                        }
-                    }
-                }
+            self.plan_retry();
+            let cmd = match self.next_tick() {
+                Some(left) => match rx.recv_timeout(left) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return self.finish(),
+                },
                 None => match rx.recv() {
                     Ok(c) => Some(c),
-                    Err(_) => {
-                        self.restore_all("shutdown");
-                        self.publish();
-                        return;
-                    }
+                    Err(_) => return self.finish(),
                 },
             };
+            if cmd.is_some() {
+                self.retries = 0;
+                self.retry_at = None;
+            }
             match cmd {
-                None => {}
+                None => self.tick(),
                 Some(Cmd::Activity(a, why)) => {
                     if why.is_some() {
                         self.reason = why;
@@ -560,8 +683,7 @@ impl Worker {
                     continue;
                 }
                 Some(Cmd::Shutdown(ack)) => {
-                    self.restore_all("shutdown");
-                    self.publish();
+                    self.finish();
                     let _ = ack.send(());
                     return;
                 }

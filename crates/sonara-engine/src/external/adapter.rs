@@ -118,7 +118,8 @@ impl VoiceInfo {
 /// Where the voice list comes from.
 pub enum VoiceSource {
     Fixed(Vec<VoiceInfo>),
-    /// Fetch it; with `empty_on_error`, a failed fetch is an empty list.
+    /// Fetch it; with `empty_on_error`, a server that has no such list (a
+    /// refusal, not one that is down or busy) gives an empty one.
     Fetch {
         request: HttpRequest,
         empty_on_error: bool,
@@ -236,7 +237,7 @@ pub trait Adapter: Send + Sync {
     }
     /// Send mode `message` (#235): the request for one part whose 2xx body
     /// is raw PCM at `requested_rate`, read as it arrives (ElevenLabs'
-    /// `/stream`, OpenAI's `pcm`, Cartesia's raw bytes), so a whole message
+    /// `/stream`, OpenAI's `pcm`, Azure, Cartesia, Deepgram), so a whole message
     /// starts playing at its first audio. `None` (the default): the whole
     /// answer is waited for.
     fn bytes_request(

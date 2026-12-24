@@ -48,10 +48,13 @@ updates:
   # tools (PEP 735, read by Dependabot's pip support since 2025).
   # /clients/python: the Python SDK has no runtime dependencies today
   # (spec R6); this covers its build requirements and any that get added.
+  # /packaging: requirements-publish.txt, the pinned tools that build the
+  # published package.
   - package-ecosystem: pip
     directories:
       - /
       - /clients/python
+      - /packaging
     schedule:
       interval: monthly
     groups:

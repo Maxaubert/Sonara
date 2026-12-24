@@ -27,7 +27,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Writes the summary of a turn (`None` from the rules' point of view on
-/// any failure; the reason is for the log).
+/// any failure; the reason is for the log, but `SKIPPED` is no failure: the
+/// model had nothing to say).
 pub trait Summarizer: Send + Sync {
     fn summarize(&self, text: &str, settings: &SummarySettings) -> Result<String, String>;
 }
@@ -188,6 +189,10 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The reason `parse_output` gives for the SKIP sentinel: no failure, the
+/// model had nothing to say.
+pub const SKIPPED: &str = "summarizer returned the SKIP sentinel";
+
 /// Read the answer: the "SKIP" sentinel (the model's "nothing to say") and
 /// empty output are failures.
 pub fn parse_output(out: &str) -> Result<String, String> {
@@ -196,7 +201,7 @@ pub fn parse_output(out: &str) -> Result<String, String> {
         .trim_matches(|c: char| c == '.' || c == '!' || c == ' ')
         .eq_ignore_ascii_case("skip")
     {
-        return Err("summarizer returned the SKIP sentinel".into());
+        return Err(SKIPPED.into());
     }
     if out.is_empty() {
         return Err("summarizer returned empty output".into());
@@ -434,7 +439,7 @@ mod tests {
     #[test]
     fn output_sentinel_and_empty_are_failures() {
         assert_eq!(parse_output("  A recap. \n").unwrap(), "A recap.");
-        assert!(parse_output("SKIP").is_err());
+        assert_eq!(parse_output("SKIP"), Err(SKIPPED.into()));
         assert!(parse_output("skip.").is_err());
         assert!(parse_output(" \n").is_err());
     }

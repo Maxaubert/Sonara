@@ -141,6 +141,7 @@ The bindings themselves are in `keymap.json`. See [hotkeys.md](hotkeys.md).
 | `mute_level` | 0 to 2 | 0 | Speech |
 | `verbosity` | `everything`, `read_code`, `skip_code` | `skip_code` | Speech |
 | `read_mode` | `immediate`, `queue`, `done`, `final` | `done` | Summary |
+| `read_mode_before_final` | `immediate`, `queue`, `done` | `done` | Kept by Sonara: the Reading choice that comes back when Result only is turned off |
 | `flush_scope` | `session`, `all` | `session` | Hotkeys |
 | `question_step` | `on`, `off` | `off` | Speech |
 | `minqueue` | 0 to 10 | 5 | Summary |

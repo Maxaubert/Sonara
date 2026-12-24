@@ -87,13 +87,17 @@ impl Client {
         c
     }
 
-    fn request(&mut self, msg: Value) -> Value {
+    fn send(&mut self, msg: &Value) -> Value {
         self.w
             .write_all(format!("{msg}\n").as_bytes())
             .expect("send");
         let mut line = String::new();
         self.r.read_line(&mut line).expect("reply");
-        let v: Value = serde_json::from_str(&line).expect("json reply");
+        serde_json::from_str(&line).expect("json reply")
+    }
+
+    fn request(&mut self, msg: Value) -> Value {
+        let v = self.send(&msg);
         assert_eq!(v["ok"], true, "{msg} -> {v}");
         v
     }
@@ -283,4 +287,26 @@ fn what_a_connection_sends_before_hello_never_reaches_the_log() {
         refusals <= 1,
         "refusals before hello are rate limited:\n{log}"
     );
+}
+
+#[test]
+fn a_refusal_never_writes_request_values_with_debug_log_off() {
+    let rt = start("refused");
+    let mut c = Client::connect(&rt);
+    c.request(json!({"type": "set", "key": "debug_log", "value": false}));
+    for (engine, code) in [
+        (json!({"id": "x", "kind": "SecretValue1"}), "E_UNSUPPORTED"),
+        (
+            json!({"id": "x", "kind": "openai-compatible", "url": "http://127.0.0.1:9/v1",
+                   "key_ref": "SecretValue2"}),
+            "E_BAD_REQUEST",
+        ),
+    ] {
+        let r = c.send(&json!({"type": "engine_add", "engine": engine}));
+        assert_eq!(r["error"]["code"], code, "{r}");
+    }
+    let log = wait_log(&rt, "both refusals", |t| {
+        t.matches("in failed type=engine_add E_").count() == 2
+    });
+    assert!(!log.contains("SecretValue"), "{log}");
 }

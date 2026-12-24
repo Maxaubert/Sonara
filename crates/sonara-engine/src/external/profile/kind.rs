@@ -198,14 +198,14 @@ impl KeyRef {
                 Some(name) if env_name_ok(name) && env_name_allowed(name) => {
                     Ok(Some(KeyRef::Env(name.to_string())))
                 }
-                Some(name) if env_name_ok(name) => Err(format!(
-                    "environment variable '{name}' in key_ref must end in _API_KEY or _SPEECH_KEY, or start with SONARA_"
-                )),
-                Some(name) => Err(format!(
-                    "invalid environment variable name '{name}' in key_ref"
-                )),
+                // The value is never repeated: it may be a key pasted here by
+                // mistake, and refusals are logged.
+                Some(name) if env_name_ok(name) => Err(
+                    "the environment variable in key_ref must end in _API_KEY or _SPEECH_KEY, or start with SONARA_".into()
+                ),
+                Some(_) => Err("invalid environment variable name in key_ref".into()),
                 None => Err(format!(
-                    "unknown key_ref '{s}': use \"none\", \"{OS_KEY_REF}\" or \"env:NAME\""
+                    "unknown key_ref: use \"none\", \"{OS_KEY_REF}\" or \"env:NAME\""
                 )),
             },
         }

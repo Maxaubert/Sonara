@@ -361,6 +361,59 @@ fn minqueue_zero_and_one_read_at_once() {
 }
 
 #[test]
+fn a_subagents_tool_is_announced_and_releases_nothing() {
+    let mut r = rules();
+    r.settings.minqueue = 5;
+    prose(&mut r, "fg", "Looking now. ", 0, false);
+    assert_eq!(spoken(&r.subagent_tool("fg", "Bash", "ls")), ["ls"]);
+    r.settings.verbosity = Verbosity::SkipCode;
+    assert!(spoken(&r.subagent_tool("fg", "Bash", "ls")).is_empty());
+}
+
+#[test]
+fn a_tool_is_late_when_it_started_before_the_last_prompt_decision_or_turn_end() {
+    let mut r = rules();
+    assert!(!r.late_tool("fg", Some(1.0)), "no turn yet");
+    r.turn_start("fg", None, Some(10.0)).unwrap();
+    assert!(r.late_tool("fg", Some(9.0)) && !r.late_tool("fg", Some(11.0)));
+    let mut a = Ask::new(AskKind::Permission, "Run it?");
+    a.t = Some(20.0);
+    r.ask("fg", &a);
+    assert!(r.late_tool("fg", Some(19.0)) && !r.late_tool("fg", Some(21.0)));
+    r.turn_end("fg", None, Some(30.0)).unwrap();
+    assert!(r.late_tool("fg", Some(29.0)) && !r.late_tool("fg", Some(31.0)));
+    // The processes of a tool and of the question right after it start in
+    // any order: a moment later is no sign that it was answered.
+    assert!(r.late_tool("fg", Some(30.2)));
+    // A decision whose hook arrives out of order does not move it back.
+    a.t = Some(25.0);
+    r.ask("fg", &a);
+    assert!(r.late_tool("fg", Some(29.0)));
+    // A prompt right after the turn end (queued): its own tools count.
+    r.turn_start("fg", None, Some(30.2)).unwrap();
+    assert!(r.late_tool("fg", Some(30.1)) && !r.late_tool("fg", Some(30.5)));
+    // A client that sends no time sees no change.
+    assert!(!r.late_tool("fg", None));
+}
+
+#[test]
+fn a_report_sent_as_its_own_block_before_a_short_reply_is_read_once_in_done_and_final() {
+    // Antigravity: Stop is the only source of the turn's text, so the hook
+    // sends the text before the reply and the reply as two whole blocks.
+    let report = "word ".repeat(70).trim().to_string() + ".";
+    for mode in [ReadMode::Done, ReadMode::Final] {
+        let mut r = mode_rules(mode);
+        r.turn_start("fg", None, Some(1.0)).unwrap();
+        assert!(spoken(&prose_t(&mut r, "fg", &report, 0, true, 2.0)).is_empty());
+        assert!(spoken(&prose_t(&mut r, "fg", "Done.", 0, true, 2.0)).is_empty());
+        r.reply("fg", None, "Done.", Some(&report), Some(2.0))
+            .unwrap();
+        let a = r.turn_end("fg", None, Some(2.0)).unwrap();
+        assert_eq!(spoken(&a), [report.as_str(), "Done."], "{mode:?}");
+    }
+}
+
+#[test]
 fn a_tool_announcement_follows_the_held_prose() {
     let mut r = rules();
     r.settings.minqueue = 5;
@@ -3128,4 +3181,569 @@ fn a_question_without_a_tool_use_id_is_never_a_repeat() {
     assert_eq!(spoken(&r.ask("fg", &q)).len(), 1);
     r.answered("fg");
     assert_eq!(spoken(&r.ask("fg", &q)).len(), 1);
+}
+
+// -- read_mode final: later questions and summaries (F10, F84) ---------------
+
+fn final_rules(summaries: bool) -> Rules {
+    let mut r = if summaries { summary_rules() } else { rules() };
+    r.settings.read_mode = ReadMode::Final;
+    r
+}
+
+#[test]
+fn read_mode_final_drops_the_text_before_a_second_question_without_a_lead_in() {
+    let mut r = final_rules(false);
+    r.lead_in("fg", None, "Two ways to go.", None).unwrap();
+    r.ask("fg", &question("Which one?", &["A"]));
+    r.answered("fg");
+    prose(&mut r, "fg", "Checking the code. ", 0, true);
+    r.tool("fg", "Read", "lib.rs");
+    let a = r.ask("fg", &question("And now?", &["B"]));
+    assert_eq!(spoken(&a), ["!And now? Option 1: B."]);
+}
+
+/// Ask, settle, and return the summary jobs and what was spoken.
+fn ask_and_settle(r: &mut Rules, ask: &Ask) -> (Vec<Job>, Vec<String>) {
+    let a = r.ask("fg", ask);
+    let mut out = a.clone();
+    out.extend(r.fire(&settle_of(&a), Some("fg")));
+    (jobs(&out), spoken(&out))
+}
+
+#[test]
+fn read_mode_final_with_summaries_a_question_or_plan_alone_recaps_no_chatter() {
+    for ask in [question("Which?", &[]), Ask::new(AskKind::Plan, "Do it.")] {
+        let mut r = final_rules(true);
+        prose(&mut r, "fg", "Checking the code. ", 0, true);
+        let (jobs, said) = ask_and_settle(&mut r, &ask);
+        assert!(jobs.is_empty(), "{jobs:?}");
+        assert_eq!(said.len(), 1, "{said:?}");
+        // The turn end has nothing left of it to read.
+        let a = end_and_settle(&mut r, "fg", Some("fg"));
+        assert!(spoken(&a).is_empty(), "{a:?}");
+    }
+}
+
+#[test]
+fn read_mode_final_with_summaries_a_question_recaps_only_its_lead_in() {
+    let mut r = final_rules(true);
+    prose(&mut r, "fg", "Checking the code. ", 0, true);
+    r.lead_in("fg", None, "Two ways to go.", None).unwrap();
+    // Every question of the set is its own ask: the later ones keep the
+    // lead-in the first one waits for.
+    let set = question_set(2);
+    let mut out = r.ask("fg", &set[0]);
+    out.extend(r.ask("fg", &set[1]));
+    let settle = timers(&out).pop().unwrap().1;
+    let jobs = jobs(&r.fire(&settle, Some("fg")));
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].text, "Two ways to go.");
+}
+
+#[test]
+fn read_mode_final_with_summaries_a_permission_leaves_the_text_for_the_turn_end() {
+    let mut r = final_rules(true);
+    prose(&mut r, "fg", "Let me run it. ", 0, true);
+    let (sent, said) = ask_and_settle(&mut r, &Ask::new(AskKind::Permission, "Run ls"));
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(said, ["!Run ls"]);
+    // Without a final reply (an older Claude Code) it is still read.
+    let a = end_and_settle(&mut r, "fg", Some("fg"));
+    assert_eq!(spoken(&a), ["Let me run it."]);
+}
+
+#[test]
+fn read_mode_final_with_summaries_a_woken_decision_keeps_the_finished_reply() {
+    // The reply of the turn that ended waits for its settle window when a
+    // woken turn asks: only the text after it is dropped.
+    for ask in [
+        question("Which?", &[]),
+        Ask::new(AskKind::Permission, "Run ls"),
+    ] {
+        let mut r = final_rules(true);
+        r.reply("fg", None, "All done.", None, None).unwrap();
+        r.turn_end("fg", None, None).unwrap();
+        prose(&mut r, "fg", "Looking again. ", 0, true);
+        r.take_new_turn("fg");
+        let (sent, said) = ask_and_settle(&mut r, &ask);
+        let mut heard: Vec<String> = sent.iter().map(|j| j.text.clone()).collect();
+        heard.extend(said);
+        let heard = heard.join(" ");
+        assert!(heard.contains("All done."), "{heard}");
+        assert!(!heard.contains("Looking again."), "{heard}");
+    }
+}
+
+// -- woken replies of prose only (F15, F16, #343) ------------------------------
+
+#[test]
+fn read_mode_final_reads_a_woken_reply_of_prose_only_once() {
+    let mut r = final_rules(false);
+    r.reply("fg", None, "The build is started.", None, None)
+        .unwrap();
+    r.turn_end("fg", None, None).unwrap();
+    let mut said = Vec::new();
+    // "The " alone also occurs in the last reply.
+    for (i, d) in ["The ", "tests ", "passed. All ", "of them. And the rest"]
+        .iter()
+        .enumerate()
+    {
+        said.extend(spoken(&prose(&mut r, "fg", d, i as u32, false)));
+    }
+    // The Stop hook can come before the last delta.
+    r.reply(
+        "fg",
+        None,
+        "The tests passed. All of them. And the rest too.",
+        None,
+        None,
+    )
+    .unwrap();
+    said.extend(spoken(&r.turn_end("fg", None, None).unwrap()));
+    said.extend(spoken(&prose(&mut r, "fg", " too.", 4, true)));
+    assert_eq!(
+        said.join(" "),
+        "The tests passed. All of them. And the rest too."
+    );
+}
+
+#[test]
+fn read_mode_final_with_summaries_reads_a_woken_reply_of_prose_only_once() {
+    let mut r = final_rules(true);
+    r.reply("fg", None, "Started.", None, None).unwrap();
+    r.turn_end("fg", None, None).unwrap();
+    // It comes in the settle window, which passes before the Stop hook.
+    let a = prose(&mut r, "fg", "The tests passed. ", 0, true);
+    let settle = settle_of(&a);
+    let mut said = spoken(&r.fire(&settle, Some("fg")));
+    r.reply("fg", None, "The tests passed.", None, None)
+        .unwrap();
+    said.extend(spoken(&end_and_settle(&mut r, "fg", Some("fg"))));
+    assert_eq!(said, ["Started.", "The tests passed."]);
+}
+
+fn end_with(r: &mut Rules, reply: &str) -> Vec<Action> {
+    r.reply("a", None, reply, None, None).unwrap();
+    r.turn_end("a", None, None).unwrap()
+}
+
+#[test]
+fn a_reply_of_prose_only_woken_after_a_flush_is_read_at_its_turn_end() {
+    // #343: no tool or question says that a new turn began.
+    for mode in [
+        ReadMode::Immediate,
+        ReadMode::Queue,
+        ReadMode::Done,
+        ReadMode::Final,
+    ] {
+        for ended in [false, true] {
+            let mut r = mode_rules(mode);
+            prose(&mut r, "a", "Old reply. ", 0, true);
+            if ended {
+                end_with(&mut r, "Old reply.");
+            }
+            r.flush("a");
+            if !ended {
+                end_with(&mut r, "Old reply.");
+            }
+            // The same turn end again is still the flushed reply.
+            assert!(spoken(&end_with(&mut r, "Old reply.")).is_empty());
+            assert!(spoken(&prose(&mut r, "a", "The task ", 0, false)).is_empty());
+            let a = end_with(&mut r, "The task is done. All good.");
+            assert_eq!(joined(&a), "The task is done. All good.", "{mode:?}");
+            assert!(
+                a.iter().any(|x| format!("{x:?}").starts_with("EndBatch")),
+                "a new latest message: {a:?}"
+            );
+            // Its late blocks are not read again.
+            assert!(spoken(&prose(&mut r, "a", "is done. All good.", 1, true)).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_woken_reply_flushed_while_it_is_read_stays_skipped() {
+    let mut r = mode_rules(ReadMode::Immediate);
+    prose(&mut r, "a", "Old reply. ", 0, true);
+    end_with(&mut r, "Old reply.");
+    assert_eq!(
+        spoken(&prose(&mut r, "a", "The task is done. ", 0, false)),
+        ["The task is done."]
+    );
+    r.flush("a");
+    assert!(spoken(&end_with(&mut r, "The task is done. All good.")).is_empty());
+    // The next one is read.
+    assert_eq!(joined(&end_with(&mut r, "Another one.")), "Another one.");
+}
+
+// -- summaries: failures, code and the spoken form (F34, F85, F86, F87, F133) --
+
+/// Every spoken or stored text, with its markers.
+fn raw_texts(actions: &[Action]) -> Vec<&str> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Speak { text, .. } | Action::Store { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_failed_lead_in_summary_reads_the_lead_in_as_it_is_before_the_question() {
+    let mut r = summary_rules();
+    prose(&mut r, "fg", "Two ways to go. ", 0, true);
+    let (jobs, _) = ask_and_settle(&mut r, &question("Which?", &[]));
+    let a = r.digest_failed(&jobs[0]);
+    assert_eq!(spoken(&a), ["Two ways to go.", "!Which?"]);
+    assert_eq!(earcons(&a), [Earcon::SummaryFailed]);
+}
+
+#[test]
+fn a_failed_or_empty_turn_summary_chimes_and_reads_the_text() {
+    for empty in [false, true] {
+        let mut r = summary_rules();
+        prose(&mut r, "fg", &PAD.repeat(6), 0, true);
+        let job = jobs(&end_and_settle(&mut r, "fg", Some("fg"))).remove(0);
+        let a = if empty {
+            r.digest_done(&job, Some(" ".into()))
+        } else {
+            r.digest_failed(&job)
+        };
+        assert_eq!(earcons(&a), [Earcon::SummaryFailed]);
+        assert_eq!(spoken(&a).len(), 1);
+    }
+    // Nothing failed for a short turn, or when the model had nothing to say.
+    let mut r = summary_rules();
+    prose(&mut r, "bg", "Done. ", 0, true);
+    let a = end_and_settle(&mut r, "bg", Some("fg"));
+    assert_eq!(earcons(&a), [Earcon::TurnDone]);
+}
+
+#[test]
+fn summary_mode_reads_no_code_announcement_at_skip_code() {
+    let text = "Here it is.\n```python\nx = 2\n```\n";
+    let mut r = summary_rules();
+    r.settings.verbosity = Verbosity::SkipCode;
+    // A short turn, focused or not, and one stored while muted.
+    for (focus, mute) in [(Some("fg"), 0), (None, 0), (Some("fg"), 1)] {
+        r.settings.mute_level = mute;
+        prose(&mut r, "fg", text, 0, true);
+        let a = end_and_settle(&mut r, "fg", focus);
+        assert_eq!(raw_texts(&a), [format!("{SPOKEN}Here it is.")]);
+    }
+    r.settings.mute_level = 0;
+    // The raw text of a failed summary; the model still gets the code.
+    prose(&mut r, "fg", &format!("{}{text}", PAD.repeat(6)), 0, true);
+    let job = jobs(&end_and_settle(&mut r, "fg", Some("fg"))).remove(0);
+    assert!(job.text.contains("Python code block"), "{}", job.text);
+    let a = r.digest_failed(&job);
+    assert!(!spoken(&a)[0].contains("code block"), "{a:?}");
+    // Summaries turned off meanwhile.
+    prose(&mut r, "fg", text, 0, true);
+    r.settings.summaries.enabled = false;
+    assert_eq!(
+        spoken(&r.turn_end("fg", None, None).unwrap()),
+        ["Here it is."]
+    );
+    // At read_code it is announced.
+    let mut r = summary_rules();
+    r.settings.verbosity = Verbosity::ReadCode;
+    prose(&mut r, "fg", text, 0, true);
+    let a = end_and_settle(&mut r, "fg", Some("fg"));
+    assert_eq!(spoken(&a), ["Here it is.", "Python code block, 1 line."]);
+}
+
+#[test]
+fn everything_read_in_summary_mode_is_marked_as_spoken_form() {
+    // #372: the text rules must not run a second time in the reader.
+    for whole in [false, true] {
+        let mut r = summary_rules();
+        r.set_whole_messages(whole);
+        let mut all = Vec::new();
+        prose(&mut r, "fg", "Version 1.2.3 is out. ", 0, true);
+        all.extend(end_and_settle(&mut r, "fg", Some("fg")));
+        prose(&mut r, "fg", "Version 1.2.3 is out. ", 0, true);
+        all.extend(end_and_settle(&mut r, "fg", None));
+        for summary in [Some("Fixed `foo_bar`.".to_string()), None] {
+            prose(&mut r, "fg", &PAD.repeat(6), 0, true);
+            let job = jobs(&end_and_settle(&mut r, "fg", Some("fg"))).remove(0);
+            all.extend(r.digest_done(&job, summary));
+        }
+        r.settings.mute_level = 1;
+        prose(&mut r, "fg", "Version 1.2.3 is out. ", 0, true);
+        all.extend(end_and_settle(&mut r, "fg", Some("fg")));
+        let texts = raw_texts(&all);
+        assert_eq!(texts.len(), 5);
+        assert!(texts.iter().all(|t| t.starts_with(SPOKEN)), "{texts:?}");
+    }
+}
+
+#[test]
+fn a_decision_goes_when_the_last_summary_lands_whatever_order_they_finish_in() {
+    let mut r = summary_rules();
+    prose(&mut r, "fg", "First lead-in. ", 0, true);
+    let (one, _) = ask_and_settle(&mut r, &Ask::new(AskKind::Plan, "One."));
+    prose(&mut r, "fg", "Second lead-in. ", 0, true);
+    let (two, _) = ask_and_settle(&mut r, &Ask::new(AskKind::Plan, "Two."));
+    r.digest_done(&two[0], Some("Second.".into()));
+    // It settles while the older summary is still out.
+    let (_, said) = ask_and_settle(&mut r, &Ask::new(AskKind::Plan, "Three."));
+    assert!(said.is_empty(), "{said:?}");
+    let a = r.digest_done(&one[0], Some("First.".into()));
+    assert_eq!(spoken(&a), ["First.", "!Plan ready. Three."]);
+}
+
+// -- sparse indices, tool releases, flushed decisions (F31, F35, F132, F154) --
+
+#[test]
+fn a_sparse_stream_index_costs_no_more_than_the_deltas_held() {
+    let mut r = rules();
+    prose(&mut r, "a", "One. ", 0, false);
+    r.take_notes();
+    prose(&mut r, "a", "Far ahead. ", 4_000_000_000, false);
+    let n = notes_of(&r, "a").concat();
+    assert!(n.contains("3999999999") && n.len() < 1000, "{}", n.len());
+    assert_eq!(
+        spoken(&r.turn_end("a", None, None).unwrap()),
+        ["Far ahead."]
+    );
+    assert!(notes_of(&r, "a").concat().len() < 1000);
+    // A missing one that still comes, and the highest index there is.
+    assert_eq!(spoken(&prose(&mut r, "a", "Late. ", 5, false)), ["Late."]);
+    prose(&mut r, "a", "Last. ", u32::MAX, false);
+    r.turn_end("a", None, None).unwrap();
+}
+
+#[test]
+fn read_mode_queue_is_released_by_a_tool_run_at_every_verbosity() {
+    for v in [Verbosity::SkipCode, Verbosity::ReadCode] {
+        let mut r = mode_rules(ReadMode::Queue);
+        r.settings.verbosity = v;
+        prose(&mut r, "fg", "Looking now. ", 0, false);
+        assert_eq!(spoken(&r.tool("fg", "Bash", "ls")), ["Looking now."]);
+        assert_eq!(
+            spoken(&prose(&mut r, "fg", "Found it. ", 1, false)),
+            ["Found it."]
+        );
+        // Whole messages: what is held before the paragraph ends.
+        let mut r = mode_rules(ReadMode::Immediate);
+        r.settings.verbosity = v;
+        r.set_whole_messages(true);
+        prose(&mut r, "fg", "Looking now. ", 0, false);
+        assert_eq!(spoken(&r.tool("fg", "Bash", "ls")), ["Looking now."]);
+    }
+}
+
+#[test]
+fn a_tool_run_releases_nothing_while_summaries_are_on() {
+    let mut r = summary_rules();
+    r.settings.verbosity = Verbosity::SkipCode;
+    prose(&mut r, "fg", "Looking now. ", 0, false);
+    assert!(spoken(&r.tool("fg", "Bash", "ls")).is_empty());
+}
+
+#[test]
+fn a_flush_speaks_the_waiting_decisions_oldest_first() {
+    let mut r = summary_rules();
+    prose(&mut r, "fg", "Lead-in. ", 0, true);
+    ask_and_settle(&mut r, &Ask::new(AskKind::Plan, "One."));
+    r.ask("fg", &Ask::new(AskKind::Plan, "Two."));
+    assert_eq!(
+        spoken(&r.flush("fg")),
+        ["!Plan ready. One.", "!Plan ready. Two."]
+    );
+}
+
+#[test]
+fn a_lead_in_in_a_flushed_reply_brings_no_piece_of_the_skipped_block() {
+    for mode in [ReadMode::Immediate, ReadMode::Done] {
+        let mut r = mode_rules(mode);
+        prose(&mut r, "fg", "Heard. A long sen", 0, false);
+        r.flush("fg");
+        prose(&mut r, "fg", "tence that goes on", 1, false);
+        let mut said = spoken(&r.lead_in("fg", None, "Two ways to go.", None).unwrap());
+        said.extend(spoken(&r.ask("fg", &question("Which?", &[]))));
+        assert_eq!(said, ["Two ways to go.", "!Which?"], "{mode:?}");
+    }
+}
+
+// -- cancelled summaries (F115) ----------------------------------------------
+
+#[test]
+fn a_cancelled_summary_gives_its_place_to_the_ones_behind_it() {
+    let mut r = summary_rules();
+    prose(&mut r, "a", &PAD.repeat(6), 0, true);
+    prose(&mut r, "b", &PAD.repeat(6), 0, true);
+    prose(&mut r, "c", &PAD.repeat(6), 0, true);
+    let ja = jobs(&end_and_settle(&mut r, "a", None)).remove(0);
+    let jb = jobs(&end_and_settle(&mut r, "b", None)).remove(0);
+    let jc = jobs(&end_and_settle(&mut r, "c", None)).remove(0);
+    assert!(spoken(&r.digest_done(&jb, Some("B.".into()))).is_empty());
+    assert!(r.land_dead().is_empty(), "nothing was cancelled");
+    r.turn_start("a", None, None).unwrap();
+    assert_eq!(spoken(&r.land_dead()), ["B."]);
+    // The late answer changes nothing.
+    assert!(spoken(&r.digest_done(&ja, Some("A.".into()))).is_empty());
+    assert_eq!(spoken(&r.digest_done(&jc, Some("C.".into()))), ["C."]);
+}
+
+#[test]
+fn read_mode_final_a_short_woken_reply_does_not_repeat_the_report_before_it() {
+    let report = "Found it. ".repeat(40);
+    let mut r = final_rules(false);
+    r.reply("fg", None, "Tests are still running.", Some(&report), None)
+        .unwrap();
+    r.turn_end("fg", None, None).unwrap();
+    let mut said = spoken(&prose(&mut r, "fg", "The tests passed.", 0, true));
+    // The hook still finds the old report before it.
+    r.reply("fg", None, "The tests passed.", Some(&report), None)
+        .unwrap();
+    said.extend(spoken(&r.turn_end("fg", None, None).unwrap()));
+    assert_eq!(said, ["The tests passed."]);
+}
+
+#[test]
+fn read_mode_final_with_summaries_reads_the_part_of_a_woken_reply_after_the_settle() {
+    for same_block in [true, false] {
+        let mut r = final_rules(true);
+        r.reply("fg", None, "Started.", None, None).unwrap();
+        r.turn_end("fg", None, None).unwrap();
+        let a = prose(&mut r, "fg", "First sentence. ", 0, !same_block);
+        let mut said = spoken(&r.fire(&settle_of(&a), Some("fg")));
+        prose(&mut r, "fg", "Second sentence. ", same_block as u32, true);
+        r.reply("fg", None, "First sentence. Second sentence.", None, None)
+            .unwrap();
+        said.extend(spoken(&end_and_settle(&mut r, "fg", Some("fg"))));
+        assert_eq!(said, ["Started.", "First sentence.", "Second sentence."]);
+    }
+}
+
+#[test]
+fn read_mode_final_reads_a_woken_reply_once_when_its_pieces_race() {
+    // #286: "All" and "the" also occur in the last reply.
+    for parts in [
+        ["Now ", "all the ", "tests passed. Good. "],
+        ["All ", "the ", "tests passed. Good. "],
+    ] {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut r = final_rules(false);
+            r.reply("fg", None, "All the tests are started.", None, None)
+                .unwrap();
+            r.turn_end("fg", None, None).unwrap();
+            let mut said = Vec::new();
+            for i in order {
+                let a = prose(&mut r, "fg", parts[i], i as u32, i == 2);
+                said.extend(spoken(&a));
+            }
+            let reply = parts.concat();
+            r.reply("fg", None, &reply, None, None).unwrap();
+            said.extend(spoken(&r.turn_end("fg", None, None).unwrap()));
+            assert_eq!(said.join(" "), reply.trim(), "order {order:?}");
+            assert_eq!(said.len(), 2, "{said:?}");
+        }
+    }
+}
+
+#[test]
+fn read_mode_final_reads_the_text_after_code_in_a_woken_reply_cut_at_the_code() {
+    let code = "Run this.\n```sh\nls\n```\n";
+    for v in [Verbosity::SkipCode, Verbosity::ReadCode] {
+        let mut r = final_rules(false);
+        r.settings.verbosity = v;
+        r.reply("fg", None, "Started.", None, None).unwrap();
+        r.turn_end("fg", None, None).unwrap();
+        let mut said = spoken(&prose(&mut r, "fg", code, 0, false));
+        r.reply("fg", None, &format!("{code}\nNow check it."), None, None)
+            .unwrap();
+        said.extend(spoken(&r.turn_end("fg", None, None).unwrap()));
+        said.extend(spoken(&prose(&mut r, "fg", "\nNow check it.", 1, true)));
+        assert_eq!(said[0], "Run this.");
+        assert_eq!(said.last().unwrap(), "Now check it.", "{said:?}");
+        let code_read = usize::from(v == Verbosity::ReadCode);
+        assert_eq!(said.len(), 2 + code_read, "{said:?}");
+    }
+}
+
+#[test]
+fn read_mode_final_reads_a_woken_sentence_cut_by_the_turn_end_as_one() {
+    for (cut, rest) in [
+        ("Passed. And the re", "st too."),
+        ("Passed. And the", " rest too."),
+        ("Passed. And the ", "rest too."),
+    ] {
+        let mut r = final_rules(false);
+        r.reply("fg", None, "Started.", None, None).unwrap();
+        r.turn_end("fg", None, None).unwrap();
+        let mut said = spoken(&prose(&mut r, "fg", cut, 0, false));
+        r.reply("fg", None, "Passed. And the rest too.", None, None)
+            .unwrap();
+        said.extend(spoken(&r.turn_end("fg", None, None).unwrap()));
+        said.extend(spoken(&prose(&mut r, "fg", rest, 1, true)));
+        assert_eq!(said, ["Passed.", "And the rest too."], "{cut:?}");
+    }
+}
+
+#[test]
+fn a_second_woken_reply_found_inside_the_last_one_is_read_in_every_read_mode() {
+    for mode in [ReadMode::Immediate, ReadMode::Done, ReadMode::Final] {
+        let mut r = mode_rules(mode);
+        prose(&mut r, "a", "Old reply. ", 0, true);
+        end_with(&mut r, "Old reply.");
+        r.flush("a");
+        end_with(&mut r, "The task is done. All good.");
+        let mut said = spoken(&prose(&mut r, "a", "All good.", 0, true));
+        said.extend(spoken(&end_with(&mut r, "All good.")));
+        assert_eq!(said, ["All good."], "{mode:?}");
+        if mode != ReadMode::Final {
+            assert!(spoken(&end_with(&mut r, "All good.")).is_empty());
+        }
+        // One that was read as it came is not read again.
+        let mut said = spoken(&prose(&mut r, "a", "A third one.", 0, true));
+        said.extend(spoken(&end_with(&mut r, "A third one.")));
+        assert_eq!(said, ["A third one."], "{mode:?}");
+    }
+}
+
+#[test]
+fn late_text_of_the_old_reply_before_a_flush_hides_no_woken_reply() {
+    let mut r = mode_rules(ReadMode::Immediate);
+    prose(&mut r, "a", "The build is ", 0, true);
+    end_with(&mut r, "The build is done.");
+    prose(&mut r, "a", "done.", 0, true);
+    r.flush("a");
+    let new = "All tests are done and pass.";
+    assert_eq!(joined(&end_with(&mut r, new)), new);
+}
+
+#[test]
+fn a_short_flushed_woken_reply_hides_no_later_one() {
+    let mut r = mode_rules(ReadMode::Immediate);
+    prose(&mut r, "a", "Old reply. ", 0, true);
+    end_with(&mut r, "Old reply.");
+    prose(&mut r, "a", "OK.", 0, true);
+    r.flush("a");
+    assert!(spoken(&end_with(&mut r, "OK.")).is_empty());
+    let new = "The book is ready.";
+    assert_eq!(joined(&end_with(&mut r, new)), new);
+}
+
+#[test]
+fn read_mode_final_a_flushed_reply_lets_no_piece_of_the_next_one_out() {
+    let mut r = final_rules(false);
+    end_with(&mut r, "Started. More later.");
+    prose(&mut r, "a", "The tests run. ", 0, true);
+    r.flush("a");
+    // "Started." is in the last reply, the rest is not.
+    let mut said = spoken(&prose(&mut r, "a", "Started. ", 0, false));
+    said.extend(spoken(&prose(&mut r, "a", "And over. ", 1, true)));
+    assert!(said.is_empty(), "{said:?}");
 }
