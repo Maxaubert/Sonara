@@ -105,6 +105,28 @@ def test_an_async_question_is_heard_although_the_agent_works_on(codex, rt):
     assert read(c, 2) == ["Pick a colour?", "I wait for your answer."]
 
 
+def test_an_approval_is_heard_while_an_async_question_waits(codex, rt):
+    c = listener(rt)
+    codex.hook("UserPromptSubmit", prompt="hi")
+    codex.tool("PreToolUse", "request_user_input_async",
+               {"questions": [{"title": "Pick a colour?", "options": ["Red", "Blue"]}]})
+    codex.tool("ToolNotice", "Bash", {"command": "echo hi"}, "call_2")
+    codex.tool("PermissionRequest", "Bash",
+               {"command": "echo hi", "description": "Do you want to write a file?"}, "call_2")
+    assert read(c, 2) == ["Pick a colour?", "Do you want to write a file?"]
+
+
+@pytest.mark.parametrize("mode", ["done", "final", "immediate"])
+def test_a_message_sent_while_the_agent_works_is_read_at_once(codex, rt, mode):
+    c = listener(rt)
+    assert c.request({"type": "set", "key": "read_mode", "value": mode})["ok"]
+    codex.hook("UserPromptSubmit", prompt="hi")
+    codex.tool("PreToolUse", "send_message_to_user_async", {"message": "I need a key."})
+    assert read(c, 1) == ["I need a key."]
+    codex.hook("Stop", last_assistant_message="Sent.")
+    assert read(c, 1) == ["Sent."]
+
+
 def test_an_approval_is_read_unless_the_automatic_reviewer_decides(codex, rt):
     c = listener(rt)
     codex.hook("UserPromptSubmit", prompt="hi")

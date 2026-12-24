@@ -455,6 +455,38 @@ fn run_args(home: &Home, args: &[&str], stdin: &[u8], extra: &[(&str, &str)]) ->
     )
 }
 
+/// What a hook prints Codex gives to the model, and a decision there would
+/// answer an approval for the user.
+#[test]
+fn codex_host_prints_nothing() {
+    let home = Home::new("codex-stdout");
+    let rx = fake_runtime(&home);
+    for (event, tool) in [
+        ("UserPromptSubmit", ""),
+        ("PreToolUse", "request_user_input"),
+        ("PermissionRequest", "Bash"),
+        ("Stop", ""),
+    ] {
+        let payload = json!({
+            "session_id": "cx-1", "turn_id": "t1", "tool_name": tool,
+            // Gone already: a session Sonara cannot look into still speaks.
+            "transcript_path": home.dir.join("gone.jsonl"),
+            "tool_input": {"command": "ls", "questions": [{"question": "Pick?"}]},
+            "last_assistant_message": "Done."
+        });
+        let (code, stdout) = run_args(
+            &home,
+            &["--host", "codex", event],
+            payload.to_string().as_bytes(),
+            &[("FLARE_TAB_ID", "another-tab")],
+        );
+        assert_eq!((code, stdout.as_str()), (0, ""), "{event}");
+        let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(got.len() > 1, "{event}: {got:?}");
+        assert!(got.iter().all(|m| m.get("host_tab").is_none()), "{got:?}");
+    }
+}
+
 #[test]
 fn agy_host_emits_empty_json_object_and_delivers_stop_reply_from_transcript() {
     let home = Home::new("agy-stop");

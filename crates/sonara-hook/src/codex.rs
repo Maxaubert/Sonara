@@ -90,6 +90,14 @@ pub fn tool_summary(tool: &str, input: &Value) -> String {
 
 /// The approval in words: Codex's reason, else what it wants to run.
 fn approval(tool: &str, input: &Value) -> String {
+    // `mcp__<server>__<tool>`: its input is the call's own arguments, so a
+    // `description` there is no reason.
+    if let Some(mcp) = tool.strip_prefix("mcp__") {
+        return match mcp.split_once("__") {
+            Some((server, name)) => format!("Codex wants to use {name} of {server}."),
+            None => format!("Codex wants to use {mcp}."),
+        };
+    }
     let reason = text(input, "description").trim();
     if !reason.is_empty() {
         return reason.to_string();
@@ -202,7 +210,13 @@ fn map_unlabelled(
         "PreToolUse" if tool == "send_message_to_user_async" => {
             match text(input, "message").trim() {
                 "" => Vec::new(),
-                t => vec![block(channel, t)],
+                // Sent while the agent works on, as it cannot wait.
+                t => {
+                    let mut m = msg("ask", channel);
+                    m.insert("kind".into(), json!("message"));
+                    m.insert("text".into(), json!(t));
+                    vec![Value::Object(m)]
+                }
             }
         }
         "PreToolUse" => {
@@ -236,12 +250,11 @@ fn map_unlabelled(
         }
         "PostToolUse" => vec![Value::Object(msg("answered", channel))],
         "PermissionRequest" if !(session.reviewed_automatically)() => {
-            vec![decision(
-                channel,
-                "permission",
-                &approval(tool, input),
-                APPROVE_HINT,
-            )]
+            let mut ask = decision(channel, "permission", &approval(tool, input), APPROVE_HINT);
+            // Codex asks no approval for a question, so this one is never
+            // the prompt of an async question that still waits.
+            ask["standalone"] = json!(true);
+            vec![ask]
         }
         "Stop" => {
             let mut out = Vec::new();
@@ -390,14 +403,14 @@ mod tests {
     }
 
     #[test]
-    fn a_message_sent_while_working_is_read_as_text() {
+    fn a_message_sent_while_working_is_read_at_once() {
         let p = payload(json!({"tool_name": "send_message_to_user_async",
             "tool_input": {"message": "Half way."}}));
         let got = terminal().map("PreToolUse", &p);
-        assert_eq!(types(&got), ["stream"]);
+        assert_eq!(types(&got), ["ask"]);
         assert_eq!(
-            (&got[0]["delta"], &got[0]["final"]),
-            (&json!("Half way."), &json!(true))
+            (&got[0]["kind"], &got[0]["text"]),
+            (&json!("message"), &json!("Half way."))
         );
     }
 
@@ -411,6 +424,7 @@ mod tests {
         assert_eq!(types(&got), ["ask"]);
         assert_eq!(got[0]["kind"], "permission");
         assert_eq!(got[0]["text"], "Do you want to write a file?");
+        assert_eq!(got[0]["standalone"], true);
         let auto = session(Driver::Terminal, true, None, TurnText::default());
         assert!(auto.map("PermissionRequest", &p).is_empty());
         let p = payload(json!({"tool_name": "Bash", "tool_input": {"command": "echo hi"}}));
@@ -421,6 +435,13 @@ mod tests {
         let p = payload(json!({"tool_name": "apply_patch", "tool_input": {"command": patch}}));
         let got = terminal().map("PermissionRequest", &p);
         assert_eq!(got[0]["text"], "Codex wants to edit a.rs, b.md.");
+        let p = payload(json!({"tool_name": "mcp__tracker__create_issue",
+            "tool_input": {"title": "Bug", "description": "A long issue body."}}));
+        let got = terminal().map("PermissionRequest", &p);
+        assert_eq!(
+            got[0]["text"],
+            "Codex wants to use create_issue of tracker."
+        );
     }
 
     #[test]

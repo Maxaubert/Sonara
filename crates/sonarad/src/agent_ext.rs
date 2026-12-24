@@ -175,7 +175,7 @@ pub fn ask(a: &Agent, m: &Map<String, Value>) -> Handled {
     let kind = opt_str(m, "kind")?.ok_or_else(|| bad("missing 'kind'"))?;
     let kind = AskKind::parse(kind).ok_or_else(|| {
         bad(format!(
-            "unknown ask kind '{kind}' (question, permission or plan)"
+            "unknown ask kind '{kind}' (question, permission, plan or message)"
         ))
     })?;
     let owned = |f: &str| opt_str(m, f).map(|o| o.map(str::to_string));
@@ -192,6 +192,8 @@ pub fn ask(a: &Agent, m: &Map<String, Value>) -> Handled {
     // The same question of the same tool use again is dropped (additive,
     // no protocol minor).
     ask.tool_use_id = owned("tool_use_id")?;
+    // Not the prompt of a waiting question (protocol 1.17).
+    ask.standalone = opt_bool(m, "standalone", false)?;
     ask.t = opt_t(m)?;
     a.ask(ch, &ask).map_err(failure)?;
     ok(Map::new())
@@ -313,17 +315,13 @@ pub fn question_shown(a: &Agent, m: &Map<String, Value>) -> Handled {
                 .rev()
                 .filter(|id| ch.channel(id).and_then(|c| c.host_tab).as_deref() == Some(tab))
                 .collect();
-            tabbed
-                .iter()
-                .find(|id| a.has_question_set(id))
-                .cloned()
-                .or_else(|| {
-                    opt_str(m, "text")
-                        .ok()
-                        .flatten()
-                        .and_then(|t| untabbed(a, t))
-                })
-                .or(tabbed.first().cloned())
+            let newest = tabbed.iter().find(|id| a.has_question_set(id));
+            // An ended session may have left its set open (Antigravity tells
+            // no end): a session that asks the text goes first.
+            opt_str(m, "text")?
+                .filter(|t| !newest.is_some_and(|id| a.asks(id, t)))
+                .and_then(|t| untabbed(a, t))
+                .or_else(|| newest.or(tabbed.first()).cloned())
         }
         _ => return Err(bad("question_shown needs 'channel' or 'host_tab'")),
     };

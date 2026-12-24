@@ -452,6 +452,9 @@ pub struct Ask {
     /// The tool use that asked it (the hook: `AskUserQuestion`'s id): the
     /// same question of the same tool use again in the turn is dropped.
     pub tool_use_id: Option<String>,
+    /// A permission that is not the prompt of the question that waits (#11):
+    /// it is read, and the question goes on waiting.
+    pub standalone: bool,
     /// The sender's start time: a tool that started before it is not its
     /// answer (`Rules::late_tool`).
     pub t: Option<f64>,
@@ -471,6 +474,7 @@ impl Ask {
             lead_in_pending: false,
             lead_in_id: None,
             tool_use_id: None,
+            standalone: false,
             t: None,
         }
     }
@@ -2299,7 +2303,7 @@ impl Rules {
                 (text, "question")
             }
             AskKind::Permission => {
-                if awaiting {
+                if awaiting && !ask.standalone {
                     // The permission prompt the unanswered question also
                     // fires: drop it and consume the mark.
                     self.turn(channel).awaiting = false;
@@ -2317,6 +2321,7 @@ impl Rules {
                 (decision::permission_text(&ask.text), "permission")
             }
             AskKind::Plan => (decision::plan_text(&ask.text), "plan"),
+            AskKind::Message => (ask.text.trim().to_string(), "message"),
         };
         let c = self.turn(channel);
         let lead_in = kind == "question" && std::mem::take(&mut c.lead_in_taken);
@@ -2387,7 +2392,9 @@ impl Rules {
                 ),
                 Some(text),
             );
-        } else if kind == "permission" && self.settings.read_mode == ReadMode::Final {
+        } else if matches!(kind, "permission" | "message")
+            && self.settings.read_mode == ReadMode::Final
+        {
             // Read on its own: the held text waits for the turn end.
             let c = self.turn(channel);
             let held = std::mem::take(&mut c.held_prose);
@@ -3038,7 +3045,9 @@ impl Rules {
                 // waits for the turn end.
                 let keep = c.keep;
                 let alone = self.settings.read_mode == ReadMode::Final
-                    && items.iter().all(|d| d.kind == "permission");
+                    && items
+                        .iter()
+                        .all(|d| matches!(d.kind, "permission" | "message"));
                 if items.is_empty() {
                     self.maybe_summarize(&mut out, channel, false, None, focused);
                 } else {

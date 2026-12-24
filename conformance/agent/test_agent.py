@@ -936,3 +936,16 @@ def test_question_shown_finds_a_session_that_does_not_know_its_tab(rt):
     ok(c, {"type": "channel_open", "channel": "codex-2", "host_tab": "tab-2"})
     r = ok(c, {"type": "question_shown", "host_tab": "tab-1", "text": "Pick 3?"})
     assert (r["moved"], r["channel"], r["question"]) == (True, "codex", 3)
+
+
+def test_a_set_an_ended_session_left_open_does_not_hide_the_one_on_screen(rt):
+    # Antigravity tells no session end, so its set stays open in the tab.
+    c = agent_client(rt)
+    ok(c, {"type": "channel_open", "channel": "ended", "host_tab": "tab-1"})
+    ask_set(c, "ended", 2)
+    ok(c, {"type": "channel_open", "channel": "codex"})
+    for i, text in enumerate(("Which soup?", "Which bowl?")):
+        ok(c, {"type": "ask", "channel": "codex", "kind": "question", "text": text,
+               "options": ["Yes"], "set_index": i, "set_size": 2})
+    r = ok(c, {"type": "question_shown", "host_tab": "tab-1", "text": "Which bowl?"})
+    assert (r["moved"], r["channel"], r["question"]) == (True, "codex", 2)

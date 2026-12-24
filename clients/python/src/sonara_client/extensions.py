@@ -107,7 +107,10 @@ class Agent:
         only question 1 is read and the others wait for ``next_question``.
         ``lead_in_pending=True`` with ``lead_in_id`` (protocol 1.16, runtime
         0.37.0): the question waits up to 2 s for a ``stream`` with ``lead_in``
-        and that id sent after it.
+        and that id sent after it. Protocol 1.17 (runtime 0.40.0): the kind
+        ``message``, words to the user while the agent works on, and
+        ``standalone=True`` on a permission that is not the prompt of the
+        question that waits.
         """
         return self._send("ask", _defined({**extra, "channel": channel, "kind": kind, "text": text,
                                            "options": list(options) if options is not None else None}))

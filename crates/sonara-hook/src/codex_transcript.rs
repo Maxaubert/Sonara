@@ -5,8 +5,9 @@
 //! `{type, payload}`:
 //! - who drives the session: `session_meta` `source` on the first line (`cli`,
 //!   `exec`, `vscode` for the desktop app, or an object for a subagent) and,
-//!   for each turn, `task_started` `turn_trigger` (`user`, `exec`): a `codex
-//!   exec` session resumed in the terminal keeps its `source`;
+//!   for each turn, `task_started` `turn_trigger` (`user` in the terminal,
+//!   `exec`, `composer` in the desktop app): a session resumed in another
+//!   host keeps its `source`;
 //! - who approves (`approvals_reviewer`): `PermissionRequest` also runs when
 //!   the automatic reviewer decides and the user is never asked;
 //! - the text before a question or a tool, and a proposed plan
@@ -55,34 +56,37 @@ fn event<'a>(row: &'a Value, kind: &str) -> Option<&'a Value> {
     (text(row, "type") == "event_msg" && text(p, "type") == kind).then_some(p)
 }
 
-/// Who drives the session: its first line and the newest `turn_trigger`.
-/// A first line without a `source` (another format) counts as the terminal:
-/// Sonara rather speaks than falls silent.
-pub fn driver_from(first_line: &str, tail: &str) -> Driver {
-    let meta: Value = serde_json::from_str(first_line).unwrap_or(Value::Null);
-    let source = meta.get("payload").and_then(|p| p.get("source"));
-    let trigger = || {
-        tail.lines()
-            .rev()
-            .filter(|l| l.contains("\"task_started\""))
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .find_map(|r| {
-                let p = event(&r, "task_started")?;
-                Some(text(p.get("turn_attribution")?, "turn_trigger").to_string())
-            })
-            .unwrap_or_default()
-    };
-    match source {
-        Some(Value::Object(_)) => Driver::Subagent,
-        Some(Value::String(s)) if s == "cli" => match trigger().as_str() {
-            "exec" => Driver::Program,
-            _ => Driver::Terminal,
+/// The `turn_trigger` of a `task_started` line.
+fn trigger_of(line: &str) -> Option<String> {
+    if !line.contains("\"task_started\"") {
+        return None;
+    }
+    let row: Value = serde_json::from_str(line).ok()?;
+    let p = event(&row, "task_started")?;
+    let trigger = text(p.get("turn_attribution")?, "turn_trigger");
+    Some(trigger.to_string()).filter(|s| !s.is_empty())
+}
+
+/// Who drives the session: its first line and the `turn_trigger` of its
+/// newest turn. The turn decides, as a session goes on in another host with
+/// the `source` it was started with. A first line without a `source`
+/// (another format) counts as the terminal: Sonara rather speaks than falls
+/// silent.
+pub fn driver_from(first_line: &str, trigger: Option<&str>) -> Driver {
+    let row: Value = serde_json::from_str(first_line).unwrap_or(Value::Null);
+    let meta = row.get("payload").unwrap_or(&Value::Null);
+    match meta.get("source") {
+        // `thread_spawn` and the like: who started it is in `originator`.
+        Some(Value::Object(_)) => match text(meta, "originator") {
+            "Codex Desktop" | "codex_exec" => Driver::Program,
+            _ => Driver::Subagent,
         },
-        Some(Value::String(s)) if s == "exec" => match trigger().as_str() {
-            "user" => Driver::Terminal,
+        Some(Value::String(source)) => match trigger {
+            Some("user") => Driver::Terminal,
+            Some("exec" | "composer") => Driver::Program,
+            _ if source == "cli" => Driver::Terminal,
             _ => Driver::Program,
         },
-        Some(Value::String(_)) => Driver::Program,
         _ => Driver::Terminal,
     }
 }
@@ -94,8 +98,23 @@ pub fn driver(path: &Path) -> Option<Driver> {
     BufReader::new(file.take(FIRST_LINE_MAX))
         .read_until(b'\n', &mut first)
         .ok()?;
-    let tail = read_tail(path)?;
-    Some(driver_from(&String::from_utf8_lossy(&first), &tail))
+    let first = String::from_utf8_lossy(&first);
+    Some(driver_from(&first, newest(path, trigger_of).as_deref()))
+}
+
+/// What `of` finds in the last line that has it: at the file's end, else
+/// (a turn of over 2 MB) in all of it.
+fn newest(path: &Path, of: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let near = read_tail(path).and_then(|t| t.lines().rev().find_map(&of));
+    near.or_else(|| {
+        let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
+        let (mut last, mut line) = (None, Vec::new());
+        while reader.read_until(b'\n', &mut line).ok()? > 0 {
+            last = of(&String::from_utf8_lossy(&line)).or(last);
+            line.clear();
+        }
+        last
+    })
 }
 
 fn reviewer_of(line: &str) -> Option<String> {
@@ -113,22 +132,9 @@ fn reviewer_of(line: &str) -> Option<String> {
 }
 
 /// Whether the automatic reviewer answers the session's approvals, by the
-/// newest setting in the file: at its end, else (a long turn) in all of it.
-/// Not found: the user is asked.
+/// newest setting in the file. Not found: the user is asked.
 pub fn reviewed_automatically(path: &Path) -> bool {
-    let near = read_tail(path).and_then(|t| t.lines().rev().find_map(reviewer_of));
-    let found = near.or_else(|| {
-        let file = std::fs::File::open(path).ok()?;
-        let mut last = None;
-        let mut reader = BufReader::new(file);
-        let mut line = Vec::new();
-        while reader.read_until(b'\n', &mut line).ok()? > 0 {
-            last = reviewer_of(&String::from_utf8_lossy(&line)).or(last);
-            line.clear();
-        }
-        last
-    });
-    found.is_some_and(|r| r != "user")
+    newest(path, reviewer_of).is_some_and(|r| r != "user")
 }
 
 fn agent_text(item: &Value) -> Option<String> {
@@ -252,33 +258,45 @@ mod tests {
     }
 
     #[test]
-    fn only_a_session_the_user_drives_in_the_terminal_is_a_terminal_session() {
-        let of = |source: Value, trigger: &str| driver_from(&meta(source), &started(trigger));
-        assert_eq!(of(json!("cli"), "user"), Driver::Terminal);
-        assert_eq!(of(json!("exec"), "exec"), Driver::Program);
-        assert_eq!(of(json!("vscode"), "user"), Driver::Program);
-        assert_eq!(
-            of(json!({"subagent": {"thread_spawn": {}}}), "user"),
-            Driver::Subagent
-        );
-        // Before its first turn.
-        assert_eq!(driver_from(&meta(json!("cli")), ""), Driver::Terminal);
-        assert_eq!(driver_from(&meta(json!("exec")), ""), Driver::Program);
+    fn the_newest_turn_tells_who_drives_the_session() {
+        let of = |source: &str, trigger| driver_from(&meta(json!(source)), trigger);
+        // The host it was started in, before its first turn.
+        assert_eq!(of("cli", None), Driver::Terminal);
+        assert_eq!(of("exec", None), Driver::Program);
+        assert_eq!(of("vscode", None), Driver::Program);
+        // Each may go on in another one with the same `source`.
+        for source in ["cli", "exec", "vscode"] {
+            assert_eq!(of(source, Some("user")), Driver::Terminal, "{source}");
+            assert_eq!(of(source, Some("exec")), Driver::Program, "{source}");
+            assert_eq!(of(source, Some("composer")), Driver::Program, "{source}");
+        }
         // Another format.
-        assert_eq!(driver_from("", ""), Driver::Terminal);
+        assert_eq!(driver_from("", None), Driver::Terminal);
     }
 
     #[test]
-    fn a_resumed_session_belongs_to_who_started_its_last_turn() {
-        let tail = |a, b| [started(a), started(b)].join("\n");
-        assert_eq!(
-            driver_from(&meta(json!("exec")), &tail("exec", "user")),
-            Driver::Terminal
-        );
-        assert_eq!(
-            driver_from(&meta(json!("cli")), &tail("user", "exec")),
-            Driver::Program
-        );
+    fn a_subagent_belongs_to_the_host_of_its_session() {
+        let of = |originator: &str| {
+            let source = json!({"subagent": {"thread_spawn": {}}});
+            let row = json!({"type": "session_meta",
+                "payload": {"source": source, "originator": originator}});
+            driver_from(&row.to_string(), Some("user"))
+        };
+        assert_eq!(of("codex-tui"), Driver::Subagent);
+        assert_eq!(of("Codex Desktop"), Driver::Program);
+        assert_eq!(of("codex_exec"), Driver::Program);
+    }
+
+    #[test]
+    fn a_turn_longer_than_the_tail_keeps_its_driver() {
+        let path =
+            std::env::temp_dir().join(format!("sonara-codex-long-{}.jsonl", std::process::id()));
+        let long = said("t1", &"x".repeat(crate::transcript::TAIL as usize + 10));
+        let rows = [meta(json!("exec")), started("exec"), started("user"), long];
+        std::fs::write(&path, rows.join("\n")).unwrap();
+        assert_eq!(driver(&path), Some(Driver::Terminal));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(driver(&path), None);
     }
 
     #[test]

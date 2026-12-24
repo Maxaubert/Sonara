@@ -17,15 +17,19 @@ pub enum AskKind {
     Question,
     Permission,
     Plan,
+    /// Not a decision: words to the user while the agent works on (Codex's
+    /// `send_message_to_user_async`), read at once in every read mode.
+    Message,
 }
 
 impl AskKind {
-    /// The protocol names `question`, `permission` and `plan`.
+    /// The protocol names `question`, `permission`, `plan` and `message`.
     pub fn parse(name: &str) -> Option<AskKind> {
         match name {
             "question" => Some(AskKind::Question),
             "permission" => Some(AskKind::Permission),
             "plan" => Some(AskKind::Plan),
+            "message" => Some(AskKind::Message),
             _ => None,
         }
     }
@@ -36,6 +40,7 @@ impl AskKind {
             AskKind::Question => "question",
             AskKind::Permission => "permission",
             AskKind::Plan => "plan",
+            AskKind::Message => "message",
         }
     }
 }
