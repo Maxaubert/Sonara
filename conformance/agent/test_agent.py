@@ -916,3 +916,23 @@ def test_question_shown_finds_the_session_by_its_terminal_tab(rt):
     assert ok(c, {"type": "question_shown", "host_tab": "tab-0", "text": "Pick 1?"})["moved"] is False
     r = c.request({"type": "question_shown", "text": "Pick 1?"})
     assert r["error"]["code"] == "E_BAD_REQUEST"
+
+def test_question_shown_finds_a_session_that_does_not_know_its_tab(rt):
+    # Codex runs the hooks of all its tabs in one server, so its hook sends no
+    # host_tab: the terminal's question finds the session by its text.
+    c = agent_client(rt)
+    ok(c, {"type": "channel_open", "channel": "claude", "host_tab": "tab-1"})
+    ok(c, {"type": "channel_open", "channel": "codex"})
+    ask_set(c, "codex", 3)
+    assert heard(c, 1)[0][0] == "Question 1 of 3."
+    r = ok(c, {"type": "question_shown", "host_tab": "tab-1", "text": "Pick 2?"})
+    assert (r["moved"], r["channel"], r["question"]) == (True, "codex", 2)
+    assert ok(c, {"type": "question_shown", "host_tab": "tab-1", "text": "Other?"})["moved"] is False
+    # Two sessions ask the same: which one is on screen is not known.
+    ok(c, {"type": "channel_open", "channel": "codex-2"})
+    ask_set(c, "codex-2", 3)
+    assert ok(c, {"type": "question_shown", "host_tab": "tab-1", "text": "Pick 3?"})["moved"] is False
+    # A session that knows another tab is never taken.
+    ok(c, {"type": "channel_open", "channel": "codex-2", "host_tab": "tab-2"})
+    r = ok(c, {"type": "question_shown", "host_tab": "tab-1", "text": "Pick 3?"})
+    assert (r["moved"], r["channel"], r["question"]) == (True, "codex", 3)

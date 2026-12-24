@@ -78,7 +78,7 @@ WORKSPACE_FILES = ("Cargo.toml", "Cargo.lock", ".cargo/", "rust-toolchain.toml",
                    "clippy.toml", ".config/nextest.toml", "tests/fixtures/")
 RUST = ("crates/",) + WORKSPACE_FILES
 DEPS = ("Cargo.toml", "crates/*/Cargo.toml", "Cargo.lock", "deny.toml", "packaging/notices/")
-CONFORMANCE = RUST + ("conformance/", "bin/", "hooks/", "packaging/release_zip.py",
+CONFORMANCE = RUST + ("conformance/", "bin/", "hooks/", "codex/", "packaging/release_zip.py",
                       "packaging/runtime_dlls.py")
 E2E = ("crates/sonarad/assets/settings/", "crates/sonarad/src/settings_page.rs",
        "crates/sonarad/src/config.rs", "tests/e2e/")

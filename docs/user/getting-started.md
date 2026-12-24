@@ -73,6 +73,26 @@ Then restart `agy`. The first hook installs the runtime as described above, or u
 | Remove | Uninstall Sonara as below, then `agy plugin uninstall sonara` |
 | Privacy | Antigravity does not send the reply to plugins, so the hook reads it from the end of the session's transcript ([PRIVACY.md](../../PRIVACY.md#what-sonara-processes)) |
 
+## Codex CLI
+
+Sonara also has a plugin for the Codex CLI (`codex`). It uses the same runtime, settings and hotkeys:
+
+```
+codex plugin marketplace add Maxaubert/Sonara
+codex plugin add sonara@sonara
+```
+
+Then start `codex`. It asks once whether you trust Sonara's hooks, and again after an update that
+changes them: until you say yes, Sonara stays silent there.
+
+| | Codex CLI |
+|---|---|
+| What is read | The reply once the agent is done, a proposed plan, the agent's questions with their options and the text before them, and approvals (not those Codex's automatic reviewer decides) |
+| What stays silent | `codex exec`, the Codex desktop app and helper agents. An approval a helper agent needs is read, because only you can give it |
+| Commands | Ask the agent for them: the plugin adds the skills `sonara-cmd-start`, `sonara-cmd-doctor`, `sonara-cmd-settings` and `sonara-cmd-uninstall` |
+| Remove | Uninstall Sonara as below, then `codex plugin remove sonara@sonara` |
+| Privacy | The hook reads the text before a question, plans and who drives the session from Codex's session file ([PRIVACY.md](../../PRIVACY.md#what-sonara-processes)) |
+
 ## Your first 5 minutes
 
 | When | Do this | You should |

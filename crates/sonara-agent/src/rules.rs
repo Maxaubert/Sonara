@@ -2787,6 +2787,16 @@ impl Rules {
         r.entries.get(r.current).copied().flatten()
     }
 
+    /// Whether `shown` is a question of the channel's set.
+    pub fn asks(&self, channel: &str, shown: &str) -> bool {
+        self.turns.get(channel).is_some_and(|c| {
+            let texts = c.questions.as_ref().map(|q| &q.texts);
+            texts
+                .or(c.read_set.as_ref().map(|r| &r.texts))
+                .is_some_and(|t| match_text(t, shown).is_some())
+        })
+    }
+
     /// Whether `channel` has a question set the screen can show (#323):
     /// a stepping set or one read in order.
     pub fn has_question_set(&self, channel: &str) -> bool {

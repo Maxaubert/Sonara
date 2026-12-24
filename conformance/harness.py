@@ -116,7 +116,7 @@ class Hook:
     test can hold the payload back to deliver it late."""
 
     def __init__(self, exe: Path, home: Path, event: str, env: dict | None = None,
-                 pipes: bool = False):
+                 pipes: bool = False, host: str | None = None):
         e = dict(os.environ)
         e["SONARA_HOME"] = str(home)
         for k in ("SONARA_SUMMARIZER", "SONARA_CAPTURE", "SONARA_HOST_TAB", "FLARE_TAB_ID",
@@ -127,7 +127,7 @@ class Hook:
         e["SONARA_RUNTIME_ARGS"] = "--engine fake --system fake --keys fake"
         e.update(env or {})
         self.proc = subprocess.Popen(
-            [str(exe), event],
+            [str(exe), *(["--host", host] if host else []), event],
             env=e,
             stdin=subprocess.PIPE,
             # Claude Code reads the hook's output through pipes (``pipes``):

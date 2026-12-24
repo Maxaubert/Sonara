@@ -35,6 +35,14 @@ Notes:
 
 Sonara always says the multi-select and the more-than-nine-options notes when they apply. The short hint "Press the option's number to choose, or Escape to cancel." (then, once per session, "Selecting is immediate.") is spoken only when **Detail** is **Everything**.
 
+In the Codex CLI and the Antigravity CLI you answer in their own way, and the hint says how:
+
+| | Codex CLI | Antigravity CLI |
+|---|---|---|
+| Question | Its number, or the arrow keys and `Enter`; `Esc` interrupts the turn. A question the agent asks while it works on shows no form: type your answer and press `Enter` | The arrow keys and `Enter`; `Esc` skips it |
+| Approval | `Y` to approve, `Esc` to say no | Not read |
+| Plan | The arrow keys and `Enter` | Not read |
+
 ## Several questions at once
 
 Claude Code shows a set of questions one at a time. Sonara has two ways to read them, set by **Step through questions** on the Speech page (default **Off**).

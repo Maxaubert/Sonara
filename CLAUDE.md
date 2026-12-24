@@ -1,6 +1,6 @@
 # Sonara
 
-Text-to-speech runtime for Windows and macOS (Apple silicon) with a Claude Code plugin, run by the Rust runtime in `crates/`. Hooks: `hooks/hooks.json` -> `bin/sonara-hook-launch` (Git Bash; macOS `/bin/bash` 3.2, branch on `$OSTYPE`) -> `sonara-hook.exe` -> `sonarad.exe` (no `.exe` on macOS). Commands: `commands/*.md` -> `bin/sonara` -> `sonara.exe` (`crates/sonara-cli`). Docs index: `docs/README.md`.
+Text-to-speech runtime for Windows and macOS (Apple silicon) with a Claude Code plugin, run by the Rust runtime in `crates/`. Hooks: `hooks/hooks.json` -> `bin/sonara-hook-launch` (Git Bash; macOS `/bin/bash` 3.2, branch on `$OSTYPE`) -> `sonara-hook.exe` -> `sonarad.exe` (no `.exe` on macOS). Other hosts: root `hooks.json` (Antigravity, `--host agy`), `codex/hooks.json` (Codex, `--host codex`; how Codex's hooks behave: `crates/sonara-hook/src/codex.rs`). Commands: `commands/*.md` -> `bin/sonara` -> `sonara.exe` (`crates/sonara-cli`). Docs index: `docs/README.md`.
 
 ## Remotes
 - `origin` = the fork `Maxaubert/Sonara` (PRs go here). `upstream` = `nimkimi/sonari`: never push there.

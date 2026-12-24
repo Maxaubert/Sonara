@@ -315,6 +315,37 @@ def test_claude_code_waits_only_for_the_hook_of_a_decision():
     assert n["command"].endswith(" ToolNotice") and n["async"] is True
 
 
+def test_codex_plugin_manifest_and_hooks_are_valid():
+    data = _load(REPO_ROOT / ".codex-plugin" / "plugin.json")
+    assert data["name"] == "sonara"
+    assert data["version"] == _release_version()
+    # Without this entry Codex runs hooks/hooks.json, whose events name no host.
+    assert data["hooks"] == "./codex/hooks.json"
+    hooks = _load(REPO_ROOT / "codex" / "hooks.json")["hooks"]
+    for event, groups in hooks.items():
+        for group in groups:
+            (h,) = group["hooks"]
+            sent = h["command"].rsplit(" ", 1)[1]
+            assert sent == ("ToolNotice" if h.get("async") else event)
+            assert h["command"] == f'"${{PLUGIN_ROOT}}/bin/sonara-hook-launch" --host codex {sent}'
+            # Codex runs hooks with PowerShell on Windows: no other form worked.
+            assert h["commandWindows"] == (
+                f'& "$env:PLUGIN_ROOT/bin/sonara-hook-launch.cmd" --host codex {sent}')
+    assert set(hooks) == {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+                          "PermissionRequest", "Stop", "Interrupt", "SessionEnd"}
+    # Codex waits for a hook that is not async: only the tools that are read.
+    read, notice = hooks["PreToolUse"]
+    for tool in ("request_user_input", "request_user_input_async", "send_message_to_user_async"):
+        assert re.search(read["matcher"], tool), tool
+    assert not re.search(read["matcher"], "Bash")
+    assert notice["matcher"] == "" and notice["hooks"][0]["async"] is True
+    # An async question returns at once: its end is no answer.
+    (answer,) = hooks["PostToolUse"]
+    assert not re.search(answer["matcher"], "request_user_input_async")
+    # Codex allows these two 3 seconds at most.
+    assert all(hooks[e][0]["hooks"][0]["timeout"] <= 3 for e in ("Interrupt", "SessionEnd"))
+
+
 def test_antigravity_plugin_manifest_and_root_hooks_are_valid():
     agy_manifest = REPO_ROOT / ".antigravity-plugin" / "plugin.json"
     data = _load(agy_manifest)

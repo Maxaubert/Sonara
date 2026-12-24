@@ -32,6 +32,7 @@ VERSION_FILES: Tuple[Tuple[str, str], ...] = (
     (".claude-plugin/plugin.json", r'(^  "version": ")([^"]+)(")'),
     (".claude-plugin/marketplace.json", r'(^      "version": ")([^"]+)(")'),
     (".antigravity-plugin/plugin.json", r'(^  "version": ")([^"]+)(")'),
+    (".codex-plugin/plugin.json", r'(^  "version": ")([^"]+)(")'),
     ("clients/ts/package.json", r'(^  "version": ")([^"]+)(")'),
     ("clients/ts/src/version.ts", r'(^export const VERSION = ")([^"]+)(";)'),
     ("clients/player/package.json", r'(^  "version": ")([^"]+)(")'),

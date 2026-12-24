@@ -280,6 +280,20 @@ pub fn tool(a: &Agent, m: &Map<String, Value>) -> Handled {
     stale(applied)
 }
 
+/// The session without a `host_tab` that asks `shown`: its hook cannot tell
+/// the tab (Codex runs the hooks of all its tabs in one server, with that
+/// server's environment). `None` with two of them: which one is on screen is
+/// not known.
+fn untabbed(a: &Agent, shown: &str) -> Option<String> {
+    let ch = a.channels();
+    let mut asking = ch
+        .channel_ids()
+        .into_iter()
+        .filter(|id| ch.channel(id).is_some_and(|c| c.host_tab.is_none()) && a.asks(id, shown));
+    let one = asking.next()?;
+    asking.next().is_none().then_some(one)
+}
+
 /// `question_shown` (#323, protocol 1.12): the terminal shows `text` (a
 /// question of the session's set, as on screen) or, `review: true`, the
 /// review of the answers. Reply: `moved` (false: nothing to move to), and
@@ -302,8 +316,14 @@ pub fn question_shown(a: &Agent, m: &Map<String, Value>) -> Handled {
             tabbed
                 .iter()
                 .find(|id| a.has_question_set(id))
-                .or(tabbed.first())
                 .cloned()
+                .or_else(|| {
+                    opt_str(m, "text")
+                        .ok()
+                        .flatten()
+                        .and_then(|t| untabbed(a, t))
+                })
+                .or(tabbed.first().cloned())
         }
         _ => return Err(bad("question_shown needs 'channel' or 'host_tab'")),
     };

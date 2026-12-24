@@ -5,11 +5,19 @@
 //! v1 `channels` and `agent` messages.
 use crate::agy_transcript::StopText;
 use crate::{
-    basename, host_tab, label, lead_in_stream, msg, open, questions, text, with_label, Lead,
+    basename, host_tab, label, lead_in_stream, msg, open, questions, text, with_label, Hints, Lead,
     DEFAULT_CHANNEL,
 };
 use serde_json::{json, Map, Value};
 use std::path::Path;
+
+/// The keys of the `ask_question` form.
+const FORM: Hints = Hints {
+    select: "Use the arrow keys and Enter to choose, or Escape to skip.",
+    once: None,
+    multi: "You can select more than one.",
+    many: "",
+};
 
 /// Callback extracting visible reply / before_reply from an AGY transcript at `Stop`.
 pub type AgyStop<'a> = &'a dyn Fn(&Path) -> StopText;
@@ -162,7 +170,7 @@ fn map_unlabelled(
                     }
                 }
                 let normalized = normalize_ask_args(args);
-                let mut asks = questions(channel, &normalized);
+                let mut asks = questions(channel, &normalized, &FORM);
                 let id = text(tool_call, "id");
                 if !id.is_empty() {
                     for a in &mut asks {

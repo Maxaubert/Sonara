@@ -1,12 +1,12 @@
 # Sonara privacy policy
 
-_Last updated: 2026-12-24 (what the hooks read from the session's transcript, at every reply and question, and the Antigravity CLI plugin, since 0.38.5; 0.22.0: the hook reads the end of the session's transcript when Claude asks a question; 0.19.0: Gemini as an external speech engine, model lists fetched from the provider; 0.18.0: the Engines section of the settings page; 0.17.0: Cartesia, Deepgram and a program of your own as external
+_Last updated: 2026-12-24 (0.40.0: the Codex CLI plugin; what the hooks read from the session's transcript, at every reply and question, and the Antigravity CLI plugin, since 0.38.5; 0.22.0: the hook reads the end of the session's transcript when Claude asks a question; 0.19.0: Gemini as an external speech engine, model lists fetched from the provider; 0.18.0: the Engines section of the settings page; 0.17.0: Cartesia, Deepgram and a program of your own as external
 speech engines; 0.16.0: ElevenLabs, Azure and Google as external speech engines;
 0.15.0: external speech engines you add, their keys in Windows Credential Manager)_
 
 Sonara is a text-to-speech runtime for Windows and macOS with a plugin for
-[Claude Code](https://claude.ai/code) and the Antigravity CLI (`agy`) that reads the agent's output
-aloud. What this page says about Claude Code and Claude's replies holds for Antigravity too, unless
+[Claude Code](https://claude.ai/code), the Antigravity CLI (`agy`) and the Codex CLI (`codex`) that reads the agent's output
+aloud. What this page says about Claude Code and Claude's replies holds for Antigravity and Codex too, unless
 it says otherwise. This page says exactly what it does with your data, what it keeps on
 your computer and what, if anything, leaves it.
 
@@ -69,6 +69,11 @@ from it:
   `transcript_full.jsonl` next to it.
 - **Antigravity CLI, when the agent asks you a question** (`ask_question`): the text of the message
   that asks it, from the same files. Antigravity's thinking is never read aloud.
+- **Codex CLI, at most events**: the first line of the session file and its end, to see whether the
+  session is one you use in the terminal and whether you or Codex's automatic reviewer answers
+  approvals (for that setting the hook may look through the whole file); when the agent asks you a
+  question, the text before it; at the end of a reply, the text before it and a proposed plan.
+  Codex's thinking is never read aloud.
 
 The hook stores none of this. With the troubleshooting log on, the texts it found appear in
 `hook.log` and `sonarad.log` like other text Sonara reads. In summary mode, or with a cloud voice,
