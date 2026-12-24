@@ -242,6 +242,12 @@ form, to try a branch build in the same version folder (never during someone's s
   folder, oldest out first): `sonarad.log` (#217: `in` messages, `agent` decisions, `read text`,
   `drop` reasons), `hook.log` (each hook's payload and what it sent), `bootstrap.log`. Text is
   logged only while the setting `debug_log` is on (the default).
+- Re-check on a Codex upgrade: `crates/sonara-hook/src/codex_transcript.rs` reads Codex's session
+  file, whose format Codex does not call stable (recorded with 0.180.0). Look at a new file in
+  `~/.codex/sessions/` for `session_meta` `source` and `originator`, `task_started` `turn_trigger`,
+  `approvals_reviewer` and `item_completed` with an `AgentMessage` or a `Plan`. When one is gone,
+  replies, questions and approvals are still read; the text before a question, plans and the
+  silence of `codex exec` and the desktop app depend on them.
 - Re-check on a Claude Code upgrade (#283): the hook reads a question's thinking from the
   transcript only when its message has no text block, because `MessageDisplay` payloads carry no
   thinking (2026-10-07: 972 payloads in `hook.log`, fields `cwd, delta, final, index, message_id,
