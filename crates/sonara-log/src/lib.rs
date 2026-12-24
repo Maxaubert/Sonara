@@ -193,7 +193,13 @@ impl LogDir {
     }
 
     /// Total size of every file in the folder (the lock file is empty).
+    /// Taken under the writers' lock: a listing made while another process
+    /// rotates can hold a renamed segment under both names and count it
+    /// twice. When the lock stays busy the total is a best effort.
     pub fn total(&self) -> u64 {
+        let _threads = IN_PROCESS.lock().unwrap_or_else(|p| p.into_inner());
+        // Closing the file at the end of the scope releases the lock.
+        let _lock = self.lock().ok();
         self.files().iter().map(|f| f.len).sum()
     }
 
