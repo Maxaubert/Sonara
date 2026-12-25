@@ -50,7 +50,8 @@ WAV or PCM), the runtime speaks that sentence with its built-in engine (Kokoro, 
 back to the OS engine) and, once per episode, prepends a short cue:
 `<label> cannot be reached. Reading with the built-in voice.` (`has no key`, `refused the key`,
 `is out of credit`, `is busy`, `has a server problem`, `does not know this voice`,
-`settings do not work`). An episode ends with a success or a change of the profile or key.
+`settings do not work`). The cue is spoken even when the built-in engine cannot read the text itself
+(Kokoro reads English only). An episode ends with a success or a change of the profile or key.
 `state.engine_status` of the engine shows the `reason` and the `fallback`: `waiting` while it will
 try again by itself (the breaker after two transient failures in a row: 30 s, doubling to 300 s,
 with no network wait meanwhile; `quota`: 10 minutes), `unavailable` while the user must change

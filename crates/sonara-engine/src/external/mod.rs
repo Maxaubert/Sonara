@@ -529,6 +529,11 @@ impl External {
     /// Speak `text` with the fallback, the cue first once per episode. The
     /// audio comes as the fallback makes it (a whole message plays from
     /// its first sentence, #235).
+    ///
+    /// A text the fallback refuses (Kokoro reads English only) never takes
+    /// the cue with it. A whole message plays the cue, then fails. Between
+    /// sentences the reader drops a chunk that fails, with its audio, so
+    /// there the cue is all of the chunk and the next one fails.
     fn fallback(&self, text: &str, rate: u32, e: ExtError) -> Result<PcmStream> {
         let Some(fb) = self.fallback.clone() else {
             return Err(e.into_engine_error());
@@ -541,7 +546,12 @@ impl External {
                     .collect::<Result<Vec<_>>>()?,
             );
         }
-        let rest = fb.synthesize(text, &self.fallback_voice, rate)?;
+        let rest: PcmStream = match fb.synthesize(text, &self.fallback_voice, rate) {
+            Ok(s) => s,
+            Err(e) if cue.is_empty() || matches!(e, Error::Cancelled) => return Err(e),
+            Err(e) if self.whole_messages() => Box::new(std::iter::once(Err(e))),
+            Err(_) => Box::new(std::iter::empty()),
+        };
         Ok(Box::new(cue.into_iter().map(Ok).chain(rest)))
     }
 

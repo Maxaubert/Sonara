@@ -2,6 +2,7 @@
 //! transient failures, the blocked state for failures the user must fix,
 //! and the once-per-episode cue. The clock is injected, so tests move time.
 use super::error::ExtError;
+use super::hold;
 use crate::Reason;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -52,9 +53,19 @@ struct State {
     cue_said: bool,
     /// Something failed since the last success (a recovery is told).
     troubled: bool,
-    /// The voice last asked for: a `bad_voice` block of another one is not
-    /// what `view` reports.
+    /// The voice last read with (empty: none yet): a `bad_voice` block of
+    /// another one is not what `view` reports.
     last_voice: String,
+}
+
+impl State {
+    /// A chunk for `voice`. A preview only tries a voice, so it does not
+    /// change which one is in use (nor does `External::test`).
+    fn reads_with(&mut self, voice: &str) {
+        if hold::scope() != hold::Scope::Explicit {
+            self.last_voice = voice.to_string();
+        }
+    }
 }
 
 /// What `status` reports (spec 8.4).
@@ -107,7 +118,7 @@ impl Health {
     pub fn skip(&self, voice: &str) -> Option<(Reason, String)> {
         let now = self.now();
         let mut s = self.lock();
-        s.last_voice = voice.to_string();
+        s.reads_with(voice);
         if let Some(b) = &s.blocked {
             let expired = b.until.is_some_and(|t| now >= t);
             let other_voice = b.voice.as_deref().is_some_and(|v| v != voice);
@@ -128,7 +139,7 @@ impl Health {
     pub fn record_failure(&self, e: &ExtError, voice: &str) {
         let now = self.now();
         let mut s = self.lock();
-        s.last_voice = voice.to_string();
+        s.reads_with(voice);
         s.troubled = true;
         if e.reason.is_transient() {
             s.consecutive += 1;
@@ -191,9 +202,6 @@ impl Health {
 
     fn succeed(&self, voice: Option<&str>) -> bool {
         let mut s = self.lock();
-        if let Some(v) = voice {
-            s.last_voice = v.to_string();
-        }
         let kept = voice.is_some_and(|v| s.blocked.as_ref().is_some_and(|b| b.is_about_other(v)));
         let was = std::mem::replace(&mut s.troubled, kept);
         s.consecutive = 0;
@@ -244,7 +252,7 @@ impl Health {
         if let Some(b) = s
             .blocked
             .as_ref()
-            .filter(|b| !b.is_about_other(&s.last_voice))
+            .filter(|b| s.last_voice.is_empty() || !b.is_about_other(&s.last_voice))
         {
             if b.until.is_none_or(|t| now < t) {
                 return if b.reason == Reason::Quota {

@@ -341,6 +341,47 @@ fn a_broken_answer_reads_the_rest_with_the_fallback() {
     assert_eq!(r.notices.lock().unwrap().len(), 1);
 }
 
+/// What is heard of a text the fallback refuses, before the one error that
+/// says why the rest is not read.
+fn heard_of_a_refused_text(e: &External) -> Vec<i16> {
+    let refused = "The build passed on the first try. All [fail] tests are green.";
+    let (mut got, mut errors) = (Vec::new(), 0);
+    for piece in e.synthesize(refused, "", 200).unwrap() {
+        match piece {
+            Ok(c) => got.extend(c.samples),
+            Err(e) => {
+                assert!(matches!(e, Error::Engine(_)), "{e:?}");
+                errors += 1;
+            }
+        }
+    }
+    assert_eq!(errors, 1);
+    got
+}
+
+/// The built-in voice refuses the text (Kokoro: English only): the cue is
+/// still heard.
+#[test]
+fn the_cue_of_a_failed_message_is_heard_when_the_fallback_refuses_the_text() {
+    let r = rig(elevenlabs(json!({})));
+    r.server.on(STREAM, Route::json(500, ""));
+    let cue = FakeEngine::render(&cue_text(Reason::Server, "ElevenLabs"), "", 200).unwrap();
+    assert_eq!(heard_of_a_refused_text(&r.engine), cue);
+}
+
+#[test]
+fn the_cue_of_a_message_cut_midway_is_heard_when_the_fallback_refuses_the_rest() {
+    let r = rig(elevenlabs(json!({})));
+    let route = Route::raw(
+        "application/octet-stream",
+        vec![(Duration::ZERO, seconds(0.5))],
+    );
+    r.server
+        .on(STREAM, route.header("Content-Length", "10000000"));
+    let cue = FakeEngine::render(&cue_text(Reason::Network, "ElevenLabs"), "", 200).unwrap();
+    assert_eq!(heard_of_a_refused_text(&r.engine)[12_000..], cue[..]);
+}
+
 /// A mute during a streamed message (the hold) ends the provider's answer,
 /// but not the message: the rest is read locally from the sentence the
 /// audio had reached, with no cue and no notice (a mute is no failure).
