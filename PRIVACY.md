@@ -201,7 +201,7 @@ below use `/` there instead of `\`, and the programs have no `.exe`.
 |---|---|
 | `runtime\<version>\` | Sonara's programs (`sonarad.exe`, `sonara-hook.exe`, `sonara.exe`), Microsoft's ONNX Runtime and the Visual C++ runtime DLLs it needs, and the licence notices, from the release zip. On macOS `sonarad`, `sonara-hook`, `sonara` and `libonnxruntime.dylib` (no Visual C++ files), from the release tar.gz. Only the current version is kept |
 | `runtime\.bootstrap.lock` | Present while the runtime is being installed (`.bootstrap.lock.takeover` for a moment while a hook takes over the lock of an install that was killed) |
-| `runtime\.bootstrap.failed` | The time and reason of the last failed install (a download error, a checksum mismatch, on macOS also a code signature that does not verify), so hooks wait a few minutes before trying again |
+| `runtime\.bootstrap.failed` | The time and reason of the last failed install (a download error, a checksum mismatch, a program that is gone right after the install, on macOS also a code signature that does not verify), so hooks wait a few minutes before trying again |
 | `runtime\.staging-*` | The download and the unpacked archive while an install runs (removed when it ends; an empty `.staging-lock-*` for a moment while the lock above is taken) |
 | `runtime\.broken-*` | An install that had lost a program, set aside by the install that replaced it. It stays only while that runtime still ran, and a later install removes it |
 | `models\kokoro\v1.0\` | The Kokoro voice model (`kokoro-v1.0.onnx`, `voices-v1.0.bin`; a download in progress is `*.part`) and `verified.json` (size, time and hash of the checked files) |

@@ -9,6 +9,7 @@ import contextlib
 import json
 import os
 import subprocess
+import threading
 import time
 
 import plugin_harness as ph
@@ -426,6 +427,33 @@ def test_a_hook_repairs_a_runtime_that_lost_sonarad(box, releases, exes):
     box.wait_for(lambda: (box.dest / ph.SONARAD).is_file(), what="the repair")
     box.wait_bootstrap()
     assert r.hits.get(ph.ZIP_NAME) == 1, r.hits
+
+
+def test_a_runtime_that_loses_sonarad_again_is_not_downloaded_at_every_hook(box, releases, exes):
+    # Antivirus takes sonarad away as soon as it is installed or started
+    # (renamed here: Windows does not delete a program that runs).
+    r = serve_good_release(box, releases, exes)
+    done = threading.Event()
+
+    def antivirus():
+        while not done.is_set():
+            with contextlib.suppress(OSError):
+                (box.dest / ph.SONARAD).rename(box.dest / "quarantined")
+            time.sleep(0.005)
+
+    thread = threading.Thread(target=antivirus)
+    thread.start()
+    try:
+        for event in ("SessionStart", "PreToolUse", "PostToolUse"):
+            code, _ = box.launch(event)
+            assert code == 0
+            box.wait_bootstrap()
+    finally:
+        done.set()
+        thread.join()
+    assert (box.dest / "quarantined").is_file()
+    assert r.hits.get(ph.ZIP_NAME) == 1, box.log()
+    assert (box.root / ".bootstrap.failed").is_file()
 
 
 def test_a_hook_uses_the_whole_runtime_when_a_newer_one_lost_sonarad(box, releases, exes, tmp_path):
