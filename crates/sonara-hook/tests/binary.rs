@@ -570,9 +570,24 @@ fn agy_host_emits_empty_json_object_and_delivers_stop_reply_from_transcript() {
     assert_eq!(stdout.trim(), "{}");
     let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let kinds: Vec<&str> = got.iter().map(|m| m["type"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["hello", "stream", "turn_end"]);
-    assert_eq!(got[1]["delta"], "All tests passed.");
-    assert_eq!(got[1]["final"], true);
-    assert_eq!(got[2]["reply"], "All tests passed.");
-    assert_eq!(got[2]["before_reply"], "Running cargo test now.");
+    assert_eq!(kinds, ["hello", "stream", "stream", "turn_end"]);
+    assert_eq!(got[1]["delta"], "Running cargo test now.");
+    assert_eq!(got[2]["delta"], "All tests passed.");
+    assert_eq!(got[2]["final"], true);
+    assert_eq!(got[3]["reply"], "All tests passed.");
+    assert_eq!(got[3]["before_reply"], "Running cargo test now.");
+
+    // A plugin imported from Claude Code runs the hook without --host.
+    let (code, stdout) = run_args(&home, &["Stop"], stop.to_string().as_bytes(), &[]);
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "{}");
+    let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let kinds: Vec<&str> = got.iter().map(|m| m["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["hello", "stream", "stream", "turn_end"]);
+    assert!(got[1..].iter().all(|m| m["channel"] == "agy-conv-1"));
+    // It runs for every tool there: it must not approve one.
+    let cmd =
+        json!({"conversationId": "agy-conv-1", "toolCall": {"name": "run_command", "args": {}}});
+    let (code, stdout) = run_args(&home, &["PreToolUse"], cmd.to_string().as_bytes(), &[]);
+    assert_eq!((code, stdout.as_str()), (0, ""));
 }

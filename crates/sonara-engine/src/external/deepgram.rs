@@ -90,6 +90,17 @@ impl Adapter for Deepgram {
         )
     }
 
+    /// The answer is raw PCM: a message plays as it comes.
+    fn bytes_request(
+        &self,
+        text: &str,
+        voice: &str,
+        wpm: u32,
+        key: Option<&Secret>,
+    ) -> Option<HttpRequest> {
+        Some(self.synth_request(text, voice, wpm, key))
+    }
+
     fn requested_rate(&self) -> Option<u32> {
         Some(self.sample_rate)
     }

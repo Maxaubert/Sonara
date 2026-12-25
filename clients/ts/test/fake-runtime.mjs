@@ -9,7 +9,8 @@
 // always), protocolMajor (in the hello reply), delays (`{type: ms}`: how
 // long a request of that type waits before its reply), subscribeError (a
 // code every subscribe fails with), silentHello (a plain hello is never
-// answered). Opened and closed sockets are appended to <home>/conns.log.
+// answered), waiting (a channel's speak waits in its channel: item_id null),
+// nextChannel (the channel that action answers with). Opened and closed sockets are appended to <home>/conns.log.
 // Requests are appended to <home>/requests.jsonl.
 import { appendFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -56,8 +57,10 @@ function handle(conn, msg) {
       if (opts.helloError) return fail(opts.helloError, "scripted hello failure");
       return reply(helloFields());
     case "speak":
+      if (msg.channel && opts.waiting) return reply({ item_id: null, channel: msg.channel, dropped: 0 });
       return reply({ item_id: nextItem++ });
     case "control":
+      if (msg.action === "next_channel") return reply({ channel: opts.nextChannel ?? null });
       return reply({});
     case "set":
       settings[msg.key] = msg.value;

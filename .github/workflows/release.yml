@@ -1,7 +1,10 @@
 # Auto-release once CI passed on a push to main (#250).
-# - Runs only after ci.yml succeeded for that push (workflow_run), and
-#   builds and tags exactly the commit CI checked (head_sha), so a red main
-#   never ships. workflow_dispatch releases the chosen ref by hand.
+# - Runs after ci.yml for that push (workflow_run) and releases only when
+#   CI's required jobs all succeeded (packaging/gate.py REQUIRED_CHECKS, read
+#   by packaging/release_gate.py), so a red main never ships. A red advisory
+#   job (macos, e2e) is a warning: it does not block a release that main's
+#   bin/runtime-version already asks for. Builds and tags exactly the commit
+#   CI checked (head_sha). workflow_dispatch releases the chosen ref by hand.
 # - Reads the version from Cargo.toml [workspace.package] (#248) with
 #   `python packaging/bump_version.py --check`, which refuses to run if any
 #   version file (plugin manifests, bin/runtime-version, the SDKs) disagrees;
@@ -87,13 +90,14 @@ jobs:
   prepare:
     if: >-
       (github.event_name == 'workflow_dispatch' && !inputs.packages_only) ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
+      (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
+      # The jobs of the ci.yml run.
+      actions: read
     outputs:
       released: ${{ steps.changes.outputs.release }}
       version: ${{ steps.ver.outputs.version }}
@@ -108,16 +112,29 @@ jobs:
           # Full history and tags: the changes are counted since the last
           # release tag, so a multi-commit push is judged as a whole.
           fetch-depth: 0
+      # Not the run's own conclusion: that is red for an advisory job too.
+      - name: CI's required jobs succeeded
+        id: ci
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN/jobs?per_page=100" \
+            --jq '.jobs[] | [.name, .conclusion] | @tsv' > "$RUNNER_TEMP/ci-jobs.tsv"
+          python3 packaging/release_gate.py jobs "$RUNNER_TEMP/ci-jobs.tsv" >> "$GITHUB_OUTPUT"
       - name: Changes
         id: changes
+        if: steps.ci.outputs.pass != 'false'
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then echo "release=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           base=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null) || base=""
           [ -n "$base" ] || base="HEAD~1"
           files=$(git diff --name-only "$base" HEAD) || { echo "::error::cannot list the changed files"; exit 1; }
           code=$(printf '%s\n' "$files" | grep -v -E '\.md$|^docs/|^\.github/' | grep -c . || true)
-          if [ -n "$files" ] && [ "$code" = 0 ]; then
-            echo "Only docs or tooling changed since ${base}: no release."
+          # Nothing at all changed when CI is run again on a released commit.
+          if [ "$code" = 0 ]; then
+            echo "No change since ${base}, or only docs or tooling: no release."
             echo "release=false" >> "$GITHUB_OUTPUT"
           else
             echo "release=true" >> "$GITHUB_OUTPUT"
@@ -399,7 +416,7 @@ jobs:
           python packaging/runtime_dlls.py stage target/release
           python packaging/notices/gen_notices.py --check
           (cd clients/ts && npm ci)
-          python -m pip install build twine
+          python -m pip install -r packaging/requirements-publish.txt
           python packaging/build_packages.py --out dist/packages
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

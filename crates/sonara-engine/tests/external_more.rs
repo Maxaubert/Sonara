@@ -865,3 +865,18 @@ fn a_command_key_is_bound_to_its_program() {
     store.set("cmd", &Secret::new(KEY), &origin).unwrap();
     assert!(e.key_present());
 }
+
+#[test]
+fn a_command_in_message_mode_gets_time_for_its_text() {
+    // 1 s, plus 70 ms for each of the 40 characters: 3.8 s in all.
+    let argv = json!([FAKE_TTS, "--sleep-ms", "1500"]);
+    let mut v = command(argv.clone(), json!({"timeout_ms": 1000}));
+    v["send_mode"] = json!("message");
+    let e = build(v, None, false);
+    let got = e.test(&"word ".repeat(8), "", 200);
+    assert!(got.is_ok(), "{got:?}");
+    // A sentence still has `timeout_ms` alone.
+    let e = build(command(argv, json!({"timeout_ms": 1000})), None, false);
+    let (reason, _) = failure(e.test(&"word ".repeat(8), "", 200));
+    assert_eq!(reason, Reason::Timeout);
+}

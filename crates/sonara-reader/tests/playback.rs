@@ -374,3 +374,74 @@ fn a_held_item_that_is_stopped_never_plays() {
         "a stopped item played"
     );
 }
+
+#[test]
+fn a_chunk_that_lost_its_device_is_played_again_from_the_cache() {
+    let (r, engine) = Rig::new();
+    let id = speak(&r, "One is here.");
+    let n = len("One is here.", 200);
+    assert_eq!(r.calls(1), [play(1, 0, 1, n)]);
+    r.out.start();
+    r.out.lose_device();
+    assert_eq!(r.calls(1), [play(1, 0, 2, n)]);
+    assert_eq!(engine.syntheses(), 1);
+    r.out.start();
+    r.out.finish();
+    let last = format!("item {} Finished", id.0);
+    assert_eq!(
+        r.events_until(&last),
+        ["item 1 Started", "state 1/0", last.as_str()]
+    );
+}
+
+/// The audio a streamed chunk already got is kept: the new play starts
+/// with it and what still comes is appended to that play.
+#[test]
+fn a_streamed_chunk_that_lost_its_device_keeps_its_audio() {
+    let (engine, pieces) = common::engines::StreamEngine::new();
+    let r = Rig::with(std::sync::Arc::new(engine));
+    r.h.set(Key::Engine, Value::Text("stream".into())).unwrap();
+    let id = speak(&r, "One long chunk.");
+    pieces.send(Some(100)).unwrap();
+    r.calls(1);
+    r.out.start();
+    r.out.lose_device();
+    assert_eq!(
+        r.calls(1),
+        [OutputCall::PlayOpen {
+            item: id,
+            chunk: 0,
+            gen: 2,
+            samples: 100
+        }]
+    );
+    pieces.send(Some(50)).unwrap();
+    pieces.send(None).unwrap();
+    assert_eq!(
+        r.calls(2),
+        [
+            OutputCall::Append {
+                gen: 2,
+                samples: 50
+            },
+            OutputCall::Finish { gen: 2 }
+        ]
+    );
+}
+
+/// The audio that came is kept and played; the error is told, else the
+/// rest of the text is missing for no visible reason.
+#[test]
+fn a_streamed_chunk_that_breaks_off_says_why() {
+    let r = Rig::with(std::sync::Arc::new(common::engines::BreaksOffEngine::new(
+        true,
+    )));
+    r.h.set(Key::Engine, Value::Text("breaks-off".into()))
+        .unwrap();
+    speak(&r, "One long chunk.");
+    r.events_until("log synthesis broke off for item 1 chunk 0: the fallback failed too");
+    r.loaded();
+    r.out.start();
+    r.out.finish();
+    r.events_until("item 1 Finished");
+}

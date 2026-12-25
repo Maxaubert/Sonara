@@ -2,6 +2,7 @@
 //! transient failures, the blocked state for failures the user must fix,
 //! and the once-per-episode cue. The clock is injected, so tests move time.
 use super::error::ExtError;
+use super::hold;
 use crate::Reason;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -24,8 +25,17 @@ pub struct Blocked {
     pub message: String,
     /// `quota`: blocked until then.
     pub until: Option<Instant>,
-    /// `bad_voice`: only this voice is blocked.
+    /// The voice that failed: only it is blocked (`bad_voice`, and
+    /// `bad_config`, which may be about the voice: a provider without a
+    /// fetched voice list cannot tell, so another voice may try).
     pub voice: Option<String>,
+}
+
+impl Blocked {
+    /// A `bad_voice` block of another voice than `voice`.
+    fn is_about_other(&self, voice: &str) -> bool {
+        self.reason == Reason::BadVoice && self.voice.as_deref().is_some_and(|v| v != voice)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +53,19 @@ struct State {
     cue_said: bool,
     /// Something failed since the last success (a recovery is told).
     troubled: bool,
+    /// The voice in use: the one picked or last read with (empty: none
+    /// yet). A `bad_voice` block of another one is not what `view` reports.
+    last_voice: String,
+}
+
+impl State {
+    /// A chunk for `voice`. A preview only tries a voice, so it does not
+    /// change which one is in use (nor does `External::test`).
+    fn reads_with(&mut self, voice: &str) {
+        if hold::scope() != hold::Scope::Explicit {
+            self.last_voice = voice.to_string();
+        }
+    }
 }
 
 /// What `status` reports (spec 8.4).
@@ -78,6 +101,7 @@ impl Health {
                 blocked: None,
                 cue_said: false,
                 troubled: false,
+                last_voice: String::new(),
             }),
         }
     }
@@ -90,10 +114,16 @@ impl Health {
         (self.clock)()
     }
 
+    /// The voice that reads from now on.
+    pub fn voice_in_use(&self, voice: &str) {
+        self.lock().last_voice = voice.to_string();
+    }
+
     /// Why a chunk for `voice` must not go to the network now, if so.
     pub fn skip(&self, voice: &str) -> Option<(Reason, String)> {
         let now = self.now();
         let mut s = self.lock();
+        s.reads_with(voice);
         if let Some(b) = &s.blocked {
             let expired = b.until.is_some_and(|t| now >= t);
             let other_voice = b.voice.as_deref().is_some_and(|v| v != voice);
@@ -135,6 +165,16 @@ impl Health {
             }
             return;
         }
+        let about_voice = matches!(e.reason, Reason::BadVoice | Reason::BadConfig);
+        // A refused preview does not hide that the voice in use is blocked.
+        if about_voice
+            && voice != s.last_voice
+            && s.blocked
+                .as_ref()
+                .is_some_and(|b| b.voice.as_ref() == Some(&s.last_voice))
+        {
+            return;
+        }
         // A quota block lasts its own Retry-After when that is longer.
         let quota_wait = e
             .retry_after
@@ -143,7 +183,7 @@ impl Health {
             reason: e.reason,
             message: e.message.clone(),
             until: (e.reason == Reason::Quota).then(|| now + quota_wait),
-            voice: (e.reason == Reason::BadVoice).then(|| voice.to_string()),
+            voice: about_voice.then(|| voice.to_string()),
         });
     }
 
@@ -175,12 +215,7 @@ impl Health {
 
     fn succeed(&self, voice: Option<&str>) -> bool {
         let mut s = self.lock();
-        let kept = voice.is_some_and(|v| {
-            s.blocked
-                .as_ref()
-                .and_then(|b| b.voice.as_deref())
-                .is_some_and(|b| b != v)
-        });
+        let kept = voice.is_some_and(|v| s.blocked.as_ref().is_some_and(|b| b.is_about_other(v)));
         let was = std::mem::replace(&mut s.troubled, kept);
         s.consecutive = 0;
         s.open_until = None;
@@ -222,10 +257,16 @@ impl Health {
         !self.lock().cue_said
     }
 
+    /// The state to report. A `bad_voice` block of a voice that is no
+    /// longer the one asked for is left out: the voice in use works.
     pub fn view(&self) -> View {
         let now = self.now();
         let s = self.lock();
-        if let Some(b) = &s.blocked {
+        if let Some(b) = s
+            .blocked
+            .as_ref()
+            .filter(|b| s.last_voice.is_empty() || !b.is_about_other(&s.last_voice))
+        {
             if b.until.is_none_or(|t| now < t) {
                 return if b.reason == Reason::Quota {
                     View::Waiting {
@@ -458,5 +499,73 @@ mod tests {
         assert!(h.take_cue(), "a new episode after a success");
         h.clear();
         assert!(h.take_cue(), "and after a profile change");
+    }
+
+    #[test]
+    fn a_working_voice_is_not_reported_with_another_voices_block() {
+        let (h, clock) = rig();
+        h.record_failure(&fail(Reason::BadVoice), "nova");
+        assert!(matches!(h.view(), View::Blocked { .. }));
+        assert_eq!(h.skip("v2"), None);
+        h.record_success("v2");
+        assert_eq!(h.view(), View::Healthy);
+        // The bad voice is still not sent, and asking for it shows why.
+        assert_eq!(h.skip("nova").map(|s| s.0), Some(Reason::BadVoice));
+        assert!(matches!(h.view(), View::Blocked { .. }));
+        // The breaker still shows for the other voice.
+        assert_eq!(h.skip("v2"), None);
+        h.record_failure(&fail(Reason::Network), "v2");
+        h.record_failure(&fail(Reason::Network), "v2");
+        assert!(matches!(h.view(), View::Waiting { .. }));
+        clock.advance(BREAKER_FIRST);
+        assert_eq!(h.view(), View::Healthy);
+    }
+
+    #[test]
+    fn a_failure_of_another_voice_keeps_the_block_of_the_voice_in_use() {
+        for (first, second) in [
+            (Reason::BadVoice, Reason::BadVoice),
+            (Reason::BadConfig, Reason::BadVoice),
+            (Reason::BadVoice, Reason::BadConfig),
+        ] {
+            let (h, _) = rig();
+            assert_eq!(h.skip("nova"), None);
+            h.record_failure(&fail(first), "nova");
+            h.record_failure(&fail(second), "v2");
+            assert_eq!(h.blocked().map(|b| b.reason), Some(first));
+            assert!(matches!(h.view(), View::Blocked { .. }));
+        }
+        // A refused key is about every voice.
+        let (h, _) = rig();
+        assert_eq!(h.skip("nova"), None);
+        h.record_failure(&fail(Reason::BadVoice), "nova");
+        h.record_failure(&fail(Reason::Auth), "v2");
+        assert_eq!(h.blocked().map(|b| b.reason), Some(Reason::Auth));
+    }
+
+    #[test]
+    fn a_late_failure_of_the_old_voice_does_not_make_it_the_voice_in_use() {
+        let (h, _) = rig();
+        assert_eq!(h.skip("nova"), None);
+        // Picked while nova's request runs.
+        h.voice_in_use("v2");
+        h.record_failure(&fail(Reason::BadVoice), "nova");
+        assert_eq!(h.view(), View::Healthy);
+    }
+
+    #[test]
+    fn a_settings_failure_with_one_voice_lets_another_voice_try() {
+        let (h, _) = rig();
+        h.record_failure(&fail(Reason::BadConfig), "nova");
+        assert_eq!(h.skip("nova").map(|s| s.0), Some(Reason::BadConfig));
+        assert_eq!(h.skip("v2"), None, "another voice is a probe");
+        assert!(
+            matches!(h.view(), View::Blocked { .. }),
+            "still a problem until something works"
+        );
+        // It works: the settings are fine, for every voice.
+        assert!(h.record_success("v2"), "a recovery");
+        assert_eq!(h.view(), View::Healthy);
+        assert_eq!(h.skip("nova"), None);
     }
 }

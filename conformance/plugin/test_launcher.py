@@ -5,9 +5,11 @@ first when it is missing, without ever blocking or failing a Claude
 session."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
+import threading
 import time
 
 import plugin_harness as ph
@@ -314,6 +316,222 @@ def test_the_wrapper_takes_over_a_stale_lock_only(box, releases, exes):
     assert p.returncode == 0, p.stdout + p.stderr
     assert (box.dest / ph.CLI).is_file()
     assert not lock.exists()
+
+
+@pytest.mark.parametrize("command", ["stop", "uninstall"])
+def test_the_wrapper_stops_and_uninstalls_through_an_older_runtime(box, releases, exes, command):
+    # A plugin update that is not installed yet: the older runtime still
+    # runs, so `stop` and `uninstall` must reach it.
+    r = serve_good_release(box, releases, exes)
+    old = box.install(exes, "0.0.1")
+    assert box.cli(old / ph.CLI, "start").returncode == 0
+    assert box.runtime_info()
+    p = box.wrapper(command)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "topped" in p.stdout and "nothing to" not in p.stdout
+    assert box.runtime_info() is None, "the older runtime exited"
+    assert (box.home / "stopped").is_file()
+    assert r.hits == {}, "nothing downloaded"
+
+
+@pytest.mark.parametrize("command", ["stop", "uninstall"])
+def test_the_wrapper_stops_a_runtime_that_lost_its_command(box, releases, exes, command):
+    # An antivirus removed sonara while sonarad runs on: "nothing to stop"
+    # was wrong. The runtime is repaired, then stopped.
+    serve_good_release(box, releases, exes)
+    old = box.install(exes)
+    assert box.cli(old / ph.CLI, "start").returncode == 0
+    (old / ph.CLI).unlink()
+    p = box.wrapper(command)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "topped" in p.stdout and "nothing to" not in p.stdout
+    assert box.runtime_info() is None, "the runtime exited"
+    assert (box.home / "stopped").is_file()
+
+
+def test_a_stop_that_cannot_repair_the_runtime_says_so_and_keeps_sonara_off(box, exes):
+    box.env["SONARA_RELEASE_BASE_URL"] = ph.closed_port_url()
+    (box.install(exes) / ph.CLI).unlink()
+    p = box.wrapper("stop")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "could not be installed" in p.stderr
+    assert (box.home / "stopped").is_file()
+
+
+@pytest.mark.parametrize("command", ["stop", "uninstall"])
+def test_the_wrapper_keeps_sonara_off_when_nothing_is_installed(box, releases, exes, command):
+    r = serve_good_release(box, releases, exes)
+    p = box.wrapper(command)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert f"nothing to {command}" in p.stdout
+    assert (box.home / "stopped").is_file(), "the next hook installs nothing"
+    assert r.hits == {}
+
+
+@pytest.mark.parametrize("args", [(), (NO_START_ARG,)])
+def test_a_stop_during_the_download_is_kept_by_the_background_bootstrap(box, releases, exes, args):
+    # Without -NoStart (the hooks' background install) a stop made meanwhile
+    # wins. With it (a command the user runs) the install goes on.
+    data = ph.fake_zip(exes)
+    r = releases({ph.ZIP_NAME: data, "SHA256SUMS": ph.sums_for(data)}, hold=True)
+    box.env["SONARA_RELEASE_BASE_URL"] = r.url
+    lock = box.root / ".bootstrap.lock"
+    lock.mkdir(parents=True)
+    env = {k: v for k, v in box.env.items() if k.upper() != "PSMODULEPATH"}
+    lock_arg = "-Lock" if ph.WINDOWS else "--lock"
+    p = subprocess.Popen(bootstrap_argv(lock_arg, str(lock), *args), stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, env=env, **ph.NO_WINDOW)
+    box.wait_for(lambda: r.hits.get("SHA256SUMS"), what="the first download")
+    box.home.mkdir(parents=True, exist_ok=True)
+    (box.home / "stopped").write_bytes(b"")
+    r.open_gate()
+    out, err = p.communicate(timeout=180)
+    assert p.returncode == 0, (out + err).decode(errors="replace")
+    assert (box.home / "stopped").is_file(), "the stop stays"
+    assert box.runtime_info() is None, "nothing was started"
+    assert box.dest.exists() is bool(args)
+    assert not [d for d in box.root.iterdir() if d.name.startswith(".")], "no leftovers"
+
+
+def test_a_runtime_folder_that_lost_a_program_is_installed_again(box, releases, exes):
+    r = serve_good_release(box, releases, exes)
+    box.env.update(NO_START)
+    box.install(exes)
+    for lost in (ph.CLI, ph.SONARAD):
+        (box.dest / lost).unlink()
+        p = run_bootstrap(box)
+        assert p.returncode == 0, p.stdout + p.stderr
+        assert (box.dest / lost).is_file(), lost
+    assert r.hits[ph.ZIP_NAME] == 2
+    p = run_bootstrap(box)
+    assert p.returncode == 0
+    assert r.hits[ph.ZIP_NAME] == 2, "a whole install is kept"
+    assert "is already installed" in box.log()
+
+
+def test_the_wrapper_repairs_a_runtime_that_lost_sonarad(box, releases, exes):
+    serve_good_release(box, releases, exes)
+    box.install(exes)
+    (box.dest / ph.SONARAD).unlink()
+    p = box.wrapper("version")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert (box.dest / ph.SONARAD).is_file()
+
+
+def test_a_hook_repairs_a_runtime_that_lost_sonarad(box, releases, exes):
+    r = serve_good_release(box, releases, exes)
+    box.install(exes)
+    (box.dest / ph.SONARAD).unlink()
+    code, _ = box.launch("SessionStart", {}, NO_START)
+    assert code == 0
+    box.wait_for(lambda: (box.dest / ph.SONARAD).is_file(), what="the repair")
+    box.wait_bootstrap()
+    assert r.hits.get(ph.ZIP_NAME) == 1, r.hits
+
+
+def test_a_runtime_that_loses_sonarad_again_is_not_downloaded_at_every_hook(box, releases, exes):
+    # Antivirus takes sonarad away as soon as it is installed or started
+    # (renamed here: Windows does not delete a program that runs).
+    r = serve_good_release(box, releases, exes)
+    done = threading.Event()
+
+    def antivirus():
+        while not done.is_set():
+            with contextlib.suppress(OSError):
+                (box.dest / ph.SONARAD).rename(box.dest / "quarantined")
+            time.sleep(0.005)
+
+    thread = threading.Thread(target=antivirus)
+    thread.start()
+    try:
+        for event in ("SessionStart", "PreToolUse", "PostToolUse"):
+            code, _ = box.launch(event)
+            assert code == 0
+            box.wait_bootstrap()
+    finally:
+        done.set()
+        thread.join()
+    assert (box.dest / "quarantined").is_file()
+    assert r.hits.get(ph.ZIP_NAME) == 1, box.log()
+    assert (box.root / ".bootstrap.failed").is_file()
+
+
+def test_a_hook_uses_the_whole_runtime_when_a_newer_one_lost_sonarad(box, releases, exes, tmp_path):
+    r = serve_good_release(box, releases, exes)
+    box.install(exes)
+    newer = box.install(exes, "99.0.0")
+    (newer / ph.SONARAD).unlink()
+    # Only the whole one can answer.
+    (newer / ph.HOOK).write_bytes(b"not a program")
+    capture = tmp_path / "capture"
+    code, _ = box.launch("SessionStart", {}, {"SONARA_CAPTURE": str(capture), "SONARA_NO_START": "1"})
+    assert code == 0
+    assert list(capture.glob("*.json")), "the whole runtime got the event"
+    assert r.hits == {}, "nothing downloaded"
+
+
+def test_leftovers_of_a_killed_install_are_removed_by_the_next_one(box, releases, exes):
+    serve_good_release(box, releases, exes)
+    box.env.update(NO_START)
+    old = [box.root / ".staging-killed", box.root / ".broken-killed"]
+    for d in old:
+        d.mkdir(parents=True)
+        (d / "part.zip").write_bytes(b"x")
+        ph.age(d, 90)
+    running = box.root / ".staging-running"
+    running.mkdir()
+    p = run_bootstrap(box)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert [d.name for d in old if d.exists()] == []
+    assert running.is_dir(), "an install that still runs is left alone"
+
+
+@contextlib.contextmanager
+def no_new_folders_in(folder):
+    """``folder`` exists, but nothing can create a folder in it."""
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def icacls(*args):
+        subprocess.run(["icacls", str(folder), *args], check=True, capture_output=True, **ph.NO_WINDOW)
+
+    if ph.WINDOWS:
+        icacls("/deny", "*S-1-1-0:(AD)")
+    else:
+        folder.chmod(0o555)
+    try:
+        yield
+    finally:
+        if ph.WINDOWS:
+            icacls("/remove:d", "*S-1-1-0")
+        else:
+            folder.chmod(0o755)
+
+
+def test_the_wrapper_gives_up_when_it_cannot_take_the_lock(box, releases, exes):
+    r = serve_good_release(box, releases, exes)
+    with no_new_folders_in(box.root):
+        p = box.wrapper("version", timeout=60)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "could not be installed" in p.stderr
+    assert box.root.name in p.stderr, "the message names the folder"
+    assert r.hits == {}
+
+
+def test_the_macos_bootstrap_refuses_a_mac_without_apple_silicon(box, tmp_path):
+    # Runs under any bash: a `sysctl` that answers as an Intel Mac's.
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    (shims / "sysctl").write_bytes(b"#!/bin/sh\nexit 1\n")
+    (shims / "sysctl").chmod(0o755)
+    env = {**box.env, "HOME": str(box.lad), "SONARA_RELEASE_BASE_URL": ph.closed_port_url()}
+    env["PATH"] = os.pathsep.join([str(shims), env["PATH"]])
+    p = subprocess.run([str(ph.find_bash()), ph.posix(ph.BIN / "sonara-bootstrap.sh"), "--version",
+                        ph.VERSION], capture_output=True, text=True, env=env, timeout=60, **ph.NO_WINDOW)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "Apple silicon" in box.log()
+    root = box.lad / "Library" / "Application Support" / "Sonara" / "runtime"
+    assert "Apple silicon" in (root / ".bootstrap.failed").read_text(encoding="utf-8")
+    assert "Downloading" not in p.stdout
 
 
 macos = pytest.mark.skipif(ph.WINDOWS, reason="the macOS bootstrap (bin/sonara-bootstrap.sh)")

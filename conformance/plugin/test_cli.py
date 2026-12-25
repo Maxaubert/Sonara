@@ -3,8 +3,12 @@ uninstall commands, against temporary homes and the fake engine."""
 from __future__ import annotations
 
 import json
+import os
 import re
+import signal
+import subprocess
 import sys
+import time
 import urllib.request
 
 import pytest
@@ -83,6 +87,64 @@ def test_stop_keeps_sonara_off_and_start_brings_it_back(box, cli):
     assert not (box.home / "stopped").exists()
     p = cli("start")
     assert "already running" in p.stdout
+
+
+def test_stop_reports_a_runtime_that_runs_but_does_not_answer(box, cli):
+    # "Sonara was not running" was wrong, and uninstall then removed the
+    # files under a runtime that stayed up.
+    assert cli("start").returncode == 0
+    info = box.runtime_info()
+    path = box.home / "runtime.json"
+    unreachable = int(ph.closed_port_url().rsplit(":", 1)[1])
+    path.write_text(json.dumps({**info, "port": unreachable}), encoding="utf-8")
+    p = cli("stop")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert f"pid {info['pid']}" in p.stderr
+    p = cli("uninstall", "--keep", "none")
+    assert p.returncode == 1
+    assert "nothing was removed" in p.stderr
+    path.write_text(json.dumps(info), encoding="utf-8")
+    p = cli("stop")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert box.runtime_info() is None
+
+
+def test_start_tries_again_when_an_old_runtime_still_held_the_home(box, exes, cli):
+    # A runtime that is ending holds the instance lock a moment after it
+    # stopped answering: the new one exits with code 3 and must be started
+    # again. Here the old one holds the home and cannot be found.
+    assert cli("start").returncode == 0
+    old = box.runtime_info()["pid"]
+    (box.home / "runtime.json").unlink()
+    p = subprocess.Popen([str(exes / ph.CLI), "start"], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, env=box.env, **ph.NO_WINDOW)
+    time.sleep(2)
+    assert p.poll() is None, "it waits for the home"
+    os.kill(old, signal.SIGTERM if ph.WINDOWS else signal.SIGKILL)
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 0, out + err
+    assert "started" in out
+    assert box.runtime_info()["pid"] != old
+
+
+def test_engines_commands_leave_a_stopped_sonara_off(box, cli):
+    box.home.mkdir(parents=True)
+    (box.home / "stopped").write_bytes(b"")
+    p = cli("engines", "list")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "Sonara is stopped; run /sonara:start" in p.stderr
+    # Said before a key is asked for: here there is none to read.
+    p = cli("engines", "key", "some-engine")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "Sonara is stopped; run /sonara:start" in p.stderr
+    argv = json.dumps([sys.executable, "-c", "pass"])
+    p = cli("engines", "add", "say", "--kind", "command", "--option", f"argv={argv}")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "reads it when it starts" in p.stdout
+    stored = json.loads((box.home / "engines.json").read_text(encoding="utf-8"))
+    assert [e["id"] for e in stored["engines"]] == ["say"]
+    assert (box.home / "stopped").is_file()
+    assert box.runtime_info() is None, "nothing was started"
 
 
 def test_uninstall_removes_all_but_the_keep_list_and_stays_off(box, cli, exes):

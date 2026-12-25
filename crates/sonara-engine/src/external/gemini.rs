@@ -244,6 +244,66 @@ impl Gemini {
         url
     }
 
+    /// The failure of a non-2xx reply. `synthesis`: the request named the
+    /// model (a 404 of a list does not mean that the model is unknown).
+    fn refusal(&self, reply: &HttpReply, synthesis: bool) -> ExtError {
+        let s = reply.status;
+        let eb = ErrorBody::parse(&reply.body);
+        let raw = String::from_utf8_lossy(&reply.body);
+        let message = eb.message.clone().unwrap_or_default();
+        let lower = message.to_ascii_lowercase();
+        let refused = (s == 400).then(|| refused_field(&message)).flatten();
+        let key_invalid = raw.contains("API_KEY_INVALID") || lower.contains("api key not valid");
+        let reason = match s {
+            400 | 401 | 403 if key_invalid => Reason::Auth,
+            401 | 403 => Reason::Auth,
+            402 => Reason::Quota,
+            400 if refused.is_none() && unknown_voice(&message) => Reason::BadVoice,
+            429 if daily_or_spend(&raw, &message) => Reason::Quota,
+            429 => Reason::RateLimited,
+            500..=599 => Reason::Server,
+            _ => Reason::BadConfig,
+        };
+        let text = if reason == Reason::BadConfig
+            && refused.is_none()
+            && synthesis
+            && self.model.is_some()
+            && about_model(s, &message)
+        {
+            model_message(&self.label, self.model(), s, &eb.text_or(s))
+        } else {
+            format!(
+                "{} ({s}): {}",
+                headline(reason, &self.label, ""),
+                eb.text_or(s)
+            )
+        };
+        let mut e = ExtError::new(reason, text).with_status(s);
+        if matches!(s, 429 | 503) {
+            let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+            e.retry_after = reply.retry_after.or_else(|| retry_delay(&body));
+            // A per-day limit ends at Google's daily reset, whatever short
+            // retryDelay it carries: no probe every ten minutes all day.
+            if s == 429 && raw.contains("PerDay") {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                e.retry_after = Some(daily_wait(e.retry_after, now));
+            }
+        }
+        // A 400 or 404 of the stream that names it: the model may not
+        // stream (or not exist; the whole-answer request then says so).
+        if refused.is_none()
+            && matches!(s, 400 | 404)
+            && lower.contains(&STREAM.to_ascii_lowercase())
+        {
+            e.refused_param = Some(STREAM);
+        } else {
+            e.refused_param = refused;
+        }
+        e
+    }
+
     fn json(&self, body: &[u8], what: &str) -> Result<Value, ExtError> {
         serde_json::from_slice(body).map_err(|e| {
             ExtError::new(
@@ -425,61 +485,9 @@ impl Adapter for Gemini {
         }
     }
 
-    fn map_error(&self, reply: &HttpReply, _voice: &str, _listed: Option<bool>) -> ExtError {
-        let s = reply.status;
-        let eb = ErrorBody::parse(&reply.body);
-        let raw = String::from_utf8_lossy(&reply.body);
-        let message = eb.message.clone().unwrap_or_default();
-        let lower = message.to_ascii_lowercase();
-        let refused = (s == 400).then(|| refused_field(&message)).flatten();
-        let key_invalid = raw.contains("API_KEY_INVALID") || lower.contains("api key not valid");
-        let reason = match s {
-            400 | 401 | 403 if key_invalid => Reason::Auth,
-            401 | 403 => Reason::Auth,
-            402 => Reason::Quota,
-            400 if refused.is_none() && unknown_voice(&message) => Reason::BadVoice,
-            429 if daily_or_spend(&raw, &message) => Reason::Quota,
-            429 => Reason::RateLimited,
-            500..=599 => Reason::Server,
-            _ => Reason::BadConfig,
-        };
-        let text = if reason == Reason::BadConfig
-            && refused.is_none()
-            && self.model.is_some()
-            && about_model(s, &message)
-        {
-            model_message(&self.label, self.model(), s, &eb.text_or(s))
-        } else {
-            format!(
-                "{} ({s}): {}",
-                headline(reason, &self.label, ""),
-                eb.text_or(s)
-            )
-        };
-        let mut e = ExtError::new(reason, text).with_status(s);
-        if matches!(s, 429 | 503) {
-            let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-            e.retry_after = reply.retry_after.or_else(|| retry_delay(&body));
-            // A per-day limit ends at Google's daily reset, whatever short
-            // retryDelay it carries: no probe every ten minutes all day.
-            if s == 429 && raw.contains("PerDay") {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                e.retry_after = Some(daily_wait(e.retry_after, now));
-            }
-        }
-        // A 400 or 404 of the stream that names it: the model may not
-        // stream (or not exist; the whole-answer request then says so).
-        if refused.is_none()
-            && matches!(s, 400 | 404)
-            && lower.contains(&STREAM.to_ascii_lowercase())
-        {
-            e.refused_param = Some(STREAM);
-        } else {
-            e.refused_param = refused;
-        }
-        e
+    /// A list request has no voice, a synthesis always one.
+    fn map_error(&self, reply: &HttpReply, voice: &str, _listed: Option<bool>) -> ExtError {
+        self.refusal(reply, !voice.is_empty())
     }
 
     /// A field the request carried and the model's error refused: send the
@@ -630,15 +638,14 @@ impl Adapter for Gemini {
                 .and_then(|c| u16::try_from(c).ok())
                 .filter(|c| (400..600).contains(c))
                 .unwrap_or(500);
-            return Err(self.map_error(
+            return Err(self.refusal(
                 &HttpReply {
                     status,
                     content_type: Some("application/json".into()),
                     retry_after: None,
                     body: data.as_bytes().to_vec(),
                 },
-                "",
-                None,
+                true,
             ));
         }
         self.audio_of(&v, label, Some(carry))
@@ -1355,5 +1362,21 @@ mod tests {
         // The same refusal of a whole answer is not adapted.
         let whole = a.synth_request("Hi.", "Voice1", 200, None);
         assert!(!a.adapt(&whole, &e));
+    }
+
+    #[test]
+    fn a_404_of_a_list_does_not_blame_the_model() {
+        let a = adapter(json!({}));
+        let body = rpc_error(404, "NOT_FOUND", "Not Found", json!([]));
+        let list = a.map_error(&reply(404, &body), "", None);
+        assert_eq!(list.reason, Reason::BadConfig);
+        assert!(!list.message.contains("model"), "{}", list.message);
+        let speech = a.map_error(&reply(404, &body), "Voice1", None);
+        assert!(speech.message.contains("'tts-a'"), "{}", speech.message);
+        // An error event of a stream belongs to a synthesis.
+        let event = a
+            .stream_piece(&mut Vec::new(), &body, "Gemini")
+            .unwrap_err();
+        assert!(event.message.contains("'tts-a'"), "{}", event.message);
     }
 }

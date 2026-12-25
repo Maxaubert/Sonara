@@ -51,7 +51,8 @@ impl Verbosity {
 }
 
 /// When a turn's prose is spoken (`read_mode`, #222). Summaries, when on,
-/// own the turn whatever the mode. A decision always speaks the prose
+/// own the turn whatever the mode, except that `Final` also keeps the text
+/// between tools out of them. A decision always speaks the prose
 /// held before it first (context first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadMode {

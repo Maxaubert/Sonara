@@ -504,26 +504,6 @@ EVENTS = {
     "summary_failed": summary_failed,
 }
 
-DESCR = {
-    "choice": ["two-blip rise G5-C#6", "two-blip rise G#5-D6", "two-blip rise F#5-C6, rounder",
-               "softer, lower E5-A5", "brighter B5-E6", "shorter, tight pair"],
-    "permission": ["two-blip rise A5-D#6", "two-blip rise G5-C6, longer", "two-blip rise a fifth",
-                   "three rising blips", "pair played twice", "softer, lower D5-A5"],
-    "turn_done": ["pip F5 then bell E6 (maj 7th)", "pip F#5 then bell F#6 (octave)", "pip E5 then bell D#6",
-                  "softer, lower octave leap", "brighter, bell partial", "shorter ring"],
-    "session_change": ["e-piano arp E4 F#4 B4 D#5", "e-piano arp D4 A4 C#5 E5", "e-piano arp G4 A4 D5 F#5",
-                       "softer, 3 pure notes", "brighter, higher arp", "shorter, quick 3-note run"],
-    "nav": ["tick 1.9k", "tick 1.7k, fuller", "tick 2.1k, tighter", "softer, woody", "brighter 2.8k",
-            "lightest single-partial"],
-    "nav_edge": ["low bonk 240 Hz", "low bonk 262 Hz", "low bonk 225 Hz, deeper", "softer, rounder",
-                 "brighter knock", "shorter"],
-    "error": ["bell pair falling minor 3rd", "e-piano falling major 3rd", "bonk pair falling",
-              "single tone sagging 2 semitones", "three-note descent", "low bonk falling 4th, short"],
-    "summary_failed": ["soft falling 4th", "soft e-piano D4-B3", "one soft tone sinking", "two muted low notes",
-                       "three quiet notes falling", "short soft deflate"],
-}
-
-
 GR = {}
 
 

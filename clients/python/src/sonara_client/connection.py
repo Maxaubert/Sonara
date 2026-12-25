@@ -7,37 +7,54 @@ import socket
 import threading
 from typing import Optional
 
+from .discovery import OWNER_CHECK, port_holder
 from .errors import E_BAD_REQUEST, E_CLOSED, SonaraError
 
 #: Longest line the runtime accepts (bytes, newline included); a longer one
 #: is answered "line too long" and the runtime closes the connection.
 MAX_LINE = 1 << 20
 
-#: Seconds a request that asks the provider may take at least (#22): the
+#: Seconds a request that may ask the provider can take at least (#22): the
 #: runtime answers ``engine_test`` only after one synthesis (up to a
-#: profile's ``timeout_ms``, 60 s for Gemini or a local server), and a
-#: ``refresh`` or draft ``profile`` waits on the provider's lists.
+#: profile's ``timeout_ms``, 60 s for Gemini or a local server), and
+#: ``voices`` and ``engine_models`` may wait on the provider's lists.
 SLOW_TIMEOUT = 90.0
 
 
-def is_slow(type_: str, fields: dict) -> bool:
-    """True for the messages that wait on an external engine's provider."""
-    if type_ == "engine_test":
-        return True
-    if type_ in ("voices", "engine_models"):
-        return bool(fields.get("refresh")) or "profile" in fields
-    return False
+def is_slow(type_: str) -> bool:
+    """True for the messages that may wait on an external engine's provider.
+    The runtime decides whether a list is fetched (it also does without
+    ``refresh``, when its copy is missing or old), so every ``voices`` and
+    ``engine_models`` counts."""
+    return type_ in ("engine_test", "voices", "engine_models")
+
+
+class NotTheRuntime(SonaraError):
+    """The port of ``runtime.json`` is held by another process than the one
+    the file names; nothing was sent to it."""
 
 
 class Connection:
     """Requests and their replies (blocking, one at a time), plus events
     for a subscribed connection."""
 
-    def __init__(self, port: int, timeout: float):
+    def __init__(self, port: int, timeout: float, pid: Optional[int] = None):
+        """Connect to ``port``. With ``pid`` (of ``runtime.json``), the
+        other end must belong to that process (#56): after a crash the file
+        names a free port that any local process may take."""
         try:
             self._sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
         except OSError as e:
             raise SonaraError(E_CLOSED, f"cannot connect to 127.0.0.1:{port}: {e}") from None
+        if pid is not None and OWNER_CHECK:
+            owner = port_holder(pid, port, self._sock.getsockname()[1])
+            if owner != pid:
+                self._sock.close()
+                if owner is None:
+                    # Closed again already, or the table could not be read:
+                    # nobody else is known to hold the port.
+                    raise SonaraError(E_CLOSED, f"cannot tell who holds port {port}")
+                raise NotTheRuntime(E_CLOSED, f"port {port} is not held by the runtime (pid {pid}, holder {owner or 'unknown'})")
         self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._timeout = timeout
         self._buf = b""
@@ -49,10 +66,10 @@ class Connection:
     def request(self, type_: str, fields: Optional[dict] = None, timeout: Optional[float] = None) -> dict:
         """Send ``{type, **fields}``; the ``ok: true`` reply, or SonaraError.
         ``timeout`` bounds this request (default: the connection's, and at
-        least ``SLOW_TIMEOUT`` for a message that waits on a provider)."""
+        least ``SLOW_TIMEOUT`` for a message that may wait on a provider)."""
         msg = dict(fields or {})
         if timeout is None:
-            timeout = max(self._timeout, SLOW_TIMEOUT) if is_slow(type_, msg) else self._timeout
+            timeout = max(self._timeout, SLOW_TIMEOUT) if is_slow(type_) else self._timeout
         with self._lock:
             if self.closed:
                 raise SonaraError(E_CLOSED, "the connection is closed")

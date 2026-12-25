@@ -190,10 +190,17 @@ pub struct External {
     models: Mutex<Option<(Instant, Vec<ModelInfo>)>>,
     models_failed: Mutex<Option<Instant>>,
     /// The last chunk had no voice (none from the reader or the profile):
-    /// the status says "choose a voice" until one comes.
+    /// the status says "choose a voice" until one is picked.
     voice_missing: AtomicBool,
     clock: Clock,
     hold: Option<Arc<Hold>>,
+}
+
+/// Whether a failed fetch of an optional list means that the server has
+/// none (a refusal, a 501, an unreadable answer), so an empty one is right.
+/// A server that is down or busy may have it: the known list stays.
+fn no_list(e: &ExtError) -> bool {
+    !e.reason.is_transient() || e.status == Some(501)
 }
 
 fn backend_for(p: &Profile) -> Backend {
@@ -279,9 +286,21 @@ impl External {
         self.keys.present(&self.profile)
     }
 
-    /// A new key was stored or removed: re-check the `no_key`/`auth` block.
+    /// A new key was stored or removed: re-check the `no_key`/`auth` block,
+    /// and a list the old key could not fetch (or got empty) is due at
+    /// once.
     pub fn key_changed(&self) {
         self.health.clear_key_block();
+        *self.voices_failed.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.models_failed.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.voices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_if(|(_, list)| list.is_empty());
+        self.models
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_if(|(_, list)| list.is_empty());
     }
 
     /// Forget failures and cached audio (a profile change).
@@ -433,8 +452,8 @@ impl External {
 
     /// One provider request, with the one `Retry-After` retry (never for a
     /// quota, which a few seconds do not end) and one retry per refusal the
-    /// adapter adapted to (Deepgram's `speed`; Gemini's `responseFormat`
-    /// and `speechMetadata`), up to `MAX_ADAPTS`.
+    /// adapter adapted to (Deepgram's `speed`; Google's `speakingRate`;
+    /// Gemini's `responseFormat` and `speechMetadata`), up to `MAX_ADAPTS`.
     fn http_request(
         &self,
         adapter: &Arc<dyn Adapter>,
@@ -510,6 +529,11 @@ impl External {
     /// Speak `text` with the fallback, the cue first once per episode. The
     /// audio comes as the fallback makes it (a whole message plays from
     /// its first sentence, #235).
+    ///
+    /// A text the fallback refuses (Kokoro reads English only) never takes
+    /// the cue with it. A whole message plays the cue, then fails. Between
+    /// sentences the reader drops a chunk that fails, with its audio, so
+    /// there the cue is all of the chunk and the next one fails.
     fn fallback(&self, text: &str, rate: u32, e: ExtError) -> Result<PcmStream> {
         let Some(fb) = self.fallback.clone() else {
             return Err(e.into_engine_error());
@@ -522,13 +546,19 @@ impl External {
                     .collect::<Result<Vec<_>>>()?,
             );
         }
-        let rest = fb.synthesize(text, &self.fallback_voice, rate)?;
+        let rest: PcmStream = match fb.synthesize(text, &self.fallback_voice, rate) {
+            Ok(s) => s,
+            Err(e) if cue.is_empty() || matches!(e, Error::Cancelled) => return Err(e),
+            Err(e) if self.whole_messages() => Box::new(std::iter::once(Err(e))),
+            Err(_) => Box::new(std::iter::empty()),
+        };
         Ok(Box::new(cue.into_iter().map(Ok).chain(rest)))
     }
 
     /// One synthesis with no fallback and no cache, for `engine_test`. A
     /// success clears the blocked state and the breaker. A streamed answer
-    /// is collected whole (its first audio within `first_audio_ms`).
+    /// is collected whole (its first audio within `first_audio_ms`), and one
+    /// that is cut after audio came is a failure.
     pub fn test(&self, text: &str, voice: &str, rate: u32) -> Result<TestResult> {
         let gen = self.cancel.generation();
         if let Some(e) = self.model_problem() {
@@ -649,6 +679,14 @@ impl External {
         Ok(Some(out))
     }
 
+    /// The key for a list request, or why it may not be used.
+    fn list_key(&self) -> (Option<Secret>, Option<ExtError>) {
+        match self.keys.resolve(&self.profile) {
+            Ok(k) => (k, None),
+            Err(e) => (None, Some(e)),
+        }
+    }
+
     fn voice_source(&self, key: Option<&Secret>) -> VoiceSource {
         match &self.backend {
             Backend::Http(a) => a.voices(key),
@@ -684,7 +722,8 @@ impl External {
     }
 
     /// Fetch the model list again (#235), with the same rules as the voice
-    /// list: nothing while muted, a failure kept for `VOICES_RETRY`.
+    /// list: nothing while muted, a failure kept for `VOICES_RETRY`, no
+    /// request when the key cannot be used (it is bound to another address).
     pub fn refresh_models(&self) -> Result<Vec<ModelInfo>> {
         if self.held() || !self.profile.takes_model() {
             return Ok(self.models());
@@ -692,15 +731,21 @@ impl External {
         let Backend::Http(adapter) = &self.backend else {
             return Ok(self.models());
         };
-        let key = self.keys.resolve(&self.profile).ok().flatten();
+        let (key, key_error) = self.list_key();
         let Some(source) = adapter.models(key.as_ref()) else {
             return Ok(self.models());
         };
-        let list = match self.fetch_models(adapter, source.request, key.as_ref()) {
+        let fetched = match key_error {
+            Some(e) => Err((e, false)),
+            None => self
+                .fetch_models(adapter, source.request, key.as_ref())
+                .map_err(|e| (e, source.empty_on_error)),
+        };
+        let list = match fetched {
             Ok(Some(v)) => v,
             Ok(None) => return Ok(self.models()),
-            Err(_) if source.empty_on_error => Vec::new(),
-            Err(e) => {
+            Err((e, true)) if no_list(&e) => Vec::new(),
+            Err((e, _)) => {
                 *self.models_failed.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some((self.clock)());
                 return Err(e.into_engine_error());
@@ -788,7 +833,7 @@ impl Engine for External {
         if self.held() {
             return Ok(self.voices());
         }
-        let key = self.keys.resolve(&self.profile).ok().flatten();
+        let (key, key_error) = self.list_key();
         let list = match (&self.backend, self.voice_source(key.as_ref())) {
             (_, VoiceSource::Fixed(v)) => v,
             (
@@ -797,16 +842,24 @@ impl Engine for External {
                     request,
                     empty_on_error,
                 },
-            ) => match self.fetch_voices(adapter, request, key.as_ref()) {
-                Ok(Some(v)) => v,
-                Ok(None) => return Ok(self.voices()),
-                Err(_) if empty_on_error => Vec::new(),
-                Err(e) => {
-                    *self.voices_failed.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Some((self.clock)());
-                    return Err(e.into_engine_error());
+            ) => {
+                let fetched = match key_error {
+                    Some(e) => Err((e, false)),
+                    None => self
+                        .fetch_voices(adapter, request, key.as_ref())
+                        .map_err(|e| (e, empty_on_error)),
+                };
+                match fetched {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return Ok(self.voices()),
+                    Err((e, true)) if no_list(&e) => Vec::new(),
+                    Err((e, _)) => {
+                        *self.voices_failed.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some((self.clock)());
+                        return Err(e.into_engine_error());
+                    }
                 }
-            },
+            }
             (Backend::Command(_), VoiceSource::Fetch { .. }) => Vec::new(),
         };
         let list: Vec<Voice> = list.into_iter().map(|v| self.voice_entry(v)).collect();
@@ -912,7 +965,7 @@ impl Engine for External {
         };
         if let Backend::Http(adapter) = &self.backend {
             if adapter.streams() || self.whole_messages() {
-                match self.begin_stream(gen, epoch, text, &voice, rate, key.as_ref()) {
+                match self.begin_stream((epoch, gen), text, &voice, rate, key.as_ref(), false) {
                     Err(Error::Cancelled) if self.cut_by_hold(epoch) => {
                         return self.quiet(text, rate)
                     }
@@ -954,6 +1007,17 @@ impl Engine for External {
 
     fn begin(&self) {
         *self.begun.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.mark());
+    }
+
+    fn voice_in_use(&self, voice: &str) {
+        let voice = match (voice, &self.profile.voice) {
+            ("", Some(v)) => v.as_str(),
+            _ => voice,
+        };
+        if !voice.is_empty() {
+            self.voice_missing.store(false, Ordering::SeqCst);
+        }
+        self.health.voice_in_use(voice);
     }
 
     fn cancel(&self) {

@@ -76,6 +76,17 @@
         null,
         "Next para."
       ]
+    },
+    {
+      "name": "text_without_a_latin_letter_is_read",
+      "fn": "assemble",
+      "deltas": [
+        "Привет, мир. Всё готово."
+      ],
+      "output": [
+        "Привет, мир.",
+        "Всё готово."
+      ]
     }
   ]
 }

@@ -158,6 +158,27 @@ def test_a_request_while_it_exits_is_busy_not_an_error(start):
     assert statuses <= {200, 409}, statuses  # 409: E_BUSY
 
 
+def test_a_stop_during_the_start_ends_a_standalone_runtime(start, tmp_path):
+    # `sonara stop` finds no runtime while one is still starting: that one
+    # sees the stop itself and leaves before a client can use it.
+    home = tmp_path / "stopped-home"
+    home.mkdir()
+    (home / "stopped").write_bytes(b"")
+    rt = start("--standalone", home=home, wait=False)
+    assert rt.wait_exit() == 0
+    assert not rt.runtime_json.exists()
+    assert (home / "stopped").is_file()
+
+
+def test_a_stopped_home_still_serves_a_runtime_that_is_not_standalone(start, tmp_path):
+    # The stop is the plugin's: an app that starts its own runtime gets it.
+    home = tmp_path / "stopped-home"
+    home.mkdir()
+    (home / "stopped").write_bytes(b"")
+    rt = start(home=home)
+    assert rt.alive()
+
+
 def test_standalone_never_idles_out(start):
     rt = start("--idle-exit", "0.2", "--standalone")
     time.sleep(1.5)

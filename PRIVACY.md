@@ -1,11 +1,13 @@
 # Sonara privacy policy
 
-_Last updated: 2026-10-07 (0.22.0: the hook reads the end of the session's transcript when Claude asks a question; 0.19.0: Gemini as an external speech engine, model lists fetched from the provider; 0.18.0: the Engines section of the settings page; 0.17.0: Cartesia, Deepgram and a program of your own as external
+_Last updated: 2026-12-25 (the troubleshooting log never keeps a tool's command, also not one Sonara reads aloud; what the hooks read from the session's transcript, at every reply and question, and the Antigravity CLI plugin, since 0.38.5; 0.22.0: the hook reads the end of the session's transcript when Claude asks a question; 0.19.0: Gemini as an external speech engine, model lists fetched from the provider; 0.18.0: the Engines section of the settings page; 0.17.0: Cartesia, Deepgram and a program of your own as external
 speech engines; 0.16.0: ElevenLabs, Azure and Google as external speech engines;
 0.15.0: external speech engines you add, their keys in Windows Credential Manager)_
 
-Sonara is a Windows text-to-speech runtime and [Claude Code](https://claude.ai/code) plugin that reads
-Claude Code's output aloud. This page says exactly what it does with your data, what it keeps on
+Sonara is a text-to-speech runtime for Windows and macOS with a plugin for
+[Claude Code](https://claude.ai/code) and the Antigravity CLI (`agy`) that reads the agent's output
+aloud. What this page says about Claude Code and Claude's replies holds for Antigravity too, unless
+it says otherwise. This page says exactly what it does with your data, what it keeps on
 your computer and what, if anything, leaves it.
 
 ## The short version
@@ -20,8 +22,8 @@ your computer and what, if anything, leaves it.
 - Sonara keeps its runtime and a few small files in `%LOCALAPPDATA%\Sonara`, listed below.
   **The troubleshooting log holds session text**: with the setting "Troubleshooting log" on
   (the default for now) it records what Sonara read aloud and what Claude Code's hooks sent it,
-  which includes your prompts' context, Claude's replies, questions and their options, and tool
-  inputs such as commands and file contents. It never leaves your computer, all logs together
+  which includes your prompts' context, Claude's replies, and questions and their options, but not
+  the inputs of other tools, such as commands and file contents. It never leaves your computer, all logs together
   stay under 10 MB (the oldest lines are deleted first), and turning the setting off stops
   recording text. No other file holds session text.
 - With an **external speech engine** you added and selected (opt-in; none by default), the text
@@ -50,13 +52,27 @@ folder and the folders above it (up to, not including, your home folder), checks
 and the `commondir` file it points to (only the paths in them, to find the main repository's
 folder name). It reads nothing else of your project, starts no program and stores nothing.
 
-When Claude asks you a question (`AskUserQuestion`), the hook reads the end (the last 2 MB) of
-that session's own transcript, the file Claude Code names in `transcript_path`. It looks only for
-the message that asks the question: when that message has no text (Claude only thought before
-asking, which Claude Code shows but does not send to plugins), its last thinking block is read
-aloud before the question, like a reply. It reads nothing else from the transcript and stores
-nothing. With the troubleshooting log on, that thinking appears in `hook.log` and `sonarad.log` like
-other text Sonara reads.
+The hook also reads the end (the last 2 MB) of the session's own transcript, a file the agent keeps
+on your computer and names to the hook. It reads it to find these texts, and passes on nothing else
+from it:
+
+- **Claude Code, at the end of every reply** (`Stop`): the text Claude wrote before its final reply,
+  in the last message that used a tool. Sonara reads it aloud when only final replies are read and
+  the final reply is short.
+- **Claude Code, when Claude asks you a question** (`AskUserQuestion`): the text of the message that
+  asks it, or, when that message has no text (Claude only thought before asking, which Claude Code
+  shows but does not send to plugins), its last thinking block. It is read aloud before the
+  question. When the message is not in the file yet, the hook looks again for a moment.
+- **Antigravity CLI, at the end of every reply** (`Stop`, unless you cancelled it): the reply itself,
+  which Antigravity does not send to plugins, and the text before it. The file is
+  `transcript.jsonl`; when that file has the text cut short, the hook also reads the last 2 MB of
+  `transcript_full.jsonl` next to it.
+- **Antigravity CLI, when the agent asks you a question** (`ask_question`): the text of the message
+  that asks it, from the same files. Antigravity's thinking is never read aloud.
+
+The hook stores none of this. With the troubleshooting log on, the texts it found appear in
+`hook.log` and `sonarad.log` like other text Sonara reads. In summary mode, or with a cloud voice,
+they are sent like the rest of the reply (see below).
 
 On a Mac, with Other apps set to Pause or Duck, Sonara asks macOS which app is in Now Playing
 each time it starts and stops speaking: the app's bundle id, the title shown there and whether it
@@ -105,10 +121,10 @@ one sends nothing; it is used only once you select it (*Use* under Engines on th
   gave: under the provider's own terms for a cloud service, or to a program on your own PC for a
   local server (`127.0.0.1`, `localhost`), where it stays on your computer. A `command` engine
   starts the program you named, on your PC, and gives it the sentence (on its standard input or
-  in a temporary file, `%TEMP%\sonara-tts-<n>.txt`, deleted after each sentence; never on its
+  in a temporary file, `%TEMP%\sonara-tts-<pid>-<n>.txt`, deleted after each sentence; never on its
   command line); Sonara sends nothing over the network for it, and what the program does with
   the text is up to that program. Its temporary audio file, if it writes one, is in your
-  `%TEMP%` folder (`sonara-tts-<n>.wav`) and is deleted after each sentence. A voice list
+  `%TEMP%` folder (`sonara-tts-<pid>-<n>.wav`) and is deleted after each sentence. A voice list
   (`voices` with `refresh`, or the voice picker) and a model list (`engine_models`, the model
   picker of the settings page, `sonara engines models`) ask the same address, with your key and
   without any text you read: Sonara names no model or voice of its own, so it asks the provider
@@ -185,8 +201,9 @@ below use `/` there instead of `\`, and the programs have no `.exe`.
 |---|---|
 | `runtime\<version>\` | Sonara's programs (`sonarad.exe`, `sonara-hook.exe`, `sonara.exe`), Microsoft's ONNX Runtime and the Visual C++ runtime DLLs it needs, and the licence notices, from the release zip. On macOS `sonarad`, `sonara-hook`, `sonara` and `libonnxruntime.dylib` (no Visual C++ files), from the release tar.gz. Only the current version is kept |
 | `runtime\.bootstrap.lock` | Present while the runtime is being installed (`.bootstrap.lock.takeover` for a moment while a hook takes over the lock of an install that was killed) |
-| `runtime\.bootstrap.failed` | The time and reason of the last failed install (a download error, a checksum mismatch, on macOS also a code signature that does not verify), so hooks wait a few minutes before trying again |
-| `runtime\.staging-*` | The download and the unpacked archive while an install runs (removed when it ends) |
+| `runtime\.bootstrap.failed` | The time and reason of the last failed install (a download error, a checksum mismatch, a program that is gone right after the install, on macOS also a code signature that does not verify), so hooks wait a few minutes before trying again |
+| `runtime\.staging-*` | The download and the unpacked archive while an install runs (removed when it ends; an empty `.staging-lock-*` for a moment while the lock above is taken) |
+| `runtime\.broken-*` | An install that had lost a program, set aside by the install that replaced it. It stays only while that runtime still ran, and a later install removes it |
 | `models\kokoro\v1.0\` | The Kokoro voice model (`kokoro-v1.0.onnx`, `voices-v1.0.bin`; a download in progress is `*.part`) and `verified.json` (size, time and hash of the checked files) |
 
 **Settings**
@@ -194,7 +211,7 @@ below use `/` there instead of `\`, and the programs have no `.exe`.
 | File | What it holds |
 |---|---|
 | `config.json` | The settings you changed (voice, rate, volume, audio mode, mute level, verbosity, reading mode, what the flush hotkey skips, summary options and your own summary instructions, the troubleshooting log on or off), and when the settings were imported from the Python plugin. `config.json.bad` is a copy of a file that could not be read |
-| `keymap.json` | Your hotkey bindings |
+| `keymap.json` | Your hotkey bindings. `keymap.json.bad` is a copy of a file that could not be read |
 | `session_prefs.json` | The name, mute and voice you gave a session on the Sessions page, per Claude Code session id (the 200 most recently changed). `session_prefs.json.bad` is a copy of a file that could not be read |
 | `engines.json` | The external speech engines you added: for each its id, kind, label, address, model, voice, where its key comes from (`credman`, on macOS `keychain`, `env:NAME` or none), for an `env:` key the address you allow it to go to (`key_origin`), and its options. Never a key. `engines.json.bad` is a copy of a file that could not be read |
 | `earcons\` | Your own chimes, if you put any there: `<kind>.wav` files (for example `session_change.wav`) that Sonara plays instead of its built-in sounds. Created empty at start; Sonara only reads it |
@@ -217,8 +234,8 @@ new line would pass 10 MB the oldest files are deleted first.
 
 | File | What it holds |
 |---|---|
-| `logs\sonarad.log` (and `sonarad.<n>.log`) | When an external engine is added, removed or gets a key (its id, kind and the address's host; never the key), and when it could not speak and the built-in voice read instead (the engine, the reason, the HTTP status and the provider's message with key-like words removed; never the text). One line per start (version, process id, speech engine and whether its voice model is ready, the home folder), the name of the audio device it plays on when it opens one or follows a new Windows default output, when the voice model becomes ready or fails, what the settings import did, settings that could not be applied, and which of your own chimes are used or could not be read. Also what Sonara did and when (UTC): each message it started and finished reading (a number, the session's name, how many sentences, what kind of text it was and which message produced it), text it dropped before reading it and why, questions and permission prompts that arrived (their kind and session), each hotkey used, the spoken confirmations ("Paused."), and which apps it paused, resumed, lowered or restored (their process names) and why. With the troubleshooting log on, also the session text: every message the hooks and other clients sent (what Claude wrote, questions with their options, permission prompts, tool names and summaries; never the access token), what Sonara decided to read or not and why, and the exact text it read aloud. With it off, none of that text: only the kinds, numbers and reasons |
-| `logs\hook.log` (and `hook.<n>.log`) | One line per hook call (the Claude Code event, the session id, the tool or notification name, what was sent to the runtime and whether it arrived, and how long it took). With the troubleshooting log on, also the hook's raw input from Claude Code: your session's context such as the working folder and transcript path, Claude's messages, questions and their options, notifications, and the questions Claude asks you (any single value over 4 KB is cut short). Other tools' inputs (commands, file contents) are never kept, only their field names, and credential-looking values (API keys, tokens, passwords, `Authorization` headers) are replaced with `[redacted]` in every log line. With it off, none of that |
+| `logs\sonarad.log` (and `sonarad.<n>.log`) | When an external engine is added, removed or gets a key (its id, kind and the address's host; never the key), and when it could not speak and the built-in voice read instead (the engine, the reason, the HTTP status and the provider's message with key-like words removed; never the text). One line per start (version, process id, speech engine and whether its voice model is ready, the home folder), the name of the audio device it plays on when it opens one or follows a new Windows default output, when the voice model becomes ready or fails, what the settings import did, settings that could not be applied, and which of your own chimes are used or could not be read. Also what Sonara did and when (UTC): each message it started and finished reading (a number, the session's name, how many sentences, what kind of text it was and which message produced it), text it dropped before reading it and why, questions and permission prompts that arrived (their kind and session), each hotkey used, the spoken confirmations ("Paused."), and which apps it paused, resumed, lowered or restored (their process names) and why. With the troubleshooting log on, also the session text: every message the hooks and other clients sent (what Claude wrote, questions with their options, permission prompts, tool names; never the access token), what Sonara decided to read or not and why, and the exact text it read aloud, except the announcement of a tool, which may be a shell command: of that only the tool's name is kept. With it off, none of that text: only the kinds, numbers and reasons |
+| `logs\hook.log` (and `hook.<n>.log`) | One line per hook call (the Claude Code event, the session id, the tool or notification name, what was sent to the runtime and whether it arrived, and how long it took). With the troubleshooting log on, also the hook's raw input from Claude Code: your session's context such as the working folder and transcript path, Claude's messages, questions and their options, notifications, and the questions Claude asks you (any single value over 4 KB is cut short). Other tools' inputs and outputs (commands, file contents) are never kept, only the inputs' field names; of tasks that still run in the background only their id, kind, status and schedule are kept, and credential-looking values (API keys, tokens, passwords, `Authorization` headers) are replaced with `[redacted]` in every log line. With it off, none of that |
 | `logs\sonarad.old.log` | Left by 0.13.1 and earlier; deleted first when the logs need room |
 | `logs\bootstrap.log` | Each runtime download and install, with its address and result |
 

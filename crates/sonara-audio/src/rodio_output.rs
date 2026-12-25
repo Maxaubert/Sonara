@@ -4,7 +4,9 @@
 //! One `Sink` per played chunk gives true pause and resume (M0 measured about
 //! 5 ms) and makes `stop` a plain drop. Callbacks queued before and after the
 //! chunk's audio report `ChunkStarted` and `ChunkFinished`. The device opens
-//! on the first play and reopens on a later one after it failed or was lost.
+//! on the first play and reopens on a later one after it failed, was lost or
+//! was closed for being idle (`IDLE_CHECK`: an open stream renders silence,
+//! which costs wakeups and counts as audio in use).
 //!
 //! It follows the system default output (#288): before each chunk (and
 //! before a clip while no speech is left to play) it compares the default
@@ -14,7 +16,8 @@
 //! cuts a chunk mid-word: the chunk playing ends on the old device.
 //!
 //! A lost device: on Windows cpal reports it through the stream's error
-//! callback, which fails the chunk playing (`DeviceLost`). On macOS cpal
+//! callback, which ends the chunk playing with `AudioEvent::DeviceLost` (the
+//! reader plays it again on the device that is default then). On macOS cpal
 //! 0.16 opens the default device as a Core Audio default output unit, which
 //! moves to the new default by itself and registers no disconnect listener
 //! for it, so unplugging the default device reports no error: the chunk
@@ -29,8 +32,14 @@ use rodio::cpal::traits::HostTrait;
 use rodio::mixer::Mixer;
 use rodio::source::EmptyCallback;
 use rodio::{DeviceTrait, OutputStream, OutputStreamBuilder, Sink};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
+
+/// How often an open stream is checked for being idle. It closes at the
+/// second check in a row with nothing to play, so 15 to 30 s after the last
+/// sound: long enough to keep it through a pause between two messages.
+const IDLE_CHECK: Duration = Duration::from_secs(15);
 
 enum Cmd {
     Play {
@@ -40,6 +49,8 @@ enum Cmd {
         gen: u64,
         /// More audio comes (`Append`) until `Finish`.
         open: bool,
+        /// When it was asked for (`Worker::late`).
+        sent: Instant,
     },
     Append {
         gen: u64,
@@ -55,6 +66,7 @@ enum Cmd {
     Clip {
         samples: Vec<i16>,
         sample_rate: u32,
+        sent: Instant,
     },
     /// The stream with this number reported an error (device unplugged...).
     DeviceLost {
@@ -271,10 +283,14 @@ impl RodioOutput {
     /// `new`, with a line to `log` whenever the output opens a device: the
     /// first time, after one was lost, and when it follows a new default.
     pub fn with_log(log: LogHook) -> (Self, Receiver<AudioEvent>) {
-        Self::with_endpoint(Box::new(DefaultDevice::new()), log)
+        Self::with_endpoint(Box::new(DefaultDevice::new()), log, IDLE_CHECK)
     }
 
-    fn with_endpoint(endpoint: Box<dyn Endpoint>, log: LogHook) -> (Self, Receiver<AudioEvent>) {
+    fn with_endpoint(
+        endpoint: Box<dyn Endpoint>,
+        log: LogHook,
+        idle_check: Duration,
+    ) -> (Self, Receiver<AudioEvent>) {
         let (events, events_rx) = channel();
         let (cmds, cmds_rx) = channel();
         let (worker_cmds, worker_events) = (cmds.clone(), events.clone());
@@ -294,6 +310,10 @@ impl RodioOutput {
                     sink: None,
                     loaded: None,
                     awaiting_finish: false,
+                    clips: Vec::new(),
+                    lag: Duration::ZERO,
+                    idle_check,
+                    closed_idle: false,
                     volume: 1.0,
                     dump: Dump::from_env(),
                 };
@@ -328,6 +348,7 @@ impl Output for RodioOutput {
             chunk: chunk_index,
             gen,
             open: false,
+            sent: Instant::now(),
         });
     }
 
@@ -338,6 +359,7 @@ impl Output for RodioOutput {
             chunk: chunk_index,
             gen,
             open: true,
+            sent: Instant::now(),
         });
     }
 
@@ -369,6 +391,7 @@ impl Output for RodioOutput {
         self.send(Cmd::Clip {
             samples: samples.to_vec(),
             sample_rate,
+            sent: Instant::now(),
         });
     }
 }
@@ -392,6 +415,16 @@ struct Worker {
     /// The loaded chunk is streamed and its `Finish` has not come yet: it
     /// is still playing even when its sink has run dry.
     awaiting_finish: bool,
+    /// Clips that may still play (dropping a sink stops it).
+    clips: Vec<Sink>,
+    /// How long the device took to open for the first of `clips`, so how
+    /// late they sound (`late`).
+    lag: Duration,
+    /// `IDLE_CHECK` (tests use a short one).
+    idle_check: Duration,
+    /// The stream was closed for being idle (`opened_on` still names its
+    /// device): opening the same one again is not worth a log line.
+    closed_idle: bool,
     volume: f32,
     /// `SONARA_AUDIO_DUMP`: what is handed to the device, as WAV files.
     dump: Option<Dump>,
@@ -421,7 +454,32 @@ fn to_buffer(c: &PcmChunk) -> Option<SamplesBuffer> {
 
 impl Worker {
     fn run(mut self, cmds: Receiver<Cmd>) {
-        while let Ok(cmd) = cmds.recv() {
+        // The last idle check found nothing to play either.
+        let mut quiet = false;
+        loop {
+            // An open stream renders silence for as long as it lives, so an
+            // idle one is closed; without a stream there is nothing to check.
+            let cmd = if self.stream.is_some() {
+                match cmds.recv_timeout(self.idle_check) {
+                    Ok(cmd) => cmd,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let idle = self.speech_ended() && self.clips.iter().all(Sink::empty);
+                        if idle && quiet {
+                            self.close_stream();
+                            self.closed_idle = true;
+                        }
+                        quiet = idle;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match cmds.recv() {
+                    Ok(cmd) => cmd,
+                    Err(_) => break,
+                }
+            };
+            quiet = false;
             match cmd {
                 Cmd::Play {
                     pcm,
@@ -429,7 +487,8 @@ impl Worker {
                     chunk,
                     gen,
                     open,
-                } => self.play(pcm, item, chunk, gen, open),
+                    sent,
+                } => self.play(pcm, item, chunk, gen, open, sent),
                 Cmd::Append { gen, pcm } => {
                     if let (Some(s), Some(g)) = (&self.sink, self.loaded) {
                         if g == gen {
@@ -479,11 +538,48 @@ impl Worker {
                 Cmd::Clip {
                     samples,
                     sample_rate,
-                } => self.clip(samples, sample_rate),
+                    sent,
+                } => self.clip(samples, sample_rate, sent),
                 Cmd::DeviceLost { stream, reason } => self.device_lost(stream, reason),
                 Cmd::Shutdown => break,
             }
         }
+    }
+
+    /// No speech is left to play: no chunk is loaded, or it played to its
+    /// end (a paused one, or a streamed one waiting for more audio, did not).
+    fn speech_ended(&self) -> bool {
+        match &self.sink {
+            None => true,
+            Some(s) => s.empty() && !self.awaiting_finish,
+        }
+    }
+
+    /// Silence to put before what comes after a clip still sounding on a
+    /// stream that was opened for it. L3 times what follows a chime by the
+    /// clock, from when it asked for the chime (#238), so it waits as long
+    /// as the device took to open instead of sounding over the chime's end.
+    /// What it already waited since it was `sent` (behind that very open)
+    /// counts.
+    fn late(&mut self, sent: Instant) -> Option<SamplesBuffer> {
+        if self.clips.iter().all(Sink::empty) {
+            // What comes now is on time again.
+            self.lag = Duration::ZERO;
+        }
+        let wait = self.lag.saturating_sub(sent.elapsed());
+        if wait.is_zero() {
+            return None;
+        }
+        let n = wait.as_millis() as usize * 48;
+        Some(SamplesBuffer::new(1, 48_000, vec![0.0; n]))
+    }
+
+    /// Drop the stream and everything connected to it.
+    fn close_stream(&mut self) {
+        self.sink = None;
+        self.loaded = None;
+        self.clips.clear();
+        self.stream = None;
     }
 
     /// At a chunk boundary: the default device id now, with the stream
@@ -491,12 +587,12 @@ impl Worker {
     /// the next `ensure_stream` opens the new one. An unknown id keeps it.
     fn follow_default(&mut self) -> Option<String> {
         let now = self.endpoint.default_id();
-        if let (Some(_), Some(was), Some(id)) = (&self.stream, &self.opened_on, &now) {
-            if was != id {
-                self.sink = None;
-                self.loaded = None;
-                self.stream = None;
-                self.followed = true;
+        if self.stream.is_some() || self.closed_idle {
+            if let (Some(was), Some(id)) = (&self.opened_on, &now) {
+                if was != id {
+                    self.close_stream();
+                    self.followed = true;
+                }
             }
         }
         now
@@ -512,12 +608,15 @@ impl Worker {
                 stream: self.stream_no,
             };
             let opened = self.endpoint.open(reporter)?;
-            let why = if std::mem::take(&mut self.followed) {
-                format!(" ({DEFAULT_CHANGED})")
-            } else {
-                String::new()
-            };
-            (self.log)(&format!("audio output on \"{}\"{why}", opened.device));
+            let reopened = std::mem::take(&mut self.closed_idle);
+            if std::mem::take(&mut self.followed) {
+                (self.log)(&format!(
+                    "audio output on \"{}\" ({DEFAULT_CHANGED})",
+                    opened.device
+                ));
+            } else if !reopened {
+                (self.log)(&format!("audio output on \"{}\"", opened.device));
+            }
             self.stream = Some(opened.stream);
             self.opened_on = default;
         } else if self.opened_on.is_none() {
@@ -528,7 +627,15 @@ impl Worker {
             .ok_or_else(|| "no stream".to_string())
     }
 
-    fn play(&mut self, pcm: Vec<PcmChunk>, item: ItemId, chunk: usize, gen: u64, open: bool) {
+    fn play(
+        &mut self,
+        pcm: Vec<PcmChunk>,
+        item: ItemId,
+        chunk: usize,
+        gen: u64,
+        open: bool,
+        sent: Instant,
+    ) {
         if let Some(d) = &mut self.dump {
             d.play(item.0, chunk, &pcm);
         }
@@ -549,6 +656,9 @@ impl Worker {
             }
         };
         sink.set_volume(self.volume);
+        if let Some(silence) = self.late(sent) {
+            sink.append(silence);
+        }
         let tx = self.events.clone();
         sink.append(EmptyCallback::new(Box::new(move || {
             let _ = tx.send(AudioEvent::ChunkStarted { gen });
@@ -568,7 +678,7 @@ impl Worker {
         self.awaiting_finish = open;
     }
 
-    fn clip(&mut self, samples: Vec<i16>, sample_rate: u32) {
+    fn clip(&mut self, samples: Vec<i16>, sample_rate: u32, sent: Instant) {
         if let Some(d) = &mut self.dump {
             d.clip(&samples, sample_rate);
         }
@@ -580,21 +690,24 @@ impl Worker {
         let volume = self.volume;
         // Follow the default only with no speech left to play: a clip never
         // cuts a chunk, nor a streamed one waiting for more audio.
-        let idle = match &self.sink {
-            None => true,
-            Some(s) => s.empty() && !self.awaiting_finish,
-        };
-        let default = if idle {
+        let default = if self.speech_ended() {
             self.follow_default()
         } else {
             self.opened_on.clone()
         };
+        let opens = self.stream.is_none();
         // A clip is a cue: with no device it is dropped, nothing to report.
         if let (Some(buffer), Ok(stream)) = (to_buffer(&pcm), self.ensure_stream(default)) {
             let sink = Sink::connect_new(stream.mixer());
             sink.set_volume(volume);
+            if opens {
+                self.lag = sent.elapsed();
+            } else if let Some(silence) = self.late(sent) {
+                sink.append(silence);
+            }
             sink.append(buffer);
-            sink.detach();
+            self.clips.retain(|c| !c.empty());
+            self.clips.push(sink);
         }
     }
 
@@ -602,10 +715,10 @@ impl Worker {
         if stream != self.stream_no || self.stream.is_none() {
             return;
         }
-        self.sink = None;
-        self.stream = None;
-        if let Some(gen) = self.loaded.take() {
-            let _ = self.events.send(AudioEvent::Failed {
+        let loaded = self.loaded.take();
+        self.close_stream();
+        if let Some(gen) = loaded {
+            let _ = self.events.send(AudioEvent::DeviceLost {
                 gen,
                 reason: format!("audio device lost: {reason}"),
             });
@@ -616,10 +729,8 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::RecvTimeoutError;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     /// A machine with no audio device.
     struct NoDevice;
@@ -634,7 +745,7 @@ mod tests {
     }
 
     fn no_device() -> (RodioOutput, Receiver<AudioEvent>) {
-        RodioOutput::with_endpoint(Box::new(NoDevice), Box::new(|_| {}))
+        RodioOutput::with_endpoint(Box::new(NoDevice), Box::new(|_| {}), IDLE_CHECK)
     }
 
     /// A stream on no device: sinks connect to a mixer nobody plays.
@@ -651,10 +762,11 @@ mod tests {
     struct Draining {
         mixer: Mixer,
         stop: Arc<AtomicBool>,
+        closed: Arc<AtomicUsize>,
     }
 
     impl Draining {
-        fn new() -> Self {
+        fn new(closed: Arc<AtomicUsize>) -> Self {
             let (mixer, mut source) = rodio::mixer::mixer(1, 16_000);
             let stop = Arc::new(AtomicBool::new(false));
             let ended = stop.clone();
@@ -666,7 +778,11 @@ mod tests {
                     thread::sleep(Duration::from_millis(10));
                 }
             });
-            Draining { mixer, stop }
+            Draining {
+                mixer,
+                stop,
+                closed,
+            }
         }
     }
 
@@ -679,6 +795,7 @@ mod tests {
     impl Drop for Draining {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
+            self.closed.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -689,14 +806,23 @@ mod tests {
         calls: Sender<String>,
         /// The devices play their audio (sinks drain) instead of holding it.
         draining: bool,
+        /// Reports errors of the stream opened last.
+        reporter: Arc<Mutex<Option<ErrorReporter>>>,
+        /// Streams closed so far (draining ones only).
+        closed: Arc<AtomicUsize>,
+        /// How long opening a device takes, in ms.
+        open_ms: Arc<AtomicUsize>,
     }
 
     impl Endpoint for FakeDevices {
-        fn open(&mut self, _: ErrorReporter) -> Result<Opened, String> {
+        fn open(&mut self, reporter: ErrorReporter) -> Result<Opened, String> {
+            let ms = self.open_ms.load(Ordering::SeqCst) as u64;
+            thread::sleep(Duration::from_millis(ms));
+            *self.reporter.lock().unwrap() = Some(reporter);
             let id = self.default.lock().unwrap().clone();
             let _ = self.calls.send(format!("open {id}"));
             let stream: Box<dyn Stream> = if self.draining {
-                Box::new(Draining::new())
+                Box::new(Draining::new(self.closed.clone()))
             } else {
                 let (mixer, _source) = rodio::mixer::mixer(1, 16_000);
                 Box::new(Silent(mixer))
@@ -718,14 +844,20 @@ mod tests {
         calls: Receiver<String>,
         log: Receiver<String>,
         events: Receiver<AudioEvent>,
+        reporter: Arc<Mutex<Option<ErrorReporter>>>,
+        closed: Arc<AtomicUsize>,
+        open_ms: Arc<AtomicUsize>,
     }
 
     fn fake_devices(first: &str) -> Fake {
-        fake_devices_with(first, false)
+        fake_devices_with(first, false, IDLE_CHECK)
     }
 
-    fn fake_devices_with(first: &str, draining: bool) -> Fake {
+    fn fake_devices_with(first: &str, draining: bool, idle_check: Duration) -> Fake {
         let default = Arc::new(Mutex::new(first.to_string()));
+        let reporter = Arc::new(Mutex::new(None));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let open_ms = Arc::new(AtomicUsize::new(0));
         let (calls_tx, calls) = channel();
         let (log_tx, log) = channel();
         let log_tx = Mutex::new(log_tx);
@@ -734,10 +866,14 @@ mod tests {
                 default: default.clone(),
                 calls: calls_tx,
                 draining,
+                reporter: reporter.clone(),
+                closed: closed.clone(),
+                open_ms: open_ms.clone(),
             }),
             Box::new(move |line| {
                 let _ = log_tx.lock().unwrap().send(line.to_string());
             }),
+            idle_check,
         );
         Fake {
             out,
@@ -745,10 +881,28 @@ mod tests {
             calls,
             log,
             events,
+            reporter,
+            closed,
+            open_ms,
         }
     }
 
     impl Fake {
+        fn closed(&self) -> usize {
+            self.closed.load(Ordering::SeqCst)
+        }
+
+        /// Wait until `n` streams were closed.
+        fn wait_closed(&self, n: usize) {
+            for _ in 0..1000 {
+                if self.closed() >= n {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("waited for {n} closed streams, got {}", self.closed());
+        }
+
         fn set_default(&self, id: &str) {
             *self.default.lock().unwrap() = id.to_string();
         }
@@ -817,7 +971,7 @@ mod tests {
     /// output, which would drop the chunk and never report it finished.
     #[test]
     fn a_clip_between_streamed_audio_never_drops_the_open_chunk() {
-        let mut f = fake_devices_with("A", true);
+        let mut f = fake_devices_with("A", true, IDLE_CHECK);
         f.out.play_open(pcm(160), ItemId(1), 0, 1);
         assert_eq!(
             f.events.recv_timeout(Duration::from_secs(5)),
@@ -845,6 +999,147 @@ mod tests {
         assert_eq!(f.calls(2), ["id", "open A"]);
         f.set_default("B");
         f.out.play_clip(&[1, 2, 3], 16_000);
+        assert_eq!(f.calls(2), ["id", "open B"]);
+    }
+
+    /// Checked for being idle every 50 ms.
+    fn quick_idle() -> Fake {
+        fake_devices_with("A", true, Duration::from_millis(50))
+    }
+
+    /// Longer than two idle checks.
+    const LONG_IDLE: Duration = Duration::from_millis(400);
+
+    #[test]
+    fn an_idle_stream_is_closed_and_reopened_on_the_next_play() {
+        let mut f = quick_idle();
+        f.out.play(pcm(160), ItemId(1), 0, 1);
+        f.wait_closed(1);
+        f.out.play(pcm(160), ItemId(2), 0, 2);
+        for gen in [1, 2] {
+            assert_eq!(
+                f.events.recv_timeout(Duration::from_secs(5)),
+                Ok(AudioEvent::ChunkStarted { gen })
+            );
+            assert_eq!(
+                f.events.recv_timeout(Duration::from_secs(5)),
+                Ok(AudioEvent::ChunkFinished { gen })
+            );
+        }
+        // Reopening on the same device is not worth a log line.
+        assert_eq!(f.log.try_iter().count(), 1);
+        // A clip opens it too, and a new default is still told.
+        f.wait_closed(2);
+        f.set_default("B");
+        f.out.play_clip(&[1, 2, 3], 16_000);
+        f.wait_closed(3);
+        assert_eq!(
+            f.log.try_iter().collect::<Vec<_>>(),
+            [format!(
+                "audio output on \"Speakers B\" ({DEFAULT_CHANGED})"
+            )]
+        );
+        assert_eq!(f.calls(6), ["id", "open A", "id", "open A", "id", "open B"]);
+    }
+
+    #[test]
+    fn a_stream_with_a_paused_chunk_stays_open() {
+        let mut f = quick_idle();
+        f.out.play(pcm(8_000), ItemId(1), 0, 1);
+        f.out.pause();
+        thread::sleep(LONG_IDLE);
+        assert_eq!(f.closed(), 0);
+        f.out.resume();
+        assert_eq!(
+            f.events.iter().take(2).last(),
+            Some(AudioEvent::ChunkFinished { gen: 1 })
+        );
+        f.wait_closed(1);
+    }
+
+    #[test]
+    fn a_stream_with_an_open_streamed_chunk_stays_open_until_it_stops() {
+        let mut f = quick_idle();
+        f.out.play_open(pcm(160), ItemId(1), 0, 1);
+        thread::sleep(LONG_IDLE);
+        assert_eq!(f.closed(), 0, "more audio is on its way");
+        f.out.stop();
+        f.wait_closed(1);
+    }
+
+    #[test]
+    fn a_stream_stays_open_while_a_long_clip_plays() {
+        let mut f = quick_idle();
+        f.out.play_clip(&[0; 16_000], 16_000);
+        // A short one after it does not end the wait for the long one.
+        f.out.play_clip(&[0; 160], 16_000);
+        thread::sleep(LONG_IDLE);
+        assert_eq!(f.closed(), 0);
+        f.wait_closed(1);
+    }
+
+    /// Speech after a chime is timed by the clock (#238), from when the
+    /// chime was asked for. A device that opens slowly starts it late, and
+    /// the speech waits by as much instead of starting over it.
+    #[test]
+    fn speech_after_a_clip_waits_as_long_as_the_device_took_to_open() {
+        let mut f = fake_devices_with("A", true, IDLE_CHECK);
+        f.open_ms.store(300, Ordering::SeqCst);
+        let asked = Instant::now();
+        // 200 ms, so it ends at 500 ms.
+        f.out.play_clip(&[0; 3_200], 16_000);
+        thread::sleep(Duration::from_millis(260));
+        f.out.play(pcm(160), ItemId(1), 0, 1);
+        assert_eq!(
+            f.events.recv_timeout(Duration::from_secs(5)),
+            Ok(AudioEvent::ChunkStarted { gen: 1 })
+        );
+        let started = asked.elapsed();
+        assert!(started >= Duration::from_millis(500), "{started:?}");
+    }
+
+    /// The speech may already wait in the queue while the device opens: that
+    /// wait counts, so the speech is not put off by the whole time twice.
+    #[test]
+    fn speech_queued_while_the_device_opens_adds_no_extra_silence() {
+        let mut f = fake_devices_with("A", true, IDLE_CHECK);
+        f.open_ms.store(1_000, Ordering::SeqCst);
+        let asked = Instant::now();
+        // 200 ms, so it ends at 1200 ms.
+        f.out.play_clip(&[0; 3_200], 16_000);
+        thread::sleep(Duration::from_millis(210));
+        f.out.play(pcm(160), ItemId(1), 0, 1);
+        assert_eq!(
+            f.events.recv_timeout(Duration::from_secs(5)),
+            Ok(AudioEvent::ChunkStarted { gen: 1 })
+        );
+        let started = asked.elapsed();
+        assert!(started >= Duration::from_millis(1_200), "{started:?}");
+        // The whole second again would be 2000 ms at the least.
+        assert!(started < Duration::from_millis(1_900), "{started:?}");
+    }
+
+    #[test]
+    fn a_lost_device_is_told_apart_from_a_failed_chunk() {
+        let mut f = fake_devices("A");
+        f.out.play(pcm(160), ItemId(1), 0, 1);
+        assert_eq!(f.calls(2), ["id", "open A"]);
+        f.set_default("B");
+        f.reporter
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .report("unplugged".into());
+        assert_eq!(
+            f.events.recv_timeout(Duration::from_secs(5)),
+            Ok(AudioEvent::DeviceLost {
+                gen: 1,
+                reason: "audio device lost: unplugged".into()
+            })
+        );
+        // The reader plays it again: on the device that is default now.
+        f.out.play(pcm(160), ItemId(1), 0, 2);
         assert_eq!(f.calls(2), ["id", "open B"]);
     }
 

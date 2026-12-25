@@ -3,10 +3,10 @@
 //! applies on the next `set engine`.
 mod common;
 
-use common::engines::{GateEngine, OpenEngine};
+use common::engines::{BreaksOffEngine, GateEngine, OpenEngine};
 use common::{Rig, THREE, TIMEOUT};
 use sonara_engine::fake::FakeEngine;
-use sonara_reader::{Config, Error, Key, QueueMode, Registry, SendMode, Value};
+use sonara_reader::{Config, Control, Error, Key, QueueMode, Registry, SendMode, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -147,4 +147,103 @@ fn a_message_past_the_engines_limit_is_split_at_paragraphs() {
         whole.inner.texts(),
         vec!["The first one here.", "The second one here."]
     );
+}
+
+#[test]
+fn a_prepared_text_is_taken_over_by_its_item_also_while_it_is_made() {
+    let engine = Arc::new(GateEngine::default());
+    let r = Rig::with(engine.clone());
+    r.h.prepare(Some("Hi.".into())).unwrap();
+    engine.wait_started(1);
+    r.h.speak("Hi.", QueueMode::Append, false, None).unwrap();
+    assert_eq!(r.h.state().unwrap().now_playing.unwrap().text, "Hi.");
+    engine.open();
+    wait_for("its audio", || r.out.loaded().is_some());
+    assert_eq!((engine.started(), engine.cancels()), (1, 0));
+}
+
+#[test]
+fn a_prepared_text_no_longer_wanted_is_cancelled() {
+    let engine = Arc::new(GateEngine::default());
+    let r = Rig::with(engine.clone());
+    r.h.prepare(Some("Hi.".into())).unwrap();
+    engine.wait_started(1);
+    r.h.prepare(None).unwrap();
+    wait_for("the cancel", || engine.cancels() == 1);
+    engine.open();
+    r.h.speak("Hi.", QueueMode::Append, false, None).unwrap();
+    wait_for("its audio", || r.out.loaded().is_some());
+    assert_eq!(engine.started(), 2);
+}
+
+#[test]
+fn a_prepared_text_waits_for_the_chunks_of_the_item_being_read() {
+    let engine = Arc::new(FakeEngine::new());
+    let r = Rig::with(engine.clone());
+    r.h.speak(THREE, QueueMode::Append, false, None).unwrap();
+    r.h.prepare(Some("Next one.".into())).unwrap();
+    wait_for("its audio", || r.out.loaded().is_some());
+    wait_for("the chunk after it", || engine.syntheses() == 2);
+    r.h.state().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(engine.syntheses(), 2, "{:?}", engine.texts());
+    for n in 3..=4 {
+        r.out.finish();
+        wait_for("the next one", || engine.syntheses() == n);
+    }
+    let texts = engine.texts();
+    assert_eq!(texts[3], "Next one.", "{texts:?}");
+}
+
+#[test]
+fn a_text_that_cannot_be_prepared_is_not_tried_again_until_it_is_spoken() {
+    let engine = Arc::new(FakeEngine::new());
+    let r = Rig::with(engine.clone());
+    r.h.prepare(Some("Hi [fail] there.".into())).unwrap();
+    wait_for("the try", || engine.syntheses() == 1);
+    std::thread::sleep(Duration::from_millis(50));
+    r.h.state().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(engine.syntheses(), 1);
+}
+
+#[test]
+fn a_prepared_text_that_breaks_off_is_made_again_when_it_is_spoken() {
+    let engine = BreaksOffEngine::new(true);
+    let r = Rig::with(Arc::new(engine.clone()));
+    let started = || engine.started.load(std::sync::atomic::Ordering::SeqCst);
+    r.h.prepare(Some("Hi.".into())).unwrap();
+    wait_for("the try", || started() == 1);
+    std::thread::sleep(Duration::from_millis(50));
+    r.h.speak("Hi.", QueueMode::Append, false, None).unwrap();
+    // Told for the item, and never for the preparation.
+    r.events_until("log synthesis broke off for item 1 chunk 0: the fallback failed too");
+    assert_eq!(started(), 2);
+}
+
+#[test]
+fn a_text_taken_over_while_it_is_made_says_when_it_breaks_off() {
+    let engine = BreaksOffEngine::new(false);
+    let r = Rig::with(Arc::new(engine.clone()));
+    let started = || engine.started.load(std::sync::atomic::Ordering::SeqCst);
+    r.h.prepare(Some("Hi.".into())).unwrap();
+    wait_for("the start", || started() == 1);
+    r.h.speak("Hi.", QueueMode::Append, false, None).unwrap();
+    engine.go.store(true, std::sync::atomic::Ordering::SeqCst);
+    r.events_until("log synthesis broke off for item 1 chunk 0: the fallback failed too");
+    assert_eq!(started(), 1);
+}
+
+#[test]
+fn a_stop_starts_no_preparation_of_the_next_text() {
+    let engine = Arc::new(FakeEngine::new());
+    let r = Rig::with(engine.clone());
+    r.h.speak(THREE, QueueMode::Append, false, None).unwrap();
+    r.h.prepare(Some("Next one.".into())).unwrap();
+    wait_for("its audio", || r.out.loaded().is_some());
+    r.h.control(Control::Stop).unwrap();
+    r.h.state().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let texts = engine.texts();
+    assert!(!texts.contains(&"Next one.".to_string()), "{texts:?}");
 }

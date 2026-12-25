@@ -24,7 +24,8 @@
 //! - **Key**: when one resolves, in the environment as `SONARA_ENGINE_KEY`
 //!   (never an argument); otherwise that variable is removed. The key is
 //!   cut out of any stderr text kept for a failure message.
-//! - **Ends**: over `timeout_ms` or on a cancel the process is killed,
+//! - **Ends**: over its time (`Profile::answer_ms`: `timeout_ms`, and in
+//!   send mode `message` more for a longer text) or on a cancel the process is killed,
 //!   with every process it started (a Job Object on Windows, its own
 //!   process group and `killpg` on unix). When the program exits,
 //!   any child it left running is ended too, so it cannot hold the output
@@ -78,6 +79,8 @@ pub struct Command {
     sample_rate: Option<u32>,
     voices: Vec<String>,
     timeout: Duration,
+    /// More time for each character (send mode `message`).
+    per_char: Duration,
     label: String,
     program: String,
     /// `{voice}` appears in argv.
@@ -303,6 +306,7 @@ impl Command {
             sample_rate: p.option_u64("sample_rate").map(|r| r as u32),
             voices,
             timeout: Duration::from_millis(p.timeout_ms()),
+            per_char: Duration::from_millis(p.answer_ms(1) - p.timeout_ms()),
             label: p.display_label(),
             voice_in_argv: p
                 .command_argv()
@@ -478,6 +482,8 @@ impl Command {
             .take()
             .map(|p| reader(p, MAX_AUDIO_BODY as usize, false));
         let stderr = child.stderr.take().map(|p| reader(p, STDERR_KEEP, true));
+        let chars = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+        let limit = self.timeout + self.per_char * chars;
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -492,11 +498,11 @@ impl Command {
                 kill(&mut child, tree.as_ref());
                 return Err(self.err(Reason::Timeout, "was stopped"));
             }
-            if start.elapsed() >= self.timeout {
+            if start.elapsed() >= limit {
                 kill(&mut child, tree.as_ref());
                 return Err(self.err(
                     Reason::Timeout,
-                    format_args!("did not finish in {} s", self.timeout.as_secs()),
+                    format_args!("did not finish in {} s", limit.as_millis().div_ceil(1000)),
                 ));
             }
             std::thread::sleep(POLL);

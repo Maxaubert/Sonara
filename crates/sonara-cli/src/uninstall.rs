@@ -178,7 +178,11 @@ pub fn remove_all(home: &Path, runtime_root: Option<&Path>, exe: &Path, keep: &[
             if runtime_root.is_some_and(|r| is_within(&p, r) || is_within(r, &p)) {
                 continue;
             }
-            if kept.iter().any(|k| k.eq_ignore_ascii_case(&name)) {
+            // The copy of an unreadable settings file (`<name>.json.bad`) is
+            // kept with that file: it can be the only one with the settings.
+            let of = name.strip_suffix(".bad").filter(|n| n.ends_with(".json"));
+            let of = of.unwrap_or(&name);
+            if kept.iter().any(|k| k.eq_ignore_ascii_case(of)) {
                 report.kept.push(p);
                 continue;
             }
@@ -445,6 +449,27 @@ mod tests {
         assert!(home.join(STOPPED).is_file());
         assert!(r.removed.contains(&root));
         assert_eq!(r.kept.len(), 5);
+    }
+
+    #[test]
+    fn unreadable_settings_put_aside_are_kept_with_the_settings() {
+        // The only copy of what the user had before the file broke.
+        let home = tmp();
+        let exe = home.join("elsewhere").join("sonara.exe");
+        let bad = ["config.json.bad", "engines.json.bad", "keymap.json.bad"];
+        for f in bad.iter().chain(&["runtime.json.bad"]) {
+            std::fs::write(home.join(f), b"{").unwrap();
+        }
+        let r = remove_all(&home, None, &exe, &[Keep::Settings]);
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        for f in bad {
+            assert!(home.join(f).exists(), "{f}");
+        }
+        assert!(!home.join("runtime.json.bad").exists(), "not a setting");
+        remove_all(&home, None, &exe, &[]);
+        for f in bad {
+            assert!(!home.join(f).exists(), "{f}");
+        }
     }
 
     /// Credentials in memory.

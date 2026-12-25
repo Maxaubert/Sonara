@@ -104,7 +104,8 @@ def find_sonarad():
     if env:
         return Path(env)
     exe = "sonarad.exe" if sys.platform == "win32" else "sonarad"
-    found = [REPO / "target" / p / exe for p in ("release", "debug")]
+    target = REPO / (os.environ.get("CARGO_TARGET_DIR") or "target")
+    found = [target / p / exe for p in ("release", "debug")]
     found = [p for p in found if p.is_file()]
     return max(found, key=lambda p: p.stat().st_mtime) if found else None
 

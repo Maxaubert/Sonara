@@ -83,6 +83,20 @@
         "Python code block, 3 lines.",
         null
       ]
+    },
+    {
+      "name": "full_width_marks_end_a_sentence_without_a_space",
+      "fn": "assemble",
+      "deltas": [
+        "完了しました。",
+        "」次へ進みますか？は",
+        "い"
+      ],
+      "output": [
+        "完了しました。」",
+        "次へ進みますか？",
+        "はい"
+      ]
     }
   ]
 }

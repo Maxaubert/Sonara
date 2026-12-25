@@ -62,10 +62,46 @@ pub struct FakeMedia {
     /// `pause` and `play` block this long first (an app that hangs).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub hang_ms: u64,
+    /// The app reports a pause or play only this long after it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub status_lag_ms: u64,
+    /// A state query fails, which `is_playing` takes for "not playing" (as
+    /// on macOS).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub query_fails: bool,
+    /// What it reported before the last change, and when that was (Unix
+    /// milliseconds).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reported_before: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub changed_ms: u64,
     /// A stable identity, so a session object stays bound to its session
     /// while the list changes.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub uid: u64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl FakeMedia {
+    /// Whether the app reports itself as playing (`status_lag_ms`).
+    fn reported(&self) -> bool {
+        if self.status_lag_ms > 0 && now_ms() < self.changed_ms + self.status_lag_ms {
+            self.reported_before
+        } else {
+            self.playing
+        }
+    }
+
+    fn change(&mut self, playing: bool) {
+        self.reported_before = self.reported();
+        self.changed_ms = if self.status_lag_ms > 0 { now_ms() } else { 0 };
+        self.playing = playing;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -470,14 +506,19 @@ impl MediaSession for FakeMediaSession {
     }
 
     fn is_playing(&self) -> PResult<bool> {
-        self.with(|m| Ok(m.playing))
+        self.with(|m| Ok(m.reported() && !m.query_fails))
+    }
+
+    fn reads_paused(&self) -> bool {
+        self.with(|m| Ok(!m.query_fails && !m.reported()))
+            .unwrap_or(false)
     }
 
     fn pause(&self) -> PResult<()> {
         self.hang();
         self.with(|m| {
             m.pauses += 1;
-            m.playing = false;
+            m.change(false);
             if m.pause_times_out {
                 return Err(format!("{} after 2 s", crate::platform::TIMED_OUT));
             }
@@ -492,7 +533,7 @@ impl MediaSession for FakeMediaSession {
             if m.fail_play {
                 return Err("busy".into());
             }
-            m.playing = true;
+            m.change(true);
             Ok(())
         })
     }

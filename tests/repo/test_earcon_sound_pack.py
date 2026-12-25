@@ -1,7 +1,7 @@
 """The runtime's bundled earcons (#211): crates/sonara-agent/sounds.
 
-The eight WAVs are compiled into sonarad (crates/sonara-agent/src/earcon.rs)
-and rendered by packaging/sounds/build_earcons.py. SHA256SUMS pins them; the
+The WAVs, one per earcon kind, are compiled into sonarad
+(crates/sonara-agent/src/earcon.rs) and rendered by packaging/sounds/build_earcons.py. SHA256SUMS pins them; the
 regeneration checks need numpy and scipy at the versions the WAVs were made
 with (build_earcons.MADE_WITH) and are skipped otherwise.
 """
@@ -62,7 +62,7 @@ def test_the_bundled_earcons_match_their_checked_in_hashes():
     assert sorted(sums) == sorted(f"{k}.wav" for k in KINDS)
     for name, digest in sums.items():
         assert hashlib.sha256((SOUNDS / name).read_bytes()).hexdigest() == digest, name
-    # Only the eight picks and their manifest live there.
+    # Only one WAV per earcon kind and their manifest live there.
     assert sorted(p.name for p in SOUNDS.iterdir()) == sorted(list(sums) + ["SHA256SUMS"])
 
 
@@ -112,3 +112,9 @@ def test_a_second_render_in_the_same_process_gives_the_same_bytes(tmp_path, buil
     for kind in KINDS:
         first = (tmp_path / "first" / f"{kind}.wav").read_bytes()
         assert (tmp_path / "second" / f"{kind}.wav").read_bytes() == first, kind
+
+
+@pytest.mark.parametrize("notice", ["packaging/notices/models-and-data.md", "THIRD_PARTY_NOTICES.md"])
+def test_the_licence_notice_covers_every_sound_without_a_count(notice):
+    text = (REPO / notice).read_text(encoding="utf-8")
+    assert "The `crates/sonara-agent/sounds/<kind>.wav` files are synthesised" in text

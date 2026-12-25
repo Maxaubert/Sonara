@@ -60,7 +60,7 @@ fn speak_row(header: &[String], row: &[String]) -> String {
                 Some(h) => format!("{h}: {value}"),
                 None => value.clone(),
             };
-            if !part.ends_with(['.', '!', '?']) {
+            if !part.ends_with(['.', '!', '?', '。', '！', '？']) {
                 part.push('.');
             }
             part
@@ -84,8 +84,7 @@ pub(crate) fn find(text: &str) -> Option<Table> {
             continue;
         }
         let header = cells(head);
-        let body = lines[i + 1].0 + sep.len();
-        let mut end = body;
+        let mut end = lines[i + 1].0 + sep.len();
         let mut rows = Vec::new();
         for &(row_at, line) in &lines[i + 2..] {
             if !line.contains('|') || line.trim().is_empty() {
@@ -97,9 +96,9 @@ pub(crate) fn find(text: &str) -> Option<Table> {
             }
             end = row_at + line.len();
         }
-        // Without a row the header is the only text: read it as prose
-        // rather than drop it (#25).
-        if end == body {
+        // Without a row that says something the header is the only text:
+        // read it as prose rather than drop it (#25).
+        if rows.is_empty() {
             continue;
         }
         return Some(Table { start, end, rows });

@@ -99,6 +99,16 @@
         "Step: Credit. Status: Try again later.",
         "Step: Cap. Status: pending."
       ]
+    },
+    {
+      "name": "table_with_only_empty_rows_reads_its_header",
+      "fn": "assemble",
+      "deltas": [
+        "| Name | Date |\n|---|---|\n| | |"
+      ],
+      "output": [
+        "Name Date"
+      ]
     }
   ]
 }

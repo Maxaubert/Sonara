@@ -43,6 +43,9 @@ pub enum Fault {
     /// Send the headers for the whole answer, then only this many body
     /// bytes, and hang up (a broken connection).
     CutAfter(usize),
+    /// Send this many body bytes, then nothing for the given time, with the
+    /// connection open (the network went away without a reset).
+    StallAfter(usize, std::time::Duration),
     /// Answer with this status and no body.
     Status(u16),
     /// Ignore a Range header: send the whole file with 200.
@@ -219,6 +222,11 @@ fn serve(conn: TcpStream, s: &Shared) {
         Some(Fault::CutAfter(n)) => {
             let _ = out.write_all(&body[..n.min(body.len())]);
             let _ = out.flush();
+        }
+        Some(Fault::StallAfter(n, silence)) => {
+            let _ = out.write_all(&body[..n.min(body.len())]);
+            let _ = out.flush();
+            thread::sleep(silence);
         }
         _ => {
             let _ = out.write_all(&body);

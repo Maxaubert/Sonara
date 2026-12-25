@@ -12,6 +12,7 @@ use sonara_engine::fake::FakeEngine;
 use sonara_reader::{Config, Control, QueueMode, ReaderHandle, Registry};
 use sonara_system::audio::{Activity, AudioConfig, AudioControl, AudioMode, DUCK_STATE};
 use sonara_system::fake::Fake;
+use sonara_system::pausing::SETTLE;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,8 +26,7 @@ fn control(fake: &Fake, grace: Duration) -> (AudioControl, std::path::PathBuf) {
             state_dir: dir.clone(),
             exclude_pids: vec![OWN_PID],
             idle_grace: grace,
-            shutdown_wait: sonara_system::audio::SHUTDOWN_WAIT,
-            log: None,
+            ..AudioConfig::new(dir.clone())
         },
     );
     (c, dir)
@@ -117,6 +117,7 @@ fn a_step_wait_keeps_other_apps_as_they_are_between_code_lines() {
         chunk: 3,
         chunks: 5,
         code: true,
+        line_before: true,
     });
     assert_eq!(Activity::of(&s), Activity::Stepping);
     s.muted = true;
@@ -311,11 +312,10 @@ fn shutdown_returns_when_a_media_app_hangs() {
     let c = AudioControl::new(
         &fake.platform(),
         AudioConfig {
-            state_dir: dir,
             exclude_pids: vec![OWN_PID],
             idle_grace: Duration::ZERO,
             shutdown_wait: Duration::from_millis(200),
-            log: None,
+            ..AudioConfig::new(dir)
         },
     );
     c.set_mode(AudioMode::Pause);
@@ -351,4 +351,190 @@ fn duck_mode_pauses_media_where_ducking_is_unavailable() {
     c.set_activity(Activity::Held);
     c.sync();
     assert!(fake.media("spotify").unwrap().playing, "resumed at once");
+}
+
+fn paused_rig(lag_ms: u64) -> (Fake, AudioControl) {
+    let fake = Fake::new();
+    fake.add_media("spotify", true);
+    fake.edit(|w| w.media[0].status_lag_ms = lag_ms);
+    let (c, _) = control(&fake, Duration::ZERO);
+    c.set_mode(AudioMode::Pause);
+    c.arm(true);
+    c.set_activity(Activity::Speaking);
+    c.sync();
+    (fake, c)
+}
+
+#[test]
+fn a_mute_just_as_reading_starts_never_leaves_media_paused() {
+    // F25: the app had not reported the pause yet when the mute restored.
+    let (fake, c) = paused_rig(300);
+    c.set_activity(Activity::Held);
+    c.sync();
+    assert!(eventually(|| fake.media("spotify").unwrap().playing));
+}
+
+#[test]
+fn media_that_reports_its_pause_seconds_late_is_resumed() {
+    let (fake, c) = paused_rig(2000);
+    c.set_activity(Activity::Held);
+    c.sync();
+    assert!(eventually(|| fake.media("spotify").unwrap().playing));
+}
+
+#[test]
+fn media_that_reports_late_is_resumed_while_another_app_answers_slowly() {
+    // The slow app holds the worker until the late one's time is over, so
+    // nothing looked at it meanwhile.
+    let fake = Fake::new();
+    fake.add_media("spotify", true);
+    fake.add_media("slow", true);
+    fake.edit(|w| {
+        w.media[0].status_lag_ms = 2500;
+        w.media[1].hang_ms = 1900;
+    });
+    let (c, _) = control(&fake, Duration::ZERO);
+    c.set_mode(AudioMode::Pause);
+    c.arm(true);
+    c.set_activity(Activity::Speaking);
+    c.set_activity(Activity::Held);
+    c.sync();
+    assert!(eventually(|| fake.media("spotify").unwrap().playing));
+    assert!(fake.media("slow").unwrap().playing);
+}
+
+#[test]
+fn media_the_user_started_before_its_pause_was_seen_is_left_alone_after_a_while() {
+    let (fake, c) = paused_rig(0);
+    fake.edit(|w| w.media[0].playing = true);
+    c.set_activity(Activity::Idle);
+    c.sync();
+    // Past `SETTLE` and the look that follows it.
+    std::thread::sleep(SETTLE + Duration::from_millis(500));
+    fake.edit(|w| w.media[0].playing = false);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(fake.media("spotify").unwrap().plays, 0);
+}
+
+#[test]
+fn media_the_user_started_and_paused_again_after_a_message_stays_paused() {
+    // The pause was reported while Sonara read, so what plays at the end
+    // was started by the user.
+    let (fake, c) = paused_rig(0);
+    std::thread::sleep(Duration::from_millis(600));
+    fake.edit(|w| w.media[0].playing = true);
+    c.set_activity(Activity::Idle);
+    c.sync();
+    fake.edit(|w| w.media[0].playing = false);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(fake.media("spotify").unwrap().plays, 0);
+}
+
+#[test]
+fn a_shutdown_just_as_reading_starts_never_leaves_media_paused() {
+    // F25
+    let (fake, c) = paused_rig(300);
+    c.shutdown();
+    assert!(fake.media("spotify").unwrap().playing);
+}
+
+#[test]
+fn a_message_right_after_a_resume_pauses_media_again() {
+    // F71: the app had not reported the resume yet when the pause came.
+    let (fake, c) = paused_rig(300);
+    std::thread::sleep(Duration::from_millis(350));
+    c.set_activity(Activity::Idle);
+    c.set_activity(Activity::Speaking);
+    c.sync();
+    assert!(eventually(|| !fake.media("spotify").unwrap().playing));
+    c.shutdown();
+    assert!(fake.media("spotify").unwrap().playing);
+}
+
+#[test]
+fn setting_the_mode_in_force_again_touches_nothing() {
+    // F71: a `set audio_mode` with the same value resumed and paused again.
+    let (fake, c) = paused_rig(0);
+    c.set_mode(AudioMode::Pause);
+    c.sync();
+    let m = fake.media("spotify").unwrap();
+    assert_eq!((m.pauses, m.plays), (1, 0));
+}
+
+#[test]
+fn a_failed_media_resume_is_retried_without_new_speech() {
+    // F68: the worker waited for the next command, however long.
+    let (fake, c) = paused_rig(0);
+    fake.edit(|w| w.media[0].fail_play = true);
+    c.set_activity(Activity::Idle);
+    c.sync();
+    assert!(!fake.media("spotify").unwrap().playing);
+    fake.edit(|w| w.media[0].fail_play = false);
+    assert!(eventually(|| fake.media("spotify").unwrap().playing));
+}
+
+#[test]
+fn a_failed_volume_restore_is_retried_without_new_speech() {
+    // F68, also in mode off.
+    let (fake, c, dir) = ducked_rig(Duration::ZERO);
+    fake.edit(|w| w.audio[0].broken = true);
+    c.set_mode(AudioMode::Off);
+    c.sync();
+    fake.edit(|w| w.audio[0].broken = false);
+    assert!((vol(&fake, 100) - 0.25).abs() < 1e-4);
+    assert!(eventually(|| (vol(&fake, 100) - 0.8).abs() < 1e-4));
+    assert!(eventually(|| !dir.join(DUCK_STATE).exists()));
+}
+
+#[test]
+fn a_failed_media_resume_is_not_retried_while_speaking() {
+    // F68: music would start over the message.
+    let (fake, c) = paused_rig(0);
+    fake.edit(|w| w.media[0].fail_play = true);
+    c.set_activity(Activity::Idle);
+    c.sync();
+    c.set_activity(Activity::Speaking);
+    c.sync();
+    let plays = fake.media("spotify").unwrap().plays;
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(fake.media("spotify").unwrap().plays, plays);
+}
+
+#[test]
+fn the_crash_record_is_renewed_during_a_long_reading() {
+    // F51
+    let fake = Fake::new();
+    fake.add_media("spotify", true);
+    let dir = tmp("renew");
+    let c = AudioControl::new(
+        &fake.platform(),
+        AudioConfig {
+            pause_refresh: Duration::from_millis(50),
+            ..AudioConfig::new(dir.clone())
+        },
+    );
+    c.set_mode(AudioMode::Pause);
+    c.arm(true);
+    c.set_activity(Activity::Speaking);
+    c.sync();
+    let state = dir.join("pause_state.json");
+    std::fs::write(&state, json!({"apps": ["spotify"], "at": 1}).to_string()).unwrap();
+    assert!(eventually(|| std::fs::read_to_string(&state)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|v| v["at"].as_u64() > Some(1))));
+}
+
+#[test]
+fn a_stop_while_ducked_still_resumes_media_owed_from_before() {
+    // F68 review: the last try at the exit was skipped while the other
+    // backend was engaged.
+    let (fake, c) = paused_rig(0);
+    fake.edit(|w| w.media[0].fail_play = true);
+    c.set_mode(AudioMode::Duck);
+    c.sync();
+    assert!(c.status().ducked);
+    fake.edit(|w| w.media[0].fail_play = false);
+    c.shutdown();
+    assert!(fake.media("spotify").unwrap().playing);
 }

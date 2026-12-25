@@ -33,14 +33,8 @@ impl Server {
             // The channels the user muted stay muted (#196).
             channels_ext::apply_mutes(&ch, &self.store);
             if let Some(log) = self.log.clone() {
-                let origins = self.origins.clone();
                 ch.on_drop(Some(Arc::new(move |d: &sonara_channels::Dropped| {
-                    let origin = origins.get(d.entry);
-                    log(&trace_log::drop_line(
-                        d,
-                        origin.as_ref(),
-                        trace_log::debug(),
-                    ));
+                    log(&trace_log::drop_line(d, trace_log::debug()));
                 })));
             }
             let _ = self.channels.set(ch);
@@ -68,15 +62,7 @@ impl Server {
                 Err(e) => return Err(engine(e.to_string())),
             };
             if let Some(log) = self.log.clone() {
-                let origins = self.origins.clone();
                 agent.on_trace(Some(Arc::new(move |t: &sonara_agent::Trace| {
-                    match &t.what {
-                        sonara_agent::Traced::Spoken { kind, entry, .. }
-                        | sonara_agent::Traced::Stored { kind, entry, .. } => {
-                            origins.record(*entry, kind, &t.source);
-                        }
-                        _ => {}
-                    }
                     log(&trace_log::agent_line(t, trace_log::debug()));
                 })));
             }
@@ -107,30 +93,28 @@ impl Server {
         v
     }
 
+    /// The layers `control` acts on, shared with the hotkeys.
+    pub(super) fn controls(&self) -> Controls<'_> {
+        Controls {
+            reader: &self.reader,
+            channels: self.channels.get(),
+            agent: self.agent.get(),
+        }
+    }
+
     /// `control flush` (#228): the flush hotkey. It stops the session
     /// being read; with the agent the rest of that reply is skipped, and
     /// with `flush_scope` `all` every other session's ready messages go
     /// too.
-    pub(super) fn flush(&self, ch: &Channels, m: &Map<String, Value>) -> Handled {
+    pub(super) fn flush(&self, m: &Map<String, Value>) -> Handled {
         if opt_str(m, "channel")?.is_some() {
             return Err(bad(
                 "'flush' acts on the session being read; use 'stop' with a channel",
             ));
         }
         let _admitted = self.admit()?;
-        let (report, scope) = match self.agent.get() {
-            Some(a) => (
-                a.flush().map_err(agent_ext::failure)?,
-                a.settings().flush_scope,
-            ),
-            None => (
-                sonara_channels::FlushReport {
-                    flushed: ch.stop_reading("flush").map_err(channels_ext::failure)?,
-                    others: Vec::new(),
-                },
-                sonara_agent::FlushScope::Session,
-            ),
-        };
+        let (report, scope) = self.controls().flush()?;
+        let scope = scope.unwrap_or(sonara_agent::FlushScope::Session);
         Ok((channels_ext::flushed_fields(&report, scope), After::Nothing))
     }
 

@@ -1,14 +1,16 @@
 //! One request whose answer is read on its own thread as it arrives
 //! (#235): server-sent events (Gemini's `streamGenerateContent?alt=sse`,
 //! `start`), whose `data` goes to the receiver event by event, or a raw
-//! PCM body (ElevenLabs' `/stream`, OpenAI's `pcm`, Cartesia's bytes in
-//! send mode `message`, `start_bytes`), passed on as its bytes come. So the
-//! first audio can play while the rest is still being made. The thread
+//! PCM body (ElevenLabs' `/stream`, OpenAI's `pcm`, Azure, Cartesia and
+//! Deepgram in send mode `message`, `start_bytes`), passed on as its bytes
+//! come. So the first audio can play while the rest is still being made. The
+//! thread
 //! ends when the answer ends, the agent's timeouts end it, or the receiver
 //! is dropped (the wait for it was cancelled or gave up): it then stops at
 //! the next bytes that arrive and closes the connection (`ureq` cannot
 //! abort a read that waits).
 use super::adapter::{head, send, transport, HttpReply, HttpRequest, Within, MAX_ERROR_BODY};
+use super::audio::{checked_rate, rate_from_content_type, starts_unlike_pcm};
 use super::error::ExtError;
 use crate::Reason;
 use std::io::{BufRead, BufReader};
@@ -22,10 +24,14 @@ pub const MAX_STREAM_BODY: u64 = 128 * 1024 * 1024;
 pub enum Event {
     /// The `data` of one event (several `data:` lines joined with `\n`).
     Data(String),
+    /// The rate of the raw body that follows, when its `Content-Type` names
+    /// one (`start_bytes`).
+    Rate(u32),
     /// Bytes of a raw body, as they came (`start_bytes`).
     Bytes(Vec<u8>),
-    /// A body that is not raw PCM after all (its `Content-Type` names WAV,
-    /// compressed audio or text), read whole (`start_bytes`).
+    /// A body that is not raw PCM after all (its `Content-Type` or its
+    /// first bytes say WAV, compressed audio or text), read whole
+    /// (`start_bytes`).
     Whole(HttpReply),
     /// The answer ended.
     End,
@@ -46,7 +52,8 @@ pub fn start(
 }
 
 /// Start `req`, whose 2xx body is raw PCM, on its own thread: its bytes
-/// come on the receiver as `Bytes`, then `End`.
+/// come on the receiver as `Bytes` (a `Rate` first when its header names
+/// one), then `End`.
 pub fn start_bytes(
     agent: ureq::Agent,
     req: HttpRequest,
@@ -175,16 +182,52 @@ fn run_bytes(
         };
         return;
     }
+    if let Some(rate) = content_type.as_deref().and_then(rate_from_content_type) {
+        let _ = match checked_rate(rate, host) {
+            Ok(rate) => tx.send(Event::Rate(rate)),
+            Err(e) => {
+                let _ = tx.send(Event::Failed(e));
+                return;
+            }
+        };
+    }
     let mut reader = resp
         .into_body()
         .into_with_config()
         .limit(MAX_STREAM_BODY)
         .reader();
     let mut buf = vec![0u8; READ_BYTES];
+    // The first bytes, until they tell whether this is raw PCM: a WAV or
+    // an error page without a telling `Content-Type` is read whole.
+    let mut head = Some(Vec::new());
     loop {
         match std::io::Read::read(&mut reader, &mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                if let Some(mut body) = head.take() {
+                    body.extend_from_slice(&buf[..n]);
+                    match starts_unlike_pcm(&body, content_type.as_deref()) {
+                        None => head = Some(body),
+                        Some(false) => {
+                            if tx.send(Event::Bytes(body)).is_err() {
+                                return;
+                            }
+                        }
+                        Some(true) => {
+                            let _ = match std::io::Read::read_to_end(&mut reader, &mut body) {
+                                Ok(_) => tx.send(Event::Whole(HttpReply {
+                                    status,
+                                    content_type,
+                                    retry_after,
+                                    body,
+                                })),
+                                Err(e) => tx.send(Event::Failed(read_failed(e, host))),
+                            };
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 if tx.send(Event::Bytes(buf[..n].to_vec())).is_err() {
                     // Nobody listens any more (cancelled): dropping the
                     // reader here closes the connection.
@@ -197,6 +240,10 @@ fn run_bytes(
                 return;
             }
         }
+    }
+    // A short answer that never told: samples.
+    if let Some(body) = head.filter(|b| !b.is_empty()) {
+        let _ = tx.send(Event::Bytes(body));
     }
     let _ = tx.send(Event::End);
 }

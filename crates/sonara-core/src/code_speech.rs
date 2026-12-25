@@ -305,8 +305,16 @@ fn tag_can_start(s: &str, i: usize) -> bool {
         .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | ')' | ']'))
 }
 
-/// A tag such as `<div>`, `</p>` or `<Welcome />`.
+/// A tag such as `<div>`, `</p>` or `<Welcome />`; not the angle brackets
+/// of a C or C++ include or template.
 fn looks_like_markup(code: &str) -> bool {
+    let start = code.trim_start();
+    if ["#include", "#import", "template <", "template<"]
+        .iter()
+        .any(|p| start.starts_with(p))
+    {
+        return false;
+    }
     code.char_indices().any(|(i, c)| {
         c == '<'
             && tag_can_start(code, i)
@@ -518,6 +526,37 @@ fn string_end(s: &str, start: usize, quote: char) -> Option<usize> {
     None
 }
 
+/// The length of a Python string prefix at the start of `rest` (`f'...'`,
+/// `rb'...'`) whose single-quoted string closes on this line; 0 when there is
+/// none. A closing quote with a letter or `(` right after it is an
+/// apostrophe or a prime (`f'(x) = g'(x)`), not the end of a string; so is
+/// one that ends a name after a spaced operator (`f' = g'`).
+fn string_prefix(rest: &str) -> usize {
+    // A prefix has at most two letters: look no further.
+    let Some(at) = rest.bytes().take(3).position(|b| b == b'\'') else {
+        return 0;
+    };
+    let known = ["f", "r", "b", "u", "fr", "rf", "br", "rb"]
+        .iter()
+        .any(|p| rest[..at].eq_ignore_ascii_case(p));
+    if !known {
+        return 0;
+    }
+    let Some(end) = string_end(rest, at, '\'') else {
+        return 0;
+    };
+    let body = &rest[at + 1..end];
+    let primes = body.starts_with(' ')
+        && body
+            .trim_start()
+            .starts_with(['=', '+', '-', '*', '/', '<', '>'])
+        && body.ends_with(is_word_char);
+    if primes || rest[end + 1..].starts_with(|c: char| is_word_char(c) || c == '(') {
+        return 0;
+    }
+    at
+}
+
 /// Text read as written: whitespace collapsed.
 fn words_of(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -596,6 +635,8 @@ fn tokens(s: &str, mode: &Mode, p: &mut Parts) {
     let mut at_word = true;
     // Inside a JSX `{...}` expression after markup text: its depth.
     let mut jsx: Option<usize> = None;
+    // Where the quote after a string prefix (`f'`) is: no apostrophe.
+    let mut prefixed: Option<usize> = None;
     while i < s.len() {
         let rest = &s[i..];
         let c = rest.chars().next().expect("not at the end");
@@ -669,11 +710,32 @@ fn tokens(s: &str, mode: &Mode, p: &mut Parts) {
         }
         // Strings; an apostrophe in a word (`don't`) opens none.
         let apostrophe = c == '\''
+            && prefixed != Some(i)
             && s[..i]
                 .chars()
                 .next_back()
                 .is_some_and(char::is_alphanumeric);
         if matches!(c, '"' | '\'' | '`') && !apostrophe {
+            // A Python triple quote: one string, or its start or end when it
+            // runs over more lines.
+            let triple = match c {
+                '"' => "\"\"\"",
+                _ => "'''",
+            };
+            if let Some(body) = rest.strip_prefix(triple) {
+                match body.find(triple) {
+                    Some(end) => {
+                        let spoken = format!("quote {} end quote", words_of(&body[..end]));
+                        p.part(&words_of(&spoken));
+                        i += end + 6;
+                    }
+                    None => {
+                        p.part("quote");
+                        i += 3;
+                    }
+                }
+                continue;
+            }
             if let Some(end) = string_end(s, i, c) {
                 let content = &s[i + 1..end];
                 let spoken = match c {
@@ -721,6 +783,13 @@ fn tokens(s: &str, mode: &Mode, p: &mut Parts) {
             continue;
         }
         if is_word_start(c) {
+            let prefix = string_prefix(rest);
+            if prefix > 0 {
+                p.word(&rest[..prefix]);
+                i += prefix;
+                prefixed = Some(i);
+                continue;
+            }
             // A hyphen (in kebab languages) or an apostrophe between letters
             // stays in the name: `font-size`, `don't`.
             let end = word_end(rest, mode.kebab);

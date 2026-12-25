@@ -1,0 +1,10 @@
+{
+  "event": "StopFailure",
+  "payload": {
+    "session_id": "sess-1",
+    "agent_id": "agent-1",
+    "error": "server_error"
+  },
+  "env": {},
+  "messages": []
+}

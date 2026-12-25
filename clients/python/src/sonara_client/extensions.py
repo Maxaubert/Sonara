@@ -41,8 +41,9 @@ class Channels:
         return self._send("focus", _defined({**extra, "channel": channel}))
 
     def speak(self, channel: str, text: str, mode: Optional[str] = None, interrupt: Optional[bool] = None,
-              label: Optional[str] = None, **extra: Any) -> int:
-        """``speak`` on a channel; the item id."""
+              label: Optional[str] = None, **extra: Any) -> Optional[int]:
+        """``speak`` on a channel; the item id, or None while the message waits
+        in its channel (behind other messages or an announcement)."""
         r = self._send("speak", _defined({**extra, "channel": channel, "text": text, "mode": mode,
                                           "interrupt": interrupt, "label": label}))
         return r["item_id"]
@@ -51,9 +52,10 @@ class Channels:
         """``control`` scoped to a channel."""
         self._send("control", _defined({**extra, "channel": channel, "action": action}))
 
-    def next_channel(self, **extra: Any) -> None:
-        """``control`` ``next_channel``."""
-        self._send("control", _defined({**extra, "action": "next_channel"}))
+    def next_channel(self, **extra: Any) -> Optional[str]:
+        """``control`` ``next_channel``; the channel switched to, or None when
+        no channel is open."""
+        return self._send("control", _defined({**extra, "action": "next_channel"}))["channel"]
 
     def flush(self, **extra: Any) -> dict:
         """``control`` ``flush``: stop only the session being read (the flush hotkey, #228)."""

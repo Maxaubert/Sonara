@@ -12,8 +12,8 @@ use sonarad::lifetime::Lifetime;
 use sonarad::protocol::{Server, Session};
 use sonarad::system_ext::SystemHost;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -85,6 +85,11 @@ fn rig() -> Rig {
 
 /// A rig on `home`, with the settings persisted there.
 fn rig_on(home: PathBuf) -> Rig {
+    let log = log_to(&home);
+    rig_logging(home, log)
+}
+
+fn rig_logging(home: PathBuf, log: sonara_system::LogFn) -> Rig {
     let registry = Registry::default();
     registry.register(Arc::new(FakeEngine::new())).unwrap();
     let (out, rx) = TestOutput::new();
@@ -100,7 +105,7 @@ fn rig_on(home: PathBuf) -> Rig {
         Lifetime::new(Duration::from_secs(30), false),
     )
     .with_config(store)
-    .with_log(log_to(&home))
+    .with_log(log)
     .with_earcons(earcons_of(&home))
     .with_system(SystemHost {
         platform: fake.platform(),
@@ -991,6 +996,110 @@ fn a_hotkeys_set_racing_a_mute_hotkey_never_deadlocks() {
 }
 
 #[test]
+fn two_hotkeys_sets_racing_a_mute_hotkey_never_deadlock() {
+    // F18: the first set joined the action thread while it held the
+    // `hotkeys` lock; the second held the `set` lock, for which a mute
+    // press waited on that thread, and waited for `hotkeys`.
+    let r = rig();
+    let s = r.server.clone();
+    let mut session = Session::http();
+    ok(
+        &s,
+        &mut session,
+        json!({"type": "hello", "extensions": ["system", "agent"], "keep_alive": true}),
+    );
+    r.fake.hold_key(UP);
+    r.fake.press(Action::Restart.id());
+    r.fake.press(Action::Mute.id());
+    std::thread::sleep(Duration::from_millis(50));
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (action, key) in [("pause", "x"), ("faster", "f")] {
+        let (s, tx) = (s.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let reply = call(
+                &s,
+                &mut Session::http(),
+                json!({"type": "set", "key": "hotkeys",
+                       "value": {"action": action, "key": key, "mods": ["win", "alt"]}}),
+            );
+            let _ = tx.send((action, reply));
+        });
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for _ in 0..2 {
+        let (action, reply) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a set hung on the other one");
+        assert_eq!(reply["ok"], true, "{reply}");
+        let b = reply["value"]["bindings"].as_array().unwrap().iter();
+        let b = b.clone().find(|b| b["action"] == action).unwrap();
+        assert_eq!(b["registered"], true, "{reply}");
+    }
+    r.fake.release_key(UP);
+    assert!(eventually(|| saved(&r.home)["mute_level"] == 1));
+}
+
+#[test]
+fn a_stop_restores_other_apps_while_a_hotkey_action_is_blocked() {
+    // F149: the exit waited for the action before it restored them.
+    let t = tmp();
+    let (blocked, block) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(())));
+    let held = block.lock().unwrap();
+    let (b, gate) = (blocked.clone(), block.clone());
+    let r = rig_logging(
+        t.to_path_buf(),
+        Arc::new(move |line: &str| {
+            if line.starts_with("hotkey") {
+                b.store(true, Ordering::SeqCst);
+                drop(gate.lock());
+            }
+        }),
+    );
+    let s = &r.server;
+    let mut h = Session::http();
+    ok(
+        s,
+        &mut h,
+        json!({"type": "hello", "extensions": ["system"], "keep_alive": true}),
+    );
+    for (key, value) in [("audio_mode", json!("duck")), ("duck_level", json!(25))] {
+        ok(
+            s,
+            &mut h,
+            json!({"type": "set", "key": key, "value": value}),
+        );
+    }
+    ok(s, &mut h, json!({"type": "speak", "text": "Long."}));
+    start_playing(&r.out);
+    assert!(eventually(|| ducked(&r.fake)));
+    r.fake.press(Action::NextChannel.id());
+    assert!(eventually(|| blocked.load(Ordering::SeqCst)));
+    let system = s.system().unwrap().clone();
+    let stop = std::thread::spawn(move || system.shutdown());
+    let back = eventually(|| restored(&r.fake));
+    drop(held);
+    stop.join().unwrap();
+    assert!(back, "restored only once the action ended");
+}
+
+#[test]
+fn a_broken_keymap_file_is_reported_in_the_problems() {
+    // F52: doctor shows them.
+    let r = rig();
+    std::fs::write(r.home.join("keymap.json"), "{ not json").unwrap();
+    let mut h = Session::http();
+    ok(
+        &r.server,
+        &mut h,
+        json!({"type": "hello", "extensions": ["system"]}),
+    );
+    let g = ok(&r.server, &mut h, json!({"type": "get", "key": "hotkeys"}));
+    let problems = g["value"]["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].as_str().unwrap().contains("not valid JSON"));
+}
+
+#[test]
 fn persisted_settings_apply_when_each_layer_starts() {
     let home = tmp();
     std::fs::write(
@@ -1517,6 +1626,44 @@ fn the_read_mode_is_a_persisted_agent_key_and_an_old_minqueue_maps_to_it() {
     assert_eq!(g["value"], "immediate");
 }
 
+#[test]
+fn the_read_mode_that_final_replaced_is_kept_across_a_restart() {
+    let home = tmp();
+    let start = |home: &std::path::Path| {
+        let r = rig_on(home.to_path_buf());
+        let mut h = Session::http();
+        ok(
+            &r.server,
+            &mut h,
+            json!({"type": "hello", "extensions": ["agent"]}),
+        );
+        (r, h)
+    };
+    let before = json!({"type": "get", "key": "read_mode_before_final"});
+    let set = |mode: &str| json!({"type": "set", "key": "read_mode", "value": mode});
+    {
+        let (r, mut h) = start(&home);
+        // Never set: nothing is kept, the default answers.
+        ok(&r.server, &mut h, set("final"));
+        assert_eq!(saved(&home), json!({"read_mode": "final"}));
+        assert_eq!(ok(&r.server, &mut h, before.clone())["value"], "done");
+        ok(&r.server, &mut h, set("queue"));
+        ok(&r.server, &mut h, set("final"));
+        ok(&r.server, &mut h, set("final"));
+    }
+    let (r, mut h) = start(&home);
+    assert_eq!(ok(&r.server, &mut h, before)["value"], "queue");
+    let refused = r
+        .server
+        .handle(
+            &mut h,
+            &json!({"type": "set", "key": "read_mode_before_final", "value": "done"}),
+        )
+        .reply;
+    assert_eq!(refused["error"]["code"], "E_BAD_REQUEST", "{refused}");
+    assert_eq!(saved(&home)["read_mode_before_final"], "queue");
+}
+
 /// Kokoro as `sonarad` builds it, but without downloads, ONNX Runtime or a
 /// model: it speaks with its fallback (the fake engine) and lists its voices.
 fn offline_kokoro(home: &std::path::Path) -> sonara_engine::kokoro::Kokoro {
@@ -1619,6 +1766,30 @@ fn shutdown_stops_reading_refuses_more_and_asks_to_exit() {
     assert!(matches!(out.after, sonarad::protocol::After::Exit));
     let busy = call(s, &mut session, json!({"type": "speak", "text": "More."}));
     assert_eq!(busy["error"]["code"], "E_BUSY", "{busy}");
+}
+
+#[test]
+fn shutdown_starts_no_other_unread_text() {
+    // Only the reader was stopped: the channels then fed it the next
+    // session's text, which was heard until the process ended.
+    for extensions in [json!(["system", "channels"]), json!(["system", "agent"])] {
+        let r = rig();
+        let s = &r.server;
+        let mut session = Session::http();
+        ok(
+            s,
+            &mut session,
+            json!({"type": "hello", "extensions": extensions}),
+        );
+        two_sessions(&r, &mut session);
+        let out = s.handle(&mut session, &json!({"type": "shutdown"}));
+        assert_eq!(out.reply["ok"], true, "{}", out.reply);
+        let end = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < end {
+            assert_eq!(playing(s), None, "{extensions}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[test]
@@ -2200,4 +2371,76 @@ async fn the_end_of_the_windows_session_restores_other_apps() {
         .unwrap();
     assert!(restored(&r.fake));
     assert!(!r.home.join("state").join("duck_state.json").exists());
+}
+
+#[test]
+fn the_flush_hotkey_without_the_agent_reports_the_scope_the_protocol_does() {
+    // F118: the two had their own copy of the dispatch, and the hotkey's
+    // named no scope.
+    let r = rig();
+    let mut h = Session::http();
+    ok(
+        &r.server,
+        &mut h,
+        json!({"type": "hello", "extensions": ["system", "channels"], "keep_alive": true}),
+    );
+    let f = ok(
+        &r.server,
+        &mut h,
+        json!({"type": "control", "action": "flush"}),
+    );
+    assert_eq!(f["scope"], "session");
+    hold(&r, Action::Flush, DOWN);
+    assert!(
+        eventually(|| log_of(&r).contains("hotkey flush idle scope=session")),
+        "{}",
+        log_of(&r)
+    );
+}
+
+#[test]
+fn tapping_up_leaves_a_code_block_backwards() {
+    // F122: from the announcement or the first line every tap repeated the
+    // same piece; the text before the block was out of reach.
+    let r = rig();
+    let s = &r.server;
+    let mut h = Session::http();
+    ok(
+        s,
+        &mut h,
+        json!({"type": "hello", "extensions": ["system", "agent"], "keep_alive": true}),
+    );
+    ok(
+        s,
+        &mut h,
+        json!({"type": "set", "key": "verbosity", "value": "read_code"}),
+    );
+    ok(
+        s,
+        &mut h,
+        json!({"type": "channel_open", "channel": "a", "label": "web-app"}),
+    );
+    let text = "Here it is.\n\n```python\na = 1\nb = 2\n```\n\nDone.";
+    ok(
+        s,
+        &mut h,
+        json!({"type": "stream", "channel": "a", "delta": text, "final": true}),
+    );
+    ok(s, &mut h, json!({"type": "turn_end", "channel": "a"}));
+    let at = |start: &str| {
+        assert!(
+            eventually(|| playing(s).is_some_and(|t| t.starts_with(start))),
+            "{start}: {:?}",
+            playing(s)
+        );
+    };
+    at("Here it is.");
+    for start in ["Python code", "Line one", "Line two"] {
+        r.fake.press(Action::Flush.id());
+        at(start);
+    }
+    for start in ["Line one", "Python code", "Here it is."] {
+        r.fake.press(Action::Restart.id());
+        at(start);
+    }
 }

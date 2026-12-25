@@ -1,0 +1,8 @@
+# What builds and checks the published Python package
+# (packaging/build_packages.py), pinned: release.yml and ci.yml install this
+# file, and the isolated build takes its setuptools from it (PIP_CONSTRAINT).
+# Versions that run on Python 3.9, which ci.yml's clients job uses.
+# Dependabot updates them.
+build==1.4.4
+setuptools==82.0.1
+twine==6.2.0

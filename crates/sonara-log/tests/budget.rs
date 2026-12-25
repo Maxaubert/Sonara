@@ -274,6 +274,28 @@ fn two_writer_processes_lose_and_duplicate_nothing_across_rotations() {
 }
 
 #[test]
+fn the_total_waits_for_a_writer_that_holds_the_lock() {
+    let dir = tmp("total-lock");
+    let log = LogDir::new(&dir).with_wait(Duration::from_secs(10));
+    log.append("a", "one").unwrap();
+    // Another writer mid-rotation: it holds the lock, and the folder shows
+    // the same segment under two names until it lets go.
+    let held = std::fs::File::open(dir.join(LOCK_FILE)).unwrap();
+    held.lock().unwrap();
+    let twin = log.segment_path("a", 1);
+    std::fs::copy(log.path("a"), &twin).unwrap();
+    let reader = {
+        let log = log.clone();
+        std::thread::spawn(move || log.total())
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::remove_file(&twin).unwrap();
+    held.unlock().unwrap();
+    assert_eq!(reader.join().unwrap(), 4, "each segment counted once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn two_writer_processes_stay_under_the_budget_and_keep_a_fifo_tail() {
     let dir = tmp("procs-budget");
     run_children(&dir, 600, 3_000, 12_000);

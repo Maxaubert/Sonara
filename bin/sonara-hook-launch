@@ -11,7 +11,8 @@
 # the event (bin/sonara-runtime.sh: upgrades go one way); the payload on
 # stdin passes through. That path uses shell builtins only (no fork), so a
 # hook stays fast. sonara-hook starts sonarad itself when none answers
-# (--standalone: it stays up while the plugin is in use).
+# (--standalone: it stays up while the plugin is in use), so a folder that
+# lost sonarad counts as not installed.
 #
 # When none is installed (first use, or a plugin update needs a new
 # release), it starts the bootstrap ONCE in the background (a lock folder
@@ -58,8 +59,8 @@ agy_exit() {
 root="$base/runtime"
 sonara_rt=""
 if . "$here/sonara-runtime.sh" 2>/dev/null; then
-    sonara_pick_runtime "$root" "$ver" "sonara-hook$x"
-elif [ -f "$root/$ver/sonara-hook$x" ]; then
+    sonara_pick_runtime "$root" "$ver" "sonara-hook$x" "sonarad$x"
+elif [ -f "$root/$ver/sonara-hook$x" ] && [ -f "$root/$ver/sonarad$x" ]; then
     sonara_rt="$ver"
 fi
 if [ -n "$sonara_rt" ]; then

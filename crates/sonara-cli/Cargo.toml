@@ -16,11 +16,11 @@ sonara-client.workspace = true
 serde_json.workspace = true
 
 # Credential Manager (uninstall removes the external engine keys) and the
-# console (a key prompt without echo).
+# console (a key prompt without echo); the process named in runtime.json.
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_Console"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_Console", "Win32_System_Threading"] }
 
-# The key prompt without echo (termios).
+# The key prompt without echo (termios); the process named in runtime.json.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

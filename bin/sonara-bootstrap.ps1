@@ -18,9 +18,11 @@
        go one way; with -NoStart all stay, as their runtime may still run).
   bin/sonara-hook-launch runs it in the background from a hook (with -Lock,
   the lock folder it took, removed here when done); bin/sonara runs it in
-  the foreground before a slash command. A failure is logged to
+  the foreground before a slash command. A failure (also a program that is
+  gone again after step 4) is logged to
   <home>\logs\bootstrap.log and recorded in runtime\.bootstrap.failed, so
-  hooks retry only after a few minutes.
+  hooks retry only after a few minutes. A stop made while it runs from a
+  hook (<home>\stopped) ends it without installing or starting anything.
 #>
 param(
   [Parameter(Mandatory = $true)][string]$Version,
@@ -70,6 +72,29 @@ function Test-OlderVersion([string]$Name, [string]$Than) {
   return ([version]$Name) -lt ([version]$Than)
 }
 
+function Test-Installed([string]$Dir) {
+  # A folder that lost one of the programs (antivirus) is no install.
+  foreach ($exe in "sonara-hook.exe", "sonara.exe", "sonarad.exe") {
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir $exe))) { return $false }
+  }
+  return $true
+}
+
+function Test-Stopped {
+  # The user turned Sonara off after a hook started this. A command the
+  # user runs (-NoStart) installs all the same.
+  return (-not $NoStart) -and (Test-Path -LiteralPath (Join-Path $HomeDir "stopped"))
+}
+
+function Remove-Leftovers {
+  # Folders of installs that were killed. One that still runs is younger.
+  foreach ($dir in Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue) {
+    if ($dir.Name -notmatch '^\.(staging|broken)-') { continue }
+    if ($dir.LastWriteTimeUtc -gt [DateTime]::UtcNow.AddHours(-1)) { continue }
+    Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Save-Url([string]$Url, [string]$Path) {
   $client = New-Object System.Net.WebClient
   try { $client.DownloadFile($Url, $Path) } finally { $client.Dispose() }
@@ -86,9 +111,20 @@ function Get-Sha256([string]$Path) {
   }
 }
 
+function Move-Folder([string]$From, [string]$To) {
+  # A virus scan of files just written or removed holds the folder a moment.
+  for ($i = 1; ; $i++) {
+    try { [IO.Directory]::Move($From, $To); return } catch {
+      if ($i -ge 10) { throw }
+      Start-Sleep -Milliseconds 300
+    }
+  }
+}
+
 function Install-Runtime {
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   New-Item -ItemType Directory -Force -Path $Root | Out-Null
+  Remove-Leftovers
   $staging = Join-Path $Root (".staging-" + [guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Path $staging | Out-Null
   try {
@@ -106,20 +142,25 @@ function Install-Runtime {
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
     $hook = Get-ChildItem -Path $unpacked -Recurse -Filter "sonara-hook.exe" | Select-Object -First 1
     if (-not $hook) { throw "$Name holds no sonara-hook.exe" }
+    if (-not (Test-Installed $hook.Directory.FullName)) { throw "$Name lacks sonara.exe or sonarad.exe" }
+    if (Test-Stopped) { return }
     # Another bootstrap may have installed it meanwhile, and started it:
     # that install stays.
-    if (Test-Path (Join-Path $Dest "sonara-hook.exe")) {
+    if (Test-Installed $Dest) {
       Write-Log "The Sonara runtime $Version was installed meanwhile; keeping it"
       return
     }
     if (Test-Path $Dest) {
-      # A broken earlier install: renamed aside in one step (which fails
-      # while a program in it runs), never deleted file by file in place.
+      # A broken earlier install: renamed aside in one step, never deleted
+      # file by file in place. A sonarad that runs from it goes on: Windows
+      # renames the folder under it, and it finds its libraries by the old
+      # path, now the new install. Its own file stays in the renamed folder
+      # until a later install removes that.
       $aside = Join-Path $Root (".broken-" + [guid]::NewGuid().ToString("N"))
-      [IO.Directory]::Move($Dest, $aside)
+      Move-Folder $Dest $aside
       Remove-Item -Recurse -Force $aside -ErrorAction SilentlyContinue
     }
-    [IO.Directory]::Move($hook.Directory.FullName, $Dest)
+    Move-Folder $hook.Directory.FullName $Dest
     Write-Log "Installed the Sonara runtime $Version in $Dest"
   } finally {
     Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
@@ -128,14 +169,21 @@ function Install-Runtime {
 
 $code = 0
 try {
-  if (-not (Test-Path (Join-Path $Dest "sonara-hook.exe"))) { Install-Runtime }
+  if (Test-Installed $Dest) {
+    Write-Log "The Sonara runtime $Version is already installed in $Dest"
+  } else {
+    Install-Runtime
+  }
   Remove-Item -Force $Failed -ErrorAction SilentlyContinue
   # With -NoStart nothing replaces a runtime still running from an older
   # folder, so the older folders stay (`sonara start` removes them once it
   # has replaced that runtime). SONARA_BOOTSTRAP_START=0 (tests) skips only
   # the start.
   $started = -not $NoStart
-  if (-not $NoStart -and $env:SONARA_BOOTSTRAP_START -ne "0") {
+  if (Test-Stopped) {
+    Write-Log "Sonara was stopped meanwhile: not started"
+    $started = $false
+  } elseif (-not $NoStart -and $env:SONARA_BOOTSTRAP_START -ne "0") {
     # Native stderr lines are error records in Windows PowerShell: with
     # "Stop" in force the first one would end the script.
     $ErrorActionPreference = "Continue"
@@ -146,6 +194,11 @@ try {
       Write-Log "sonara start exited with $LASTEXITCODE"
       $started = $false
     }
+  }
+  # Antivirus may take a program away again as soon as it is installed or
+  # started: a failure like any other, or every hook would download again.
+  if (-not (Test-Stopped) -and -not (Test-Installed $Dest)) {
+    throw "a program is gone from $Dest right after the install (antivirus?)"
   }
   # Remove older releases once this one runs (a folder still in use stays
   # and the next `sonara start` removes it). Upgrades go one way: a newer
@@ -164,10 +217,14 @@ try {
 } catch {
   $code = 1
   Write-Log "Sonara runtime $Version not installed: $_"
-  try {
-    New-Item -ItemType Directory -Force -Path $Root | Out-Null
-    [IO.File]::WriteAllText($Failed, (Get-Date).ToString("o") + " $_")
-  } catch { }
+  # An uninstall meanwhile removed the folder: it is not made again.
+  if (-not (Test-Stopped)) {
+    $why = "$_"
+    try {
+      New-Item -ItemType Directory -Force -Path $Root | Out-Null
+      [IO.File]::WriteAllText($Failed, (Get-Date).ToString("o") + " $why")
+    } catch { }
+  }
 } finally {
   if ($Lock) { Remove-Item -Recurse -Force $Lock -ErrorAction SilentlyContinue }
 }

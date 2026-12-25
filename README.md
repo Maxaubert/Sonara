@@ -103,6 +103,17 @@ in a browser, Podcasts); macOS asks once whether Sonara may control Music or Spo
 other apps is not available on macOS. Details:
 [Getting started on macOS](docs/user/getting-started.md#on-macos).
 
+**Antigravity CLI.** Sonara also has a plugin for the Antigravity CLI (`agy`). It uses the same runtime, settings and
+hotkeys. Get the repository and install its folder:
+
+```
+git clone --depth 1 https://github.com/Maxaubert/Sonara
+agy plugin install ./Sonara
+```
+
+Then restart `agy`. Details:
+[Getting started](docs/user/getting-started.md#antigravity-cli).
+
 **Defaults**
 
 | Setting | Default |

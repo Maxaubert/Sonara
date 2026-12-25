@@ -439,23 +439,38 @@ pub fn read_key() -> Result<String, String> {
     Ok(key)
 }
 
+/// The console mode of `h`. A terminal of Git Bash (mintty) without a pseudo
+/// console is a pipe, although `is_terminal` says yes: its echo cannot be
+/// turned off.
+#[cfg(windows)]
+fn console_mode(
+    h: windows::Win32::Foundation::HANDLE,
+) -> Result<windows::Win32::System::Console::CONSOLE_MODE, String> {
+    let mut mode = windows::Win32::System::Console::CONSOLE_MODE(0);
+    // SAFETY: a handle of this process and a valid out pointer.
+    unsafe { windows::Win32::System::Console::GetConsoleMode(h, &mut mode) }.map_err(|_| {
+        "this terminal cannot hide the key while you type it. Use PowerShell or cmd, run the \
+         command through winpty, pipe the key in, or add it on the settings page"
+            .to_string()
+    })?;
+    Ok(mode)
+}
+
 #[cfg(windows)]
 fn prompt_hidden(prompt: &str) -> Result<String, String> {
     use std::io::{BufRead, Write};
     use windows::Win32::System::Console::{
-        GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE, ENABLE_ECHO_INPUT,
-        STD_INPUT_HANDLE,
+        GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
     };
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
     // SAFETY: the process's own stdin handle; the mode is restored below.
     let restore = unsafe {
         let h = GetStdHandle(STD_INPUT_HANDLE).map_err(|e| e.to_string())?;
-        let mut mode = CONSOLE_MODE(0);
-        GetConsoleMode(h, &mut mode).map_err(|e| e.to_string())?;
+        let mode = console_mode(h)?;
         SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT).map_err(|e| e.to_string())?;
         (h, mode)
     };
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
     let mut line = String::new();
     let read = std::io::stdin().lock().read_line(&mut line);
     // SAFETY: as above.
@@ -510,6 +525,18 @@ mod tests {
 
     fn p(args: &[&str]) -> Result<Action, String> {
         parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_terminal_that_cannot_hide_the_key_says_what_to_do() {
+        use std::os::windows::io::AsRawHandle;
+        // Git Bash's terminal without a pseudo console: a pipe.
+        let (r, _w) = std::io::pipe().unwrap();
+        let e = console_mode(windows::Win32::Foundation::HANDLE(r.as_raw_handle())).unwrap_err();
+        for way in ["PowerShell", "winpty", "pipe the key in", "settings page"] {
+            assert!(e.contains(way), "{e}");
+        }
     }
 
     #[test]

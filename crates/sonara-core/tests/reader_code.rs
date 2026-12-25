@@ -299,3 +299,17 @@ fn text_in_its_spoken_form_is_cut_into_sentences_and_not_read_again() {
         ["One point five. Done!\n\nNext one."]
     );
 }
+
+#[test]
+fn the_state_says_whether_a_code_line_lies_before() {
+    // F122: on the announcement and the first line there is no line to go
+    // back to, and `PreviousLine` repeats the same one.
+    let mut h = Host::new();
+    h.speak(&block());
+    let mut before = Vec::new();
+    while let Some(np) = h.state().now_playing {
+        before.push(np.line_before);
+        h.finish_chunk();
+    }
+    assert_eq!(before, [false, false, false, true, true, false, false]);
+}

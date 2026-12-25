@@ -5,9 +5,9 @@
 //! subformat), any channel count and sample rate. Every format is converted
 //! to 16-bit samples (engines write 16-bit; user earcons may be anything a
 //! sound editor saves). Unknown
-//! chunks (LIST, fact...) are skipped. A `data` size larger than the bytes
-//! present (streamed WAVs write 0 or 0xFFFFFFFF there) is clamped to what is
-//! there, and a trailing partial sample is dropped.
+//! chunks (LIST, fact...) are skipped. A `data` size of 0 or larger than
+//! the bytes present (streamed WAVs write 0 or 0xFFFFFFFF there) means what
+//! is there, and a trailing partial sample is dropped.
 use crate::{Error, PcmChunk, Result};
 
 const FORMAT_PCM: u16 = 1;
@@ -77,8 +77,12 @@ pub fn decode(bytes: &[u8]) -> Result<PcmChunk> {
     let mut format: Option<Format> = None;
     while at + 8 <= bytes.len() {
         let id = &bytes[at..at + 4];
-        let size = u32_at(bytes, at + 4).unwrap_or(0) as usize;
         let start = at + 8;
+        let size = match u32_at(bytes, at + 4).unwrap_or(0) as usize {
+            // A streamed WAV whose writer never filled in the size.
+            0 if id == b"data" => bytes.len() - start,
+            n => n,
+        };
         let end = start.saturating_add(size).min(bytes.len());
         let body = &bytes[start..end];
         if id == b"fmt " {
@@ -296,6 +300,13 @@ mod tests {
         let mut b = ONECORE_MONO.to_vec();
         b[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         b.push(0x42); // half a sample
+        assert_eq!(decode(&b).unwrap().samples, vec![0, 1, -1, 32767]);
+    }
+
+    #[test]
+    fn a_data_size_of_zero_means_the_bytes_that_are_there() {
+        let mut b = ONECORE_MONO.to_vec();
+        b[40] = 0;
         assert_eq!(decode(&b).unwrap().samples, vec![0, 1, -1, 32767]);
     }
 

@@ -13,7 +13,9 @@
 //!   the old defaults `duck_level: 20` and `summary_timeout: 20` count as
 //!   unset. The cue voice and fast cues are not carried over: the runtime
 //!   speaks its control cues in the voice in force. `background_policy`
-//!   `earcon_only` stays the default; any other value is `all`.
+//!   `earcon_only` is imported from a format 2 file; in an older file it
+//!   counts as unset, so the runtime's default (`all`) applies. Any other
+//!   value is `all`.
 //! - `keymap.json`: `nav_start` is `restart`, `next_session` is
 //!   `next_channel`; a binding with a key or modifier the runtime lacks is
 //!   left out (and noted). Only when the home has no `keymap.json` yet.

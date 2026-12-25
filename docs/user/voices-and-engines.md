@@ -25,6 +25,8 @@ Default voice: `af_sarah`.
 | Checked | Against pinned SHA-256 values |
 | After download | Runs fully offline (Microsoft's ONNX Runtime, shipped in the runtime zip) |
 | Interrupted download | Resumes. A failed one is retried later |
+| Language | English only. A sentence with no English word (Russian, Greek, Chinese, Japanese) is skipped and logged as failed: use a Windows voice or an external engine for other languages |
+| Memory | About 700 MB while in use. The model is unloaded after 30 minutes without speech and loads again at the next turn (about a second) |
 
 Until Kokoro is ready, Sonara speaks with a Windows voice. `/sonara:doctor` shows the download progress.
 
@@ -156,7 +158,7 @@ Every added engine has **Send to the engine** (`--send-mode` on the CLI).
 Details for `message`:
 
 - The text before a question is one request, and the question is its own short one. With *Reading: Immediately*, each paragraph is one request.
-- Audio plays as it arrives (Gemini, ElevenLabs, OpenAI with `pcm`, Cartesia), so reading starts with the first audio.
+- Audio plays as it arrives (Gemini, ElevenLabs, OpenAI, Azure, Cartesia, Deepgram), so reading starts with the first audio.
 - Holding Up reads the message again without a new request.
 - A very long message is split only past the provider's limit (at paragraphs, then sentences). `--option chunk_chars=<n>` lowers it.
 - Skipping, flushing or a new prompt cancels a message that is still arriving. A provider that already started may still bill that one request.

@@ -18,6 +18,7 @@
 use crate::agent_ext;
 use crate::channels_ext;
 use crate::config::Store;
+use crate::controls::Controls;
 use crate::cues::{self, Cues};
 use crate::protocol::{bad, opt_str, reader_failure, After, Handled};
 use crate::quiet::{Change, Quiet};
@@ -27,7 +28,7 @@ use sonara_agent::{Back, Earcon, FlushReport, FlushScope, Flushed, Forward, Nav,
 use sonara_reader::{Control, Key, ReaderHandle, Registry, RATE_MAX, RATE_MIN};
 use sonara_system::audio::{AudioConfig, AudioControl, AudioMode};
 use sonara_system::hotkeys::{Hotkeys, Press};
-use sonara_system::keymap::{self, Action};
+use sonara_system::keymap::{self, Action, Keymap, Resolved};
 use sonara_system::{LogFn, Platform};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -169,11 +170,17 @@ impl HotkeyTarget {
             .record("mute_level", &json!(a.settings().mute_level));
     }
 
-    fn control(&self, c: Control) -> Result<(), String> {
-        match self.channels.get() {
-            Some(ch) => ch.control(c, None).map_err(|e| e.to_string()),
-            None => self.reader.control(c).map_err(|e| e.to_string()),
+    /// The layers an action acts on, shared with the protocol's `control`.
+    fn controls(&self) -> Controls<'_> {
+        Controls {
+            reader: &self.reader,
+            channels: self.channels.get(),
+            agent: self.agent.get(),
         }
+    }
+
+    fn control(&self, c: Control) -> Result<(), String> {
+        self.controls().control(c).map_err(|e| e.message)
     }
 
     fn earcon(&self, e: Earcon) {
@@ -195,15 +202,6 @@ impl HotkeyTarget {
         }
     }
 
-    fn busy(&self) -> bool {
-        let reader = self
-            .reader
-            .state()
-            .map(|s| s.now_playing.is_some() || s.queued > 0)
-            .unwrap_or(false);
-        reader || self.channels.get().is_some_and(|c| !c.is_idle())
-    }
-
     /// A channel's label, else its id.
     fn session_label(&self, channel: &str) -> String {
         self.channels
@@ -219,13 +217,10 @@ impl HotkeyTarget {
         sonara_system::log::value(&self.session_label(channel))
     }
 
-    /// A code line is playing (#295): the arrow keys move by code line.
-    fn in_code(&self) -> bool {
-        self.reader
-            .state()
-            .ok()
-            .and_then(|s| s.now_playing)
-            .is_some_and(|np| np.code)
+    /// What the reader reads now. In code (#295) the arrow keys move by
+    /// code line.
+    fn now_playing(&self) -> Option<sonara_reader::NowPlaying> {
+        self.reader.state().ok().and_then(|s| s.now_playing)
     }
 
     /// Where a question move landed, for the log; the edge chimes.
@@ -246,10 +241,11 @@ impl HotkeyTarget {
     }
 
     /// A tap on Left (#307): the code line before, the question before
-    /// (from question 2 on), else back one section (`back`).
+    /// (from question 2 on), else back one section (`back`), so a tap on a
+    /// block's announcement or first line leaves the block.
     /// Every move plays the step tick (#328); the edge plays `nav_edge`.
     fn previous_section(&self) -> Result<Option<String>, String> {
-        if self.in_code() {
+        if self.now_playing().is_some_and(|np| np.line_before) {
             self.control(Control::PreviousLine)?;
             self.earcon(Earcon::Step);
             return Ok(Some("line".into()));
@@ -274,7 +270,7 @@ impl HotkeyTarget {
     /// A tap on Right (#307): the next code line, the next question, else
     /// on one section; nothing to move to chimes the edge.
     fn next_section(&self) -> Result<Option<String>, String> {
-        if self.in_code() {
+        if self.now_playing().is_some_and(|np| np.code) {
             self.control(Control::NextLine)?;
             self.earcon(Earcon::Step);
             return Ok(Some("line".into()));
@@ -371,16 +367,8 @@ impl HotkeyTarget {
 
     /// Back one section (#299), as `control back`.
     fn back(&self) -> Result<Option<String>, String> {
-        let done = match (self.agent.get(), self.channels.get()) {
-            (Some(a), _) => a.back().map_err(|e| e.to_string())?,
-            (None, Some(ch)) => ch.back().map_err(|e| e.to_string())?,
-            // No channels: the reader's own previous chunk.
-            (None, None) => {
-                self.control(Control::Previous)?;
-                return Ok(None);
-            }
-        };
-        Ok(Some(self.back_detail(&done)))
+        let done = self.controls().back().map_err(|e| e.message)?;
+        Ok(done.map(|b| self.back_detail(&b)))
     }
 
     /// The mute hotkey: a tap toggles muted and unmuted, a hold goes to super
@@ -430,23 +418,18 @@ impl HotkeyTarget {
     /// for `Mute` (else one starts here).
     fn apply(&self, action: Action, change: Option<Change<'_>>) -> Result<Option<String>, String> {
         match action {
-            Action::Restart => match self.agent.get() {
-                // A message with a question set is read again from the
-                // top, with question 1 (#283); else as before.
-                Some(a) => match a.restart().map_err(|e| e.to_string())? {
-                    Some(ch) => {
-                        let set = a.question_set(&ch);
-                        Ok(Some(match set {
-                            Some((_, n)) => {
-                                format!("session={} question=1/{n}", self.session_value(&ch))
-                            }
-                            None => format!("session={}", self.session_value(&ch)),
-                        }))
-                    }
-                    None => Ok(None),
-                },
-                None => self.control(Control::Restart).map(|_| None),
-            },
+            Action::Restart => {
+                let Some(ch) = self.controls().restart().map_err(|e| e.message)? else {
+                    return Ok(None);
+                };
+                let session = self.session_value(&ch);
+                Ok(Some(
+                    match self.agent.get().and_then(|a| a.question_set(&ch)) {
+                        Some((_, n)) => format!("session={session} question=1/{n}"),
+                        None => format!("session={session}"),
+                    },
+                ))
+            }
             // Taps (#307; `perform` routes the holds).
             Action::NextQuestion => self.next_section(),
             Action::PreviousQuestion => self.previous_section(),
@@ -462,39 +445,7 @@ impl HotkeyTarget {
                 Ok(Some(if s.paused { "resumed" } else { "paused" }.into()))
             }
             Action::Flush => {
-                // Flush (#228): stop only the session being read (its
-                // item, unread text and summary work); the other sessions
-                // are read next as usual. Mute silences everything.
-                // Without channels it is `control stop`, as before.
-                let (flushed, scope) = match (self.agent.get(), self.channels.get()) {
-                    (Some(a), _) => (
-                        a.flush().map_err(|e| e.to_string())?,
-                        Some(a.settings().flush_scope),
-                    ),
-                    (None, Some(ch)) => (
-                        FlushReport {
-                            flushed: ch.stop_reading("flush").map_err(|e| e.to_string())?,
-                            others: Vec::new(),
-                        },
-                        None,
-                    ),
-                    (None, None) => {
-                        let had = self.busy();
-                        self.control(Control::Stop)?;
-                        let f = if had {
-                            Flushed::Direct
-                        } else {
-                            Flushed::Nothing
-                        };
-                        (
-                            FlushReport {
-                                flushed: f,
-                                others: Vec::new(),
-                            },
-                            None,
-                        )
-                    }
-                };
+                let (flushed, scope) = self.controls().flush().map_err(|e| e.message)?;
                 Ok(Some(self.flush_detail(&flushed, scope)))
             }
             Action::Mute => self.mute(Press::Tap, change),
@@ -754,11 +705,11 @@ impl SystemExt {
     }
 
     fn start_hotkeys(&self) {
-        let mut slot = self.hotkeys.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(mut old) = slot.take() {
-            old.stop();
-        }
-        let (bindings, problems) = keymap::resolve(&keymap::load(&self.keymap_path));
+        // Never under the `hotkeys` lock: this joins the action thread,
+        // which may wait for the `set` lock, whose holder may wait for
+        // `hotkeys` (`hotkeys_json`). `transition` keeps starts apart.
+        self.stop_hotkeys();
+        let (_, bindings, problems) = self.keymap();
         for p in problems {
             eprintln!("sonarad: keymap: {p}");
         }
@@ -781,7 +732,19 @@ impl SystemExt {
                 c.error,
             );
         }
-        *slot = Some(hk);
+        *self.hotkeys.lock().unwrap_or_else(|p| p.into_inner()) = Some(hk);
+    }
+
+    /// The keymap, its hotkeys ready to register, and what is wrong with
+    /// `keymap.json`.
+    fn keymap(&self) -> (Keymap, Vec<Resolved>, Vec<String>) {
+        let km = keymap::load(&self.keymap_path);
+        let (resolved, skipped) = keymap::resolve(&km);
+        let problems = keymap::file_problem(&self.keymap_path)
+            .into_iter()
+            .chain(skipped)
+            .collect();
+        (km, resolved, problems)
     }
 
     fn stop_hotkeys(&self) {
@@ -795,28 +758,28 @@ impl SystemExt {
         }
     }
 
-    /// The keymap changed: register again while armed.
-    fn reload_hotkeys(&self) {
-        let _t = self.lock_transition();
-        if self.is_armed() {
-            self.start_hotkeys();
-        }
-    }
-
     /// After a `set hotkeys` took effect, outside the `set` lock: register
     /// the new keymap and return `get hotkeys`. Stopping the old hotkeys
     /// joins their action thread, which may be waiting for the `set` lock
     /// in `perform` (a rate or mute press), so this never runs under it.
     pub fn hotkeys_set(&self) -> Value {
-        self.reload_hotkeys();
+        let _t = self.lock_transition();
+        if self.is_armed() {
+            self.start_hotkeys();
+        }
+        // Still in the transition: another set must not have stopped them.
         self.hotkeys_json()
     }
 
-    /// The runtime exits: release the hotkeys and restore other apps.
+    /// The runtime exits: restore other apps, then release the hotkeys
+    /// (that waits for a hotkey action that may be blocked).
     pub fn shutdown(&self) {
-        self.stop_hotkeys();
-        self.cues.shutdown();
         self.audio.shutdown();
+        {
+            let _t = self.lock_transition();
+            self.stop_hotkeys();
+        }
+        self.cues.shutdown();
     }
 
     /// Speak a control cue (module docs), once the extension is enabled.
@@ -841,8 +804,7 @@ impl SystemExt {
     /// `get hotkeys`: the bindings, what is registered, the key names and
     /// the AltGr warnings.
     pub fn hotkeys_json(&self) -> Value {
-        let km = keymap::load(&self.keymap_path);
-        let (resolved, problems) = keymap::resolve(&km);
+        let (km, resolved, problems) = self.keymap();
         let altgr = keymap::altgr_conflicts(&resolved, self.platform.layout.as_ref());
         let slot = self.hotkeys.lock().unwrap_or_else(|p| p.into_inner());
         let active = slot.is_some();
@@ -921,7 +883,13 @@ impl SystemExt {
         let value = match key {
             "audio_mode" => json!(s.mode.as_str()),
             "duck_level" => json!(s.duck_level),
-            "hotkeys" => self.hotkeys_json(),
+            "hotkeys" => {
+                // A `get` waits for a restart of the hotkeys, so it never
+                // shows them as off meanwhile. A `set` holds the `set` lock
+                // and must not (`start_hotkeys`).
+                let _t = value.is_none().then(|| self.lock_transition());
+                self.hotkeys_json()
+            }
             "runtime" => self.runtime_json(),
             _ => json!(self.settings_url),
         };

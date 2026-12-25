@@ -72,6 +72,9 @@ pub struct NowPlaying {
     /// The chunk is code (#295): a block's announcement or one of its
     /// lines.
     pub code: bool,
+    /// The chunk is code and the one before it is a code line, so
+    /// `Control::PreviousLine` has a line to go to.
+    pub line_before: bool,
 }
 
 /// A snapshot of the reader. `seq` is the sequence number of the last
@@ -157,6 +160,12 @@ pub enum AudioEvent {
     /// Synthesis or playback of the chunk failed. A synthesis failure is
     /// reported when the chunk's `PlayChunk` arrives, under that `gen`.
     Failed {
+        gen: u64,
+        reason: String,
+    },
+    /// The output device went away while the chunk was loaded (its audio is
+    /// fine): the reader plays the chunk again, once, on the next device.
+    DeviceLost {
         gen: u64,
         reason: String,
     },

@@ -181,7 +181,7 @@ Summary of `LICENSING.md`: you may sell your app, keep it closed-source, choose 
 
 ## Publishing the packages (maintainers)
 
-Releases are cut by `release.yml` once CI (`ci.yml`) passed on a push to `main` (#250). Two build jobs run in parallel:
+Releases are cut by `release.yml` once the required jobs of CI (`ci.yml`) passed on a push to `main` (#250); a red advisory job (`macos`, `e2e`) is only a warning. Two build jobs run in parallel:
 
 - `build-windows` builds `sonarad.exe`, `sonara-hook.exe` and `sonara.exe` (release), stages `onnxruntime.dll` (fetched by URL, pinned SHA-256) and the VC++ runtime next to them (`packaging/runtime_dlls.py`) and packs `sonara-runtime-win-x64-<version>.zip` (`packaging/release_zip.py --platform win-x64`).
 - `build-macos` (on `macos-latest`, `MACOSX_DEPLOYMENT_TARGET=14.0`) builds `sonarad`, `sonara-hook` and `sonara`, stages `libonnxruntime.dylib` (pinned SHA-256), signs all four with the Developer ID Application certificate (hardened runtime, secure timestamp), notarizes them (`packaging/sign_macos.py`) and packs `sonara-runtime-macos-arm64-<version>.tar.gz` (`release_zip.py --platform macos-arm64`, mode 0755 kept). **It fails when the signing secrets are missing**: a macOS release is never unsigned or ad-hoc signed (user decision 2026-11-11).

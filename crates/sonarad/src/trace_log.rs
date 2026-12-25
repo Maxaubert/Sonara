@@ -6,7 +6,8 @@
 //!   (but the read-only `get`, `voices` and `engine_list`, and the
 //!   settings page's `hello` polls), compact: the token is never written, `options` become
 //!   their labels, a string over `FIELD_MAX` is clipped and the line at `IN_MAX`; `in failed
-//!   type=<t> E_...: <message>` when it was refused.
+//!   type=<t> E_...: <message>` when it was refused (the message masked, and
+//!   only with `debug_log` on: it may repeat a value of the request).
 //! - `agent <source> channel=<id> ...`: what the agent did with it
 //!   (`sonara_agent::Trace`): `speak kind=<k> entry=<n>` with the text
 //!   added to the channel (and `waits=` when a muted session or the
@@ -25,18 +26,16 @@
 //! **Privacy.** With the setting `debug_log` off (`set_debug(false)`) no
 //! text, payload or option label is written: the lines keep their fixed
 //! fields only. It is on by default for now (the user's choice, #219).
+//! The text of a tool announcement is never written (`entry_text`): each
+//! channel entry carries what it is (`sonara_channels::Origin`).
 use serde_json::{json, Map, Value};
 use sonara_agent::{Trace, Traced};
 use sonara_channels::Dropped;
+use sonara_engine::external::profile::KeyRef;
 /// The log's masking and clipping, shared with the other writer.
-pub use sonara_log::{scrub, FIELD_MAX};
+pub use sonara_log::{mask, scrub, FIELD_MAX};
 use sonara_system::log::value;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-
-/// Entries whose origin is remembered (`Origins`).
-const ORIGINS: usize = 1024;
 
 /// The setting (`config.json`, protocol `set`/`get`).
 pub const DEBUG_KEY: &str = "debug_log";
@@ -58,49 +57,19 @@ pub fn text_field(text: &str, debug: bool) -> String {
         return String::new();
     }
     // The reader's private markers (code lines, spoken form) never reach
-    // the log.
+    // the log, nor do credential-looking words.
     let text: String = text
         .chars()
         .filter(|c| !('\u{E000}'..='\u{E002}').contains(c))
         .collect();
-    format!(" text={}", Value::String(text))
+    format!(" text={}", Value::String(mask(&text).into_owned()))
 }
 
-/// What produced a channel entry: its kind (`prose`, `question`, ...)
-/// and the message (`stream`, `ask permission`, ...).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Origin {
-    pub kind: String,
-    pub source: String,
-}
-
-/// The origin of recent channel entries, by entry id: the agent records
-/// what it adds, the reading log looks it up when the entry is read.
-#[derive(Debug, Clone, Default)]
-pub struct Origins(Arc<Mutex<VecDeque<(u64, Origin)>>>);
-
-impl Origins {
-    pub fn record(&self, entry: u64, kind: &str, source: &str) {
-        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if q.len() >= ORIGINS {
-            q.pop_front();
-        }
-        q.push_back((
-            entry,
-            Origin {
-                kind: kind.to_string(),
-                source: source.to_string(),
-            },
-        ));
-    }
-
-    pub fn get(&self, entry: u64) -> Option<Origin> {
-        let q = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        q.iter()
-            .rev()
-            .find(|(e, _)| *e == entry)
-            .map(|(_, o)| o.clone())
-    }
+/// `text_field` of a channel entry's text. A `tool` announcement may be a
+/// shell command, which is never kept, also when it is read aloud
+/// (PRIVACY.md).
+pub fn entry_text(kind: &str, text: &str, debug: bool) -> String {
+    text_field(text, debug && kind != "tool")
 }
 
 fn channel_field(channel: Option<&str>) -> String {
@@ -130,7 +99,7 @@ pub fn agent_line(t: &Trace, debug: bool) -> String {
             waits
                 .map(|w| format!(" waits={}", value(w)))
                 .unwrap_or_default(),
-            text_field(text, debug)
+            entry_text(kind, text, debug)
         ),
         Traced::Stored {
             kind,
@@ -141,7 +110,7 @@ pub fn agent_line(t: &Trace, debug: bool) -> String {
         } => format!(
             "{head} store kind={kind} entry={entry}{} muted={level}{}",
             if *decision { " decision" } else { "" },
-            text_field(text, debug)
+            entry_text(kind, text, debug)
         ),
         Traced::Note(n) => format!(
             "{head} {}: {}{}",
@@ -149,7 +118,7 @@ pub fn agent_line(t: &Trace, debug: bool) -> String {
             n.what,
             n.text
                 .as_deref()
-                .map(|t| text_field(t, debug))
+                .map(|t| entry_text(n.kind, t, debug))
                 .unwrap_or_default()
         ),
         Traced::Late => format!(
@@ -165,7 +134,8 @@ pub fn agent_line(t: &Trace, debug: bool) -> String {
 }
 
 /// The line of text dropped before it was heard.
-pub fn drop_line(d: &Dropped, origin: Option<&Origin>, debug: bool) -> String {
+pub fn drop_line(d: &Dropped, debug: bool) -> String {
+    let origin = d.origin.as_ref();
     format!(
         "drop channel={} entry={}{}{} reason={}{}",
         value(&d.channel),
@@ -177,7 +147,7 @@ pub fn drop_line(d: &Dropped, origin: Option<&Origin>, debug: bool) -> String {
             .map(|o| format!(" kind={} from={}", o.kind, value(&o.source)))
             .unwrap_or_default(),
         value(&d.reason),
-        text_field(&d.text, debug)
+        entry_text(origin.map_or("speak", |o| o.kind), &d.text, debug)
     )
 }
 
@@ -227,7 +197,12 @@ fn plain(m: &Map<String, Value>, v: &Value) -> bool {
 /// A message as logged (module docs), or `None` for one not logged.
 pub fn input_json(m: &Map<String, Value>, debug: bool) -> Value {
     let mut out = Map::new();
+    let tool = m.get("type").and_then(Value::as_str) == Some("tool");
     for (k, v) in m {
+        // A tool's summary may be a shell command (`entry_text`).
+        if tool && k == "summary" {
+            continue;
+        }
         // The token, and the key of `engine_add`/`engine_key`: dropped,
         // not masked (spec 6.3).
         if k == "token" || k == "secret" {
@@ -260,6 +235,12 @@ pub fn input_json(m: &Map<String, Value>, debug: bool) -> Value {
     }
     let mut v = Value::Object(out);
     scrub(&mut v);
+    // A `key_ref` of no known form may be a key pasted there by mistake.
+    if let Some(r) = v.pointer_mut("/engine/key_ref") {
+        if KeyRef::parse(Some(r)).is_err() {
+            *r = json!(sonara_log::MASK);
+        }
+    }
     v
 }
 
@@ -323,12 +304,17 @@ pub fn unauthed_allowed(now: u64) -> bool {
     UNAUTHED.allow(now)
 }
 
-/// The line of a refused message.
-pub fn failed_line(kind: &str, code: &str, message: &str) -> String {
-    format!(
-        "in failed type={} {code}: {message}",
+/// The line of a refused message. The error may repeat a value of the
+/// request, so it is masked and clipped, and left out when `debug` is off.
+pub fn failed_line(kind: &str, code: &str, message: &str, debug: bool) -> String {
+    let head = format!(
+        "in failed type={} {code}",
         value(&sonara_log::clip(kind, 64))
-    )
+    );
+    if !debug {
+        return head;
+    }
+    format!("{head}: {}", sonara_log::clip(&mask(message), FIELD_MAX))
 }
 
 #[cfg(test)]
@@ -358,8 +344,16 @@ mod tests {
         assert!(input_line(&hello, true, true).is_none(), "page polls");
         assert!(input_line(&map(json!({"type": "get", "key": "rate"})), false, true).is_none());
         assert_eq!(
-            failed_line("ask", "E_UNSUPPORTED", "not enabled"),
+            failed_line("ask", "E_UNSUPPORTED", "not enabled", true),
             "in failed type=ask E_UNSUPPORTED: not enabled"
+        );
+        assert_eq!(
+            failed_line("ask", "E_BAD_REQUEST", "API_KEY=abc123", true),
+            "in failed type=ask E_BAD_REQUEST: API_KEY=[redacted]"
+        );
+        assert_eq!(
+            failed_line("ask", "E_BAD_REQUEST", "Secret", false),
+            "in failed type=ask E_BAD_REQUEST"
         );
     }
 
@@ -408,6 +402,98 @@ mod tests {
         );
         let line = input_line(&m, false, true).unwrap();
         assert!(!line.contains("abc123") && !line.contains("t0k"), "{line}");
+    }
+
+    #[test]
+    fn secrets_are_masked_in_spoken_stored_noted_dropped_and_read_text() {
+        let text = "Run it with API_KEY=abc123 now.";
+        let trace = |what| Trace {
+            source: "stream".into(),
+            channel: Some("c1".into()),
+            what,
+        };
+        let lines = [
+            agent_line(
+                &trace(Traced::Spoken {
+                    kind: "prose",
+                    entry: 1,
+                    text: text.into(),
+                    decision: false,
+                    waits: None,
+                }),
+                true,
+            ),
+            agent_line(
+                &trace(Traced::Stored {
+                    kind: "prose",
+                    entry: 1,
+                    text: text.into(),
+                    decision: false,
+                    level: 2,
+                }),
+                true,
+            ),
+            agent_line(
+                &trace(Traced::Note(Note {
+                    channel: Some("c1".into()),
+                    kind: "prose",
+                    what: "held".into(),
+                    text: Some(text.into()),
+                })),
+                true,
+            ),
+            drop_line(
+                &Dropped {
+                    channel: "c1".into(),
+                    entry: 1,
+                    text: text.into(),
+                    reason: "stop".into(),
+                    item: None,
+                    origin: None,
+                },
+                true,
+            ),
+            crate::support_log::read_text_line(1, "s", "prose", "stream", &[text], 1, true),
+        ];
+        for line in lines {
+            assert!(!line.contains("abc123"), "{line}");
+            assert!(line.contains("API_KEY=[redacted] now."), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_tool_that_is_not_announced_is_noted_without_its_command() {
+        let line = agent_line(
+            &Trace {
+                source: "tool".into(),
+                channel: Some("c1".into()),
+                what: Traced::Note(Note {
+                    channel: Some("c1".into()),
+                    kind: "tool",
+                    what: "not announced: flushed reply".into(),
+                    text: Some("deploy --to private-host".into()),
+                }),
+            },
+            true,
+        );
+        assert_eq!(
+            line,
+            "agent tool channel=c1 tool: not announced: flushed reply"
+        );
+    }
+
+    #[test]
+    fn a_key_pasted_as_key_ref_is_masked_in_the_in_line() {
+        let line = |key_ref: &str| {
+            let m = map(json!({"type": "engine_add", "engine": {"id": "x", "key_ref": key_ref}}));
+            input_line(&m, false, true).unwrap()
+        };
+        for key in ["0123456789abcdef", "env:0123456789abcdef"] {
+            assert!(!line(key).contains("0123456789abcdef"), "{key}");
+        }
+        for fine in ["none", "credman", "keychain", "env:OPENAI_API_KEY"] {
+            assert!(line(fine).contains(fine), "{fine}");
+        }
     }
 
     #[test]
@@ -490,16 +576,16 @@ mod tests {
             text: "Secret prose".into(),
             reason: "turn_start".into(),
             item: Some(sonara_reader::ItemId(9)),
-        };
-        let o = Origin {
-            kind: "prose".into(),
-            source: "stream".into(),
+            origin: Some(sonara_channels::Origin {
+                kind: "prose",
+                source: "stream".into(),
+            }),
         };
         assert_eq!(
-            drop_line(&d, Some(&o), false),
+            drop_line(&d, false),
             "drop channel=c1 entry=3 item=9 (cut while read) kind=prose from=stream reason=turn_start"
         );
-        assert!(drop_line(&d, None, true).ends_with("text=\"Secret prose\""));
+        assert!(drop_line(&d, true).ends_with("text=\"Secret prose\""));
     }
 
     #[test]
@@ -559,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn huge_fields_are_clipped_and_origins_are_bounded() {
+    fn huge_fields_are_clipped() {
         let big = map(json!({"type": "speak", "text": "x".repeat(10_000)}));
         let line = input_line(&big, false, true).unwrap();
         assert!(
@@ -567,11 +653,5 @@ mod tests {
             "{}",
             line.len()
         );
-        let o = Origins::default();
-        for i in 0..(ORIGINS as u64 + 10) {
-            o.record(i, "prose", "stream");
-        }
-        assert!(o.get(0).is_none(), "the oldest went");
-        assert_eq!(o.get(ORIGINS as u64 + 9).unwrap().kind, "prose");
     }
 }

@@ -12,8 +12,9 @@ use sonara_engine::kokoro::voices::{ENGLISH_VOICES, STYLE_DIM, STYLE_ROWS};
 use sonara_engine::kokoro::{self, Config, Kokoro, Loader};
 use sonara_engine::{Engine, Error, Readiness, Result};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the fake model was asked: token count, style value, speed.
 type Calls = Arc<Mutex<Vec<(usize, f32, f32)>>>;
@@ -133,10 +134,14 @@ fn a_present_model_speaks_one_batch_per_sentence() {
     // the question is then spoken on its own.
     assert_eq!(calls.len(), 4);
     assert!(calls[1].0 > calls[2].0, "{calls:?}");
-    // Default voice af_heart is voice 0 of the catalogue; speed 1.0.
+    // The default voice is the documented one (config.rs SCHEMA); speed 1.0.
+    let sarah = ENGLISH_VOICES
+        .iter()
+        .position(|v| *v == "af_sarah")
+        .unwrap() as f32;
     assert!(calls
         .iter()
-        .all(|(n, style, speed)| *n > 0 && *style == 0.0 && *speed == 1.0));
+        .all(|(n, style, speed)| *n > 0 && *style == sarah && *speed == 1.0));
 }
 
 #[test]
@@ -368,4 +373,224 @@ fn a_fallback_that_cannot_speak_and_no_onnx_runtime_fail_at_once() {
     let err = e.synthesize("Hello.", "", 200).err().unwrap();
     assert!(err.to_string().contains("ONNX Runtime"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn without_onnx_runtime_the_model_is_not_downloaded() {
+    let fx = Fixture::new();
+    let server = fx.server();
+    let mut config = fx.config(&server.base);
+    config.loader = None; // no onnxruntime.dll
+    let e = Kokoro::new(config);
+    e.warm().unwrap();
+    let out = chunks(&e, "Hello.", "", 200);
+    assert!(out.iter().all(|c| c.sample_rate == fake::SAMPLE_RATE));
+    assert!(!e.wait_ready(Duration::from_secs(5)));
+    let s = e.status();
+    assert_eq!(s.readiness, Readiness::Unavailable);
+    assert!(s.message.unwrap().contains("ONNX Runtime"));
+    assert_eq!(server.requests(), 0);
+}
+
+/// A fallback whose first warm-ups fail with `error`, then works. It lists
+/// no voices until then, as `say` when its listing times out.
+struct ShakyEngine {
+    works: AtomicBool,
+    failures: AtomicUsize,
+    error: Error,
+    speaks: FakeEngine,
+}
+
+impl Engine for ShakyEngine {
+    fn id(&self) -> sonara_engine::EngineId {
+        self.speaks.id()
+    }
+    fn license_class(&self) -> sonara_engine::LicenseClass {
+        self.speaks.license_class()
+    }
+    fn voices(&self) -> Vec<sonara_engine::Voice> {
+        if self.works.load(SeqCst) {
+            self.speaks.voices()
+        } else {
+            Vec::new()
+        }
+    }
+    fn warm(&self) -> Result<()> {
+        let left = self.failures.load(SeqCst);
+        if left == 0 {
+            self.works.store(true, SeqCst);
+            return Ok(());
+        }
+        self.failures.store(left - 1, SeqCst);
+        Err(self.error.clone())
+    }
+    fn synthesize(&self, t: &str, v: &str, r: u32) -> Result<sonara_engine::PcmStream> {
+        self.speaks.synthesize(t, v, r)
+    }
+    fn cancel(&self) {}
+}
+
+#[test]
+fn a_fallback_whose_first_probe_failed_is_probed_again() {
+    for error in [
+        Error::Cancelled,
+        Error::Engine("the voice timed out".into()),
+    ] {
+        let fx = Fixture::new();
+        let server = fx.server();
+        server.fault(MODEL_FILE, Fault::Delay(Duration::from_secs(10)));
+        let mut config = fx.config(&server.base);
+        config.fallback = Some(Arc::new(ShakyEngine {
+            works: AtomicBool::new(false),
+            failures: AtomicUsize::new(1),
+            error,
+            speaks: FakeEngine::new(),
+        }));
+        let e = Kokoro::new(config);
+        e.warm().unwrap();
+        // Kokoro still downloads: the next sentence is the fallback's.
+        let started = Instant::now();
+        let out = chunks(&e, "Hello.", "", 200);
+        assert!(out.iter().all(|c| c.sample_rate == fake::SAMPLE_RATE));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(e.status().fallback, Some(fake::ID));
+    }
+}
+
+#[test]
+fn text_kokoro_cannot_read_fails_instead_of_passing_in_silence() {
+    let fx = Fixture::new();
+    fx.seed();
+    let e = Kokoro::new(fx.config("http://127.0.0.1:9/unused"));
+    e.warm().unwrap();
+    for text in ["Привет, мир.", "Καλημέρα!", "你好。", "こんにちは"] {
+        let err = e.synthesize(text, "", 200).err();
+        assert!(
+            err.as_ref()
+                .is_some_and(|e| e.to_string().contains("English")),
+            "{text}: {err:?}"
+        );
+    }
+    // One word it can read is enough, and marks alone are no failure.
+    assert!(!chunks(&e, "Привет world.", "", 200).is_empty());
+    for text in ["...", "\u{1f600}", ""] {
+        assert!(e.synthesize(text, "", 200).is_ok(), "{text}");
+    }
+}
+
+/// A model whose inference runs until it is stopped (or 10 s passed).
+struct SlowModel {
+    running: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    runs: Arc<AtomicUsize>,
+}
+
+impl Acoustic for SlowModel {
+    fn arm(&mut self) -> Option<sonara_engine::kokoro::model::Stop> {
+        self.stop = Arc::new(AtomicBool::new(false));
+        let stop = self.stop.clone();
+        Some(Arc::new(move || stop.store(true, SeqCst)))
+    }
+    fn infer(&mut self, _: &[i64], _: &[f32], _: f32) -> Result<Vec<f32>> {
+        self.runs.fetch_add(1, SeqCst);
+        self.running.store(true, SeqCst);
+        let end = Instant::now() + Duration::from_secs(10);
+        while !self.stop.load(SeqCst) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.running.store(false, SeqCst);
+        Err(Error::Engine("terminated".into()))
+    }
+}
+
+#[test]
+fn cancel_ends_an_inference_that_is_running() {
+    let fx = Fixture::new();
+    fx.seed();
+    let running = Arc::new(AtomicBool::new(false));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut config = fx.config("http://127.0.0.1:9/unused");
+    config.loader = Some({
+        let (running, runs) = (running.clone(), runs.clone());
+        Arc::new(move |_| {
+            Ok(Box::new(SlowModel {
+                running: running.clone(),
+                stop: Arc::new(AtomicBool::new(false)),
+                runs: runs.clone(),
+            }) as Box<dyn Acoustic>)
+        })
+    });
+    let e = Kokoro::new(config);
+    e.warm().unwrap();
+    let canceller = {
+        let (e, running) = (e.clone(), running.clone());
+        std::thread::spawn(move || {
+            while !running.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            e.cancel();
+        })
+    };
+    let started = Instant::now();
+    // A short question runs the model twice (lead-in, then alone): the
+    // cancel ends the first run and keeps the second from starting.
+    let mut s = e.synthesize("Should I?", "", 200).unwrap();
+    assert_eq!(s.next().unwrap(), Err(Error::Cancelled));
+    assert!(s.next().is_none());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(runs.load(SeqCst), 1);
+    canceller.join().unwrap();
+}
+
+#[test]
+fn an_idle_model_is_unloaded_and_loads_again_for_the_next_sentence() {
+    let fx = Fixture::new();
+    fx.seed();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let mut config = fx.config("http://127.0.0.1:9/unused");
+    config.idle_unload = Some(Duration::from_millis(300));
+    config.loader = Some({
+        let (loads, inner) = (loads.clone(), loader(&fx.calls));
+        Arc::new(move |path| {
+            loads.fetch_add(1, SeqCst);
+            inner(path)
+        })
+    });
+    let e = Kokoro::new(config);
+    e.warm().unwrap();
+    assert!(e.is_ready());
+    // A stream that is still being read keeps its model.
+    let mut held = e.synthesize("One. Two.", "", 200).unwrap();
+    assert!(held.next().unwrap().is_ok());
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(e.is_ready(), "unloaded under a running stream");
+    assert!(held.next().unwrap().is_ok());
+    drop(held);
+    let end = Instant::now() + Duration::from_secs(10);
+    while e.is_ready() {
+        assert!(Instant::now() < end, "never unloaded");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Nothing to report: the next sentence is Kokoro's own.
+    assert_eq!(e.status(), sonara_engine::EngineStatus::ready());
+    let out = chunks(&e, "Hello again.", "", 200);
+    assert!(out.iter().all(|c| c.sample_rate == kokoro::SAMPLE_RATE));
+    assert_eq!(loads.load(SeqCst), 2);
+}
+
+#[test]
+fn prepare_keeps_a_loaded_model_from_idling_out() {
+    // A turn starts long before its reply: the model must still be there.
+    let fx = Fixture::new();
+    fx.seed();
+    let mut config = fx.config("http://127.0.0.1:9/unused");
+    config.idle_unload = Some(Duration::from_secs(1));
+    let e = Kokoro::new(config);
+    e.warm().unwrap();
+    let end = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < end {
+        assert!(e.is_ready(), "unloaded although it was asked for");
+        e.prepare();
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

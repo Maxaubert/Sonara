@@ -521,3 +521,114 @@ fn a_failed_voice_list_is_not_fetched_again_at_once() {
     *now.lock().unwrap() += Duration::from_secs(2);
     assert!(e.voices_stale(), "retried after VOICES_RETRY");
 }
+
+fn google_refusal(message: &str) -> Route {
+    Route::json(
+        400,
+        &json!({"error": {"code": 400, "message": message, "status": "INVALID_ARGUMENT"}})
+            .to_string(),
+    )
+}
+
+fn google_audio(samples: &[i16]) -> Route {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(pcm_bytes(samples));
+    Route::json(200, &json!({"audioContent": b64}).to_string())
+}
+
+#[test]
+fn a_google_voice_that_refuses_speaking_rate_is_read_without_it() {
+    const SYNTH: &str = "/v1/text:synthesize";
+    let server = ScriptServer::start();
+    server.queue(
+        SYNTH,
+        google_refusal(
+            "This voice does not support speaking rate or pitch parameters at this time.",
+        ),
+    );
+    server.on(SYNTH, google_audio(&[5, 6]));
+    let e = engine(&server, google(), Some(KEY), false);
+    let rate = |i: usize| server.requests()[i].json()["audioConfig"]["speakingRate"].clone();
+    assert_eq!(chunks(&e, "One.", "voice-a", 250)[0].samples, vec![5, 6]);
+    assert_eq!(server.count(SYNTH), 2, "asked once more");
+    assert_eq!((rate(0), rate(1)), (json!(1.25), Value::Null));
+    // Remembered for that voice, while another still follows the rate.
+    chunks(&e, "Two.", "voice-a", 250);
+    chunks(&e, "Three.", "voice-b", 250);
+    assert_eq!(server.count(SYNTH), 4);
+    assert_eq!((rate(2), rate(3)), (Value::Null, json!(1.25)));
+}
+
+#[test]
+fn a_google_text_that_is_too_long_does_not_block_the_next_one() {
+    const SYNTH: &str = "/v1/text:synthesize";
+    let server = ScriptServer::start();
+    server.queue(
+        SYNTH,
+        google_refusal("This request contains sentences that are too long."),
+    );
+    server.on(SYNTH, google_audio(&[5, 6]));
+    let e = engine(&server, google(), Some(KEY), true);
+    assert_ne!(chunks(&e, "One.", "", 200)[0].samples, vec![5, 6]);
+    assert_eq!(chunks(&e, "Two.", "", 200)[0].samples, vec![5, 6]);
+    assert_eq!(server.count(SYNTH), 2);
+}
+
+#[test]
+fn an_azure_400_without_a_voice_list_lets_another_voice_read() {
+    const SPEAK: &str = "/cognitiveservices/v1";
+    let server = ScriptServer::start();
+    server.queue(SPEAK, Route::new(400, "text/plain", ""));
+    server.on(SPEAK, Route::new(200, "audio/basic", pcm_bytes(&[5, 6])));
+    let e = engine(&server, azure(), Some(KEY), true);
+    chunks(&e, "One.", "en-US-Nobody", 200);
+    assert_eq!(e.status().readiness, Readiness::Unavailable);
+    chunks(&e, "Two.", "en-US-Nobody", 200);
+    assert_eq!(server.count(SPEAK), 1, "the refused voice is not sent");
+    let got = chunks(&e, "Three.", "en-US-VoiceANeural", 200);
+    assert_eq!(got[0].samples, vec![5, 6]);
+    assert_eq!(e.status().readiness, Readiness::Ready);
+}
+
+#[test]
+fn a_list_with_a_key_of_another_address_says_so_without_a_request() {
+    let server = ScriptServer::start();
+    let mut v = elevenlabs();
+    v["url"] = json!(server.base);
+    let store = Arc::new(MemoryStore::new());
+    store
+        .set("el", &Secret::new(KEY), "https://api.elevenlabs.io:443")
+        .unwrap();
+    let e = External::new(ExternalConfig::new(
+        Profile::from_json(&v).unwrap(),
+        KeyResolver::new(store),
+    ))
+    .unwrap();
+    for failed in [
+        e.refresh_voices().map(|_| ()),
+        e.refresh_models().map(|_| ()),
+    ] {
+        match failed {
+            Err(Error::External { reason, message }) => {
+                assert_eq!(reason, Reason::NoKey);
+                assert!(message.contains("enter the key again"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(server.requests().is_empty(), "{:?}", server.requests());
+    assert!(!e.voices_stale() && !e.models_stale());
+}
+
+#[test]
+fn a_new_key_makes_failed_lists_due_at_once() {
+    let server = ScriptServer::start();
+    let refused = r#"{"error": {"message": "no", "code": 401}}"#;
+    server.on("/v1beta/voices", Route::json(401, refused));
+    server.on("/v1beta/models", Route::json(401, refused));
+    let v = json!({"id": "ge", "kind": "gemini", "model": "tts-a", "voice": "Voice1"});
+    let e = engine(&server, v, Some(KEY), false);
+    assert!(e.refresh_voices().is_err() && e.refresh_models().is_err());
+    assert!(!e.voices_stale() && !e.models_stale());
+    e.key_changed();
+    assert!(e.voices_stale() && e.models_stale());
+}

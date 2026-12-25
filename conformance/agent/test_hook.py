@@ -92,6 +92,36 @@ def test_a_question_chimes_and_its_permission_prompt_is_suppressed(hook_exe, rt)
     c.state(lambda s: s["now_playing"] is None)
 
 
+def test_a_subagents_tool_leaves_the_question_waiting(hook_exe, rt):
+    # A background subagent shares the session: its tool calls say nothing
+    # about the main agent's question.
+    c = listener(rt)
+    payload = harness.REPO / "tests" / "fixtures" / "PreToolUse-AskUserQuestion.json"
+    hook(hook_exe, rt, "PreToolUse", json.loads(payload.read_text(encoding="utf-8")))
+    assert c.next_event(lambda e: e.get("event") == "earcon")["kind"] == "choice"
+    started(c, "Which color do you prefer?")
+    hook(hook_exe, rt, "ToolNotice",
+         {"session_id": SESSION, "agent_id": "agent-1", "tool_name": "Bash", "tool_input": {"command": "ls"}})
+    hook(hook_exe, rt, "Notification",
+         {"session_id": SESSION, "notification_type": "permission_prompt",
+          "message": "Claude needs your permission to use AskUserQuestion"})
+    with pytest.raises(AssertionError):
+        c.next_event(lambda e: e.get("event") == "earcon", 0.5)
+
+
+def test_a_turn_that_ends_on_an_api_error_is_read(hook_exe, rt):
+    # StopFailure runs instead of Stop: the prose held by read_mode done
+    # is read, the error text is not.
+    c = listener(rt)
+    assert c.request({"type": "set", "key": "read_mode", "value": "done"})["ok"]
+    hook(hook_exe, rt, "UserPromptSubmit", {"session_id": SESSION, "cwd": "/w/proj"})
+    hook(hook_exe, rt, "MessageDisplay",
+         {"session_id": SESSION, "delta": "Half of the work is done.", "index": 0, "final": True})
+    hook(hook_exe, rt, "StopFailure",
+         {"session_id": SESSION, "error": "rate_limit", "last_assistant_message": "API Error: Rate limit reached"})
+    started(c, "Half of the work is done.")
+
+
 def test_the_hook_asks_for_system_and_keeps_the_runtime(hook_exe, rt):
     hook(hook_exe, rt, "SessionStart", {"session_id": SESSION, "cwd": "/w/proj"})
     assert "system" in rt.tcp().request({"type": "hello", "token": rt.token})["extensions"]

@@ -36,18 +36,24 @@ impl Server {
             } else {
                 engines.default_engine()
             };
-            let mut set = Map::new();
-            set.insert("key".into(), json!("engine"));
-            set.insert("value".into(), json!(value));
-            self.set(&set)?;
+            self.switch_engine(value)?;
         }
         let mut f = engines.list(&self.current_engine());
         f.insert("problems".into(), json!(done.problems));
         Ok((f, After::Nothing))
     }
 
+    /// `set engine`, saved like any `set`.
+    fn switch_engine(&self, id: &str) -> Result<(), Failure> {
+        let mut set = Map::new();
+        set.insert("key".into(), json!("engine"));
+        set.insert("value".into(), json!(id));
+        self.set(&set).map(|_| ())
+    }
+
     /// `engine_remove` `{engine, forget_key?}`: a current engine is switched
-    /// to the default choice first (saved like any `set`).
+    /// to the default choice once the removal is saved, so a failed save
+    /// changes neither the engine nor the voice.
     pub(super) fn engine_remove(
         &self,
         engines: &Engines,
@@ -57,21 +63,21 @@ impl Server {
         let id = opt_str(m, "engine")?
             .filter(|s| !s.is_empty())
             .ok_or_else(|| bad("missing 'engine'"))?;
-        let forget_key = match m.get("forget_key") {
-            None | Some(Value::Null) => true,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(bad("'forget_key' must be true or false")),
-        };
+        let forget_key = opt_bool(m, "forget_key", true)?;
         if !engines.contains(id) {
             return Err(Failure::new(Code::NotFound, format!("no engine '{id}'")));
         }
-        if current == id {
-            let mut set = Map::new();
-            set.insert("key".into(), json!("engine"));
-            set.insert("value".into(), json!(engines.default_engine()));
-            self.set(&set)?;
+        let move_off = || match current == id {
+            true => self.switch_engine(engines.default_engine()),
+            false => Ok(()),
+        };
+        if let Err(e) = engines.remove_with(id, forget_key, move_off) {
+            // The user took it out of the file: it is gone all the same.
+            if engines.get(id).is_none() {
+                move_off()?;
+            }
+            return Err(e);
         }
-        engines.remove(id, forget_key)?;
         let mut f = Map::new();
         f.insert("removed".into(), json!(id));
         f.insert("engine".into(), json!(self.current_engine()));
@@ -111,8 +117,12 @@ impl Server {
             .map(|vs| vs.iter().any(|v| v.id == saved || v.name == saved))
             .unwrap_or(false);
         if !offered {
-            if let Ok(v) = self.reader.get(Key::Voice) {
-                self.store.record("voice", &wire::setting_to_json(&v));
+            match self.reader.get(Key::Voice) {
+                // No voice is no choice of the user's: the default applies
+                // when an engine that lists it comes back.
+                Ok(sonara_reader::Value::Null) => self.store.forget("voice"),
+                Ok(v) => self.store.record("voice", &wire::setting_to_json(&v)),
+                Err(_) => {}
             }
         }
     }

@@ -25,11 +25,17 @@
 //! rate in force, so a cue said again only plays it. The mute cues are
 //! rendered ahead of time, when the worker starts and while it is idle
 //! after a new voice or rate, so a mute press is heard at once: Kokoro took
-//! 1.2 s for the first "Unmuted." after a pause.
+//! 1.2 s for the first "Unmuted." after a pause. Two exceptions with an
+//! external engine: its mute cues wait for the first press until Kokoro,
+//! its fallback, is loaded (rendering them would load, or download, a model
+//! the user did not choose), and what the engine itself speaks is not kept
+//! here, since it can be the fallback after one failed request (the engine
+//! keeps the provider's audio of short texts itself).
 use crate::quiet::Quiet;
 use sonara_engine::external::hold;
-use sonara_engine::Registry;
+use sonara_engine::{kokoro, Error, LicenseClass, Readiness, Registry, SAMPLE_RATES};
 use sonara_reader::{Key, ReaderHandle, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -271,10 +277,19 @@ fn run(shared: &Shared, reader: &ReaderHandle, engines: Option<&Registry>, seria
     }
 }
 
-/// The engine, voice and rate a clip was rendered in, and whether the
-/// engine was ready (Kokoro still loading speaks with its fallback, whose
-/// clips are rendered again once it is ready).
-type Setting = (String, String, u32, bool);
+/// The engine, voice and rate in force, as the reader has them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Wanted {
+    engine: String,
+    voice: Option<String>,
+    rate: u32,
+    /// Whether the engine is ready (Kokoro still loading speaks with its
+    /// fallback, whose clips are rendered again once it is ready).
+    ready: bool,
+    /// For an external engine: whether what speaks its local cues is loaded
+    /// (Kokoro; without it the OS engine speaks, which loads nothing).
+    local_ready: bool,
+}
 
 /// A rendered cue: its samples and their rate.
 type Clip = (Arc<[i16]>, u32);
@@ -282,9 +297,13 @@ type Clip = (Arc<[i16]>, u32);
 /// The clips rendered in the setting in force (module docs).
 #[derive(Default)]
 struct Clips {
-    setting: Option<Setting>,
+    /// What the clips were rendered in.
+    setting: Option<Wanted>,
     /// By text and whether it was spoken locally (#227).
     clips: HashMap<(String, bool), Clip>,
+    /// The mute cues were rendered ahead of time (or could not be) in
+    /// `setting`, and no clip was dropped since.
+    prerendered: bool,
 }
 
 impl Clips {
@@ -297,100 +316,193 @@ impl Clips {
         text: &str,
         local: bool,
     ) -> Result<Clip, String> {
-        let setting = setting(reader, engines)?;
-        if self.setting.as_ref() != Some(&setting) {
-            self.setting = Some(setting.clone());
-            self.clips.clear();
+        self.follow(wanted(reader, engines)?);
+        self.clip(engines, serial, text, local)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Drop the clips of another setting than `wanted`.
+    fn follow(&mut self, wanted: Wanted) {
+        if self.setting.as_ref() != Some(&wanted) {
+            self.setting = Some(wanted);
+            self.clear();
         }
+    }
+
+    fn clear(&mut self) {
+        self.clips.clear();
+        self.prerendered = false;
+    }
+
+    /// The clip of `text` in `self.setting`.
+    fn clip(
+        &mut self,
+        engines: &Registry,
+        serial: &Mutex<()>,
+        text: &str,
+        local: bool,
+    ) -> sonara_engine::Result<Clip> {
         let key = (text.to_string(), local);
         if let Some(clip) = self.clips.get(&key) {
             return Ok(clip.clone());
         }
-        let render = || render(engines, serial, &setting, text);
+        let wanted = self
+            .setting
+            .as_ref()
+            .ok_or_else(|| Error::Engine("no engine".into()))?;
+        let render = || render(engines, serial, wanted, text);
         let (samples, rate) = if local {
             hold::local(render)?
         } else {
             render()?
         };
         let clip = (Arc::<[i16]>::from(samples), rate);
+        if !local && is_external(engines, &wanted.engine) {
+            return Ok(clip);
+        }
         if self.clips.len() >= MAX_CLIPS {
-            self.clips.clear();
+            self.clear();
         }
         self.clips.insert(key, clip.clone());
         Ok(clip)
     }
 
-    /// Render the mute cues in the setting in force, unless they are.
+    /// Render the mute cues in the setting in force, once per setting (a
+    /// cue that failed is rendered when it is spoken; a pass cut by a skip
+    /// on the reader, which shares Kokoro, is done again at the next check).
     fn prerender(&mut self, reader: &ReaderHandle, engines: &Registry, serial: &Mutex<()>) {
+        let Ok(wanted) = wanted(reader, engines) else {
+            return;
+        };
+        self.follow(wanted);
+        if self.prerendered || !self.setting.as_ref().is_some_and(|w| w.local_ready) {
+            return;
+        }
+        // Kokoro, unloaded while idle, is not loaded again just for this.
+        let external = |w: &Wanted| is_external(engines, &w.engine);
+        if self.setting.as_ref().is_some_and(external)
+            && engines
+                .get(kokoro::ID.as_str())
+                .is_ok_and(|k| !k.is_loaded())
+        {
+            return;
+        }
         for text in MUTE_CUES {
-            if let Err(e) = self.get(reader, engines, serial, text, true) {
+            if let Err(e) = self.clip(engines, serial, text, true) {
+                if matches!(e, Error::Cancelled) {
+                    return;
+                }
                 eprintln!("sonarad: cue '{text}' ahead of time: {e}");
-                return;
+                break;
             }
         }
+        self.prerendered = true;
     }
 }
 
+fn is_external(engines: &Registry, id: &str) -> bool {
+    engines
+        .get(id)
+        .is_ok_and(|e| e.license_class() == LicenseClass::External)
+}
+
 /// The engine, voice and rate in force.
-fn setting(reader: &ReaderHandle, engines: &Registry) -> Result<Setting, String> {
-    let engine_id = match reader.get(Key::Engine).map_err(|e| e.to_string())? {
+fn wanted(reader: &ReaderHandle, engines: &Registry) -> Result<Wanted, String> {
+    let id = match reader.get(Key::Engine).map_err(|e| e.to_string())? {
         Value::Text(t) => t,
         _ => return Err("no engine".into()),
     };
-    let engine = engines.get(&engine_id).map_err(|e| e.to_string())?;
+    let engine = engines.get(&id).map_err(|e| e.to_string())?;
     let voice = match reader.get(Key::Voice).map_err(|e| e.to_string())? {
-        Value::Text(t) => engine
-            .voices()
-            .into_iter()
-            .find(|v| v.id == t || v.name == t)
-            .map(|v| v.id)
-            .unwrap_or_default(),
-        _ => String::new(),
+        Value::Text(t) => Some(t),
+        _ => None,
     };
     let rate = match reader.get(Key::Rate).map_err(|e| e.to_string())? {
         Value::Number(n) => n as u32,
         _ => 200,
     };
-    let ready = engine.status().readiness == sonara_engine::Readiness::Ready;
-    Ok((engine_id, voice, rate, ready))
+    let ready = |e: &dyn sonara_engine::Engine| e.status().readiness == Readiness::Ready;
+    let local_ready = engine.license_class() != LicenseClass::External
+        || engines
+            .get(kokoro::ID.as_str())
+            .map_or(true, |k| ready(k.as_ref()));
+    Ok(Wanted {
+        ready: ready(engine.as_ref()),
+        engine: id,
+        voice,
+        rate,
+        local_ready,
+    })
 }
 
-/// Synthesize `text` in `setting` as one mono clip.
+/// Synthesize `text` in `wanted` as one mono clip. A voice the engine does
+/// not list is kept when it takes such voices, else its default speaks.
 fn render(
     engines: &Registry,
     serial: &Mutex<()>,
-    (engine_id, voice, rate, _): &Setting,
+    wanted: &Wanted,
     text: &str,
-) -> Result<(Vec<i16>, u32), String> {
-    let engine = engines.get(engine_id).map_err(|e| e.to_string())?;
+) -> sonara_engine::Result<(Vec<i16>, u32)> {
+    let engine = engines.get(&wanted.engine)?;
+    let voice = wanted.voice.as_ref().map_or_else(String::new, |w| {
+        engine
+            .voices()
+            .into_iter()
+            .find(|v| v.id == *w || v.name == *w)
+            .map(|v| v.id)
+            .or_else(|| engine.accepts_unlisted_voices().then(|| w.clone()))
+            .unwrap_or_default()
+    });
     let chunks = {
         let _one = lock(serial);
         engine
-            .synthesize(text, voice, *rate)
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
+            .synthesize(text, &voice, wanted.rate)?
+            .collect::<Result<Vec<_>, _>>()?
     };
     Ok(mono(&chunks))
 }
 
-/// The chunks as one mono clip (`play_clip` takes one channel).
+/// The chunks as one mono clip (`play_clip` takes one channel and one
+/// rate): the first chunk's rate, a chunk at another one (the fallback's
+/// audio after a cut stream) resampled to it. A chunk at a rate no speech
+/// has (`SAMPLE_RATES`) is left out: resampling it could take any memory.
 pub fn mono(chunks: &[sonara_engine::PcmChunk]) -> (Vec<i16>, u32) {
-    let sample_rate = chunks.first().map(|c| c.sample_rate).unwrap_or(16_000);
+    let known = |c: &&sonara_engine::PcmChunk| SAMPLE_RATES.contains(&c.sample_rate);
+    let sample_rate = chunks.iter().find(known).map_or(16_000, |c| c.sample_rate);
     let mut samples: Vec<i16> = Vec::new();
-    for c in chunks {
-        if c.channels <= 1 {
-            samples.extend_from_slice(&c.samples);
+    for c in chunks.iter().filter(known) {
+        let one: Cow<[i16]> = if c.channels <= 1 {
+            Cow::Borrowed(&c.samples)
         } else {
             let n = usize::from(c.channels);
-            samples.extend(
-                c.samples.chunks(n).map(|f| {
-                    (f.iter().map(|&x| i32::from(x)).sum::<i32>() / f.len() as i32) as i16
-                }),
-            );
+            c.samples
+                .chunks(n)
+                .map(|f| (f.iter().map(|&x| i32::from(x)).sum::<i32>() / f.len() as i32) as i16)
+                .collect()
+        };
+        if c.sample_rate == sample_rate {
+            samples.extend_from_slice(&one);
+        } else {
+            resample(&one, c.sample_rate, sample_rate, &mut samples);
         }
     }
     (samples, sample_rate)
+}
+
+/// Append `samples` at rate `from` to `out` at rate `to` (linear). Both are
+/// in `SAMPLE_RATES` (`mono`), so it adds at most 24 times the samples.
+fn resample(samples: &[i16], from: u32, to: u32, out: &mut Vec<i16>) {
+    let (Some(&last), true) = (samples.last(), from > 0) else {
+        return;
+    };
+    let (from, to) = (u64::from(from), u64::from(to.max(1)));
+    let len = samples.len() as u64 * to / from;
+    out.extend((0..len).map(|i| {
+        let (at, part) = ((i * from / to) as usize, (i * from % to) as i64);
+        let a = i64::from(samples[at]);
+        let b = i64::from(samples.get(at + 1).copied().unwrap_or(last));
+        (a + (b - a) * part / to as i64) as i16
+    }));
 }
 
 #[cfg(test)]
@@ -398,7 +510,9 @@ mod tests {
     use super::*;
     use sonara_audio::{OutputCall, TestOutput};
     use sonara_engine::fake::FakeEngine;
+    use sonara_engine::{Engine, EngineId, EngineStatus, PcmChunk, PcmStream, Voice};
     use sonara_reader::Config;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     fn reader() -> (ReaderHandle, TestOutput, Arc<Registry>) {
@@ -572,6 +686,284 @@ mod tests {
             .collect();
         assert_eq!(sizes.len(), 2);
         assert_ne!(sizes[0], sizes[1], "a faster rate is a shorter clip");
+    }
+
+    /// An engine the test controls: it lists no voice, takes any, and can
+    /// fail or not be ready. A synthesis is one chunk of `SAMPLES`.
+    struct Stub {
+        id: EngineId,
+        class: LicenseClass,
+        ready: AtomicBool,
+        unloaded: AtomicBool,
+        fails: AtomicBool,
+        /// One synthesis is cut (a skip on the reader, which shares Kokoro).
+        cut: AtomicBool,
+        /// Speak one synthesis with another voice (an external engine whose
+        /// provider failed once: one more sample).
+        falls_back: AtomicBool,
+        lists: AtomicUsize,
+        spoken: Mutex<Vec<(String, String)>>,
+    }
+
+    const SAMPLES: usize = 8;
+
+    fn stub(id: &'static str, class: LicenseClass) -> Arc<Stub> {
+        Arc::new(Stub {
+            id: EngineId(id),
+            class,
+            ready: AtomicBool::new(true),
+            unloaded: AtomicBool::new(false),
+            fails: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            falls_back: AtomicBool::new(false),
+            lists: AtomicUsize::new(0),
+            spoken: Mutex::new(Vec::new()),
+        })
+    }
+
+    impl Stub {
+        fn spoken(&self) -> usize {
+            lock(&self.spoken).len()
+        }
+    }
+
+    impl Engine for Stub {
+        fn id(&self) -> EngineId {
+            self.id
+        }
+        fn license_class(&self) -> LicenseClass {
+            self.class
+        }
+        fn voices(&self) -> Vec<Voice> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+        fn accepts_unlisted_voices(&self) -> bool {
+            true
+        }
+        fn warm(&self) -> sonara_engine::Result<()> {
+            Ok(())
+        }
+        fn synthesize(&self, text: &str, voice: &str, _: u32) -> sonara_engine::Result<PcmStream> {
+            lock(&self.spoken).push((text.into(), voice.into()));
+            if self.fails.load(Ordering::SeqCst) {
+                return Err(sonara_engine::Error::Engine("no".into()));
+            }
+            if self.cut.swap(false, Ordering::SeqCst) {
+                return Ok(Box::new(std::iter::once(Err(
+                    sonara_engine::Error::Cancelled,
+                ))));
+            }
+            let other = usize::from(self.falls_back.swap(false, Ordering::SeqCst));
+            Ok(Box::new(std::iter::once(Ok(PcmChunk {
+                samples: vec![1; SAMPLES + other],
+                sample_rate: 24_000,
+                channels: 1,
+            }))))
+        }
+        fn cancel(&self) {}
+        fn is_loaded(&self) -> bool {
+            !self.unloaded.load(Ordering::SeqCst)
+        }
+        fn status(&self) -> EngineStatus {
+            let mut s = EngineStatus::ready();
+            if !self.ready.load(Ordering::SeqCst) {
+                s.readiness = Readiness::Loading;
+            }
+            s
+        }
+    }
+
+    /// A reader on `engine`, and the cue engines: `engine` and `others`.
+    fn on(engine: &Arc<Stub>, others: &[&Arc<Stub>]) -> (ReaderHandle, Registry) {
+        let all = [
+            LicenseClass::Permissive,
+            LicenseClass::Os,
+            LicenseClass::External,
+        ];
+        let registry = Registry::new(&all);
+        registry.register(engine.clone()).unwrap();
+        let (out, rx) = TestOutput::new();
+        let reader =
+            ReaderHandle::new(Config::new(registry).with_output(Box::new(out), rx)).unwrap();
+        let engines = Registry::new(&all);
+        engines.register(engine.clone()).unwrap();
+        for o in others {
+            engines.register((*o).clone()).unwrap();
+        }
+        (reader, engines)
+    }
+
+    #[test]
+    fn the_mute_cues_of_an_external_engine_load_no_unloaded_kokoro() {
+        let engine = stub("cloud", LicenseClass::External);
+        let local = stub("kokoro", LicenseClass::Permissive);
+        let (reader, engines) = on(&engine, &[&local]);
+        let mut clips = Clips::default();
+        local.unloaded.store(true, Ordering::SeqCst);
+        clips.prerender(&reader, &engines, &Mutex::new(()));
+        assert_eq!((engine.spoken(), local.spoken()), (0, 0));
+        local.unloaded.store(false, Ordering::SeqCst);
+        clips.prerender(&reader, &engines, &Mutex::new(()));
+        assert_eq!(engine.spoken() + local.spoken(), MUTE_CUES.len());
+        // Clips made before stay when it is unloaded.
+        local.unloaded.store(true, Ordering::SeqCst);
+        clips
+            .get(&reader, &engines, &Mutex::new(()), MUTE_CUES[0], true)
+            .unwrap();
+        assert_eq!(engine.spoken() + local.spoken(), MUTE_CUES.len());
+    }
+
+    #[test]
+    fn a_cue_keeps_a_voice_the_engine_takes_but_does_not_list() {
+        let engine = stub("cloud", LicenseClass::External);
+        let (reader, engines) = on(&engine, &[]);
+        reader
+            .set(Key::Voice, Value::Text("my-voice".into()))
+            .unwrap();
+        let mut clips = Clips::default();
+        clips
+            .get(&reader, &engines, &Mutex::new(()), "Rate 250.", false)
+            .unwrap();
+        assert_eq!(
+            *lock(&engine.spoken),
+            [("Rate 250.".to_string(), "my-voice".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_cue_spoken_by_the_fallback_once_is_the_providers_again_the_next_time() {
+        let engine = stub("cloud", LicenseClass::External);
+        let (reader, engines) = on(&engine, &[]);
+        let serial = Mutex::new(());
+        let mut clips = Clips::default();
+        engine.falls_back.store(true, Ordering::SeqCst);
+        let mut say = || {
+            clips
+                .get(&reader, &engines, &serial, "Paused.", false)
+                .unwrap()
+                .0
+                .len()
+        };
+        assert_eq!(say(), SAMPLES + 1, "the fallback");
+        assert_eq!(say(), SAMPLES, "the provider");
+    }
+
+    #[test]
+    fn mute_cues_ahead_of_time_never_load_kokoro_for_an_external_engine() {
+        let engine = stub("cloud", LicenseClass::External);
+        let kokoro = stub("kokoro", LicenseClass::Permissive);
+        kokoro.ready.store(false, Ordering::SeqCst);
+        let (reader, engines) = on(&engine, &[&kokoro]);
+        let serial = Mutex::new(());
+        let mut clips = Clips::default();
+        clips.prerender(&reader, &engines, &serial);
+        assert_eq!(engine.spoken(), 0, "nothing until Kokoro is loaded");
+        // On the first press it is rendered, whatever Kokoro does.
+        clips
+            .get(&reader, &engines, &serial, "Muted.", true)
+            .unwrap();
+        assert_eq!(engine.spoken(), 1);
+        // Loaded by now: all of them, in its voice.
+        kokoro.ready.store(true, Ordering::SeqCst);
+        clips.prerender(&reader, &engines, &serial);
+        assert_eq!(engine.spoken(), 1 + MUTE_CUES.len());
+    }
+
+    #[test]
+    fn an_idle_check_with_nothing_new_neither_lists_voices_nor_renders() {
+        for fails in [false, true] {
+            let engine = stub("own", LicenseClass::Permissive);
+            engine.fails.store(fails, Ordering::SeqCst);
+            let (reader, engines) = on(&engine, &[]);
+            reader.set(Key::Voice, Value::Text("v".into())).unwrap();
+            let serial = Mutex::new(());
+            let mut clips = Clips::default();
+            clips.prerender(&reader, &engines, &serial);
+            let before = (engine.lists.load(Ordering::SeqCst), engine.spoken());
+            assert!(before.1 > 0);
+            clips.prerender(&reader, &engines, &serial);
+            assert_eq!(
+                (engine.lists.load(Ordering::SeqCst), engine.spoken()),
+                before,
+                "fails: {fails}"
+            );
+            // A new rate renders them again.
+            engine.fails.store(false, Ordering::SeqCst);
+            reader.set(Key::Rate, Value::Number(300)).unwrap();
+            clips.prerender(&reader, &engines, &serial);
+            assert_eq!(engine.spoken(), before.1 + MUTE_CUES.len());
+        }
+    }
+
+    #[test]
+    fn mute_cues_cut_by_a_skip_are_rendered_ahead_at_the_next_check() {
+        let engine = stub("own", LicenseClass::Permissive);
+        let (reader, engines) = on(&engine, &[]);
+        let serial = Mutex::new(());
+        let mut clips = Clips::default();
+        engine.cut.store(true, Ordering::SeqCst);
+        clips.prerender(&reader, &engines, &serial);
+        clips.prerender(&reader, &engines, &serial);
+        let before = engine.spoken();
+        for text in MUTE_CUES {
+            clips.get(&reader, &engines, &serial, text, true).unwrap();
+        }
+        assert_eq!(engine.spoken(), before, "synthesized on the press");
+    }
+
+    #[test]
+    fn mute_cues_dropped_for_many_other_cues_are_rendered_ahead_again() {
+        let engine = stub("own", LicenseClass::Permissive);
+        let (reader, engines) = on(&engine, &[]);
+        let serial = Mutex::new(());
+        let mut clips = Clips::default();
+        clips.prerender(&reader, &engines, &serial);
+        for i in 0..MAX_CLIPS {
+            clips
+                .get(&reader, &engines, &serial, &rate_cue(i as u64), false)
+                .unwrap();
+        }
+        clips.prerender(&reader, &engines, &serial);
+        let before = engine.spoken();
+        for text in MUTE_CUES {
+            clips.get(&reader, &engines, &serial, text, true).unwrap();
+        }
+        assert_eq!(engine.spoken(), before);
+    }
+
+    #[test]
+    fn a_clip_of_two_sample_rates_plays_at_one_speed() {
+        let chunk = |sample_rate: u32, channels: u16, samples: Vec<i16>| PcmChunk {
+            samples,
+            sample_rate,
+            channels,
+        };
+        let (samples, rate) = mono(&[
+            chunk(44_100, 1, vec![100; 4_410]),
+            chunk(24_000, 1, vec![200; 2_400]),
+            chunk(24_000, 2, vec![300; 4_800]),
+        ]);
+        assert_eq!(rate, 44_100);
+        assert_eq!(samples.len(), 3 * 4_410, "0.1 s each");
+        assert_eq!(samples[4_409..4_411], [100, 200]);
+        assert_eq!(samples[3 * 4_410 - 1], 300);
+        let (ramp, _) = mono(&[chunk(16_000, 1, vec![0]), chunk(8_000, 1, vec![0, 10, 20])]);
+        assert_eq!(ramp, [0, 0, 5, 10, 15, 20, 20]);
+    }
+
+    #[test]
+    fn a_chunk_at_a_rate_no_speech_has_is_left_out_of_a_clip() {
+        let chunk = |sample_rate: u32| PcmChunk {
+            samples: vec![7; 100],
+            sample_rate,
+            channels: 1,
+        };
+        for bad in [0, 1, u32::MAX] {
+            assert_eq!(mono(&[chunk(24_000), chunk(bad)]), (vec![7; 100], 24_000));
+            assert_eq!(mono(&[chunk(bad), chunk(24_000)]), (vec![7; 100], 24_000));
+            assert_eq!(mono(&[chunk(bad)]).0, Vec::<i16>::new());
+        }
     }
 
     #[test]

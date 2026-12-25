@@ -14,34 +14,13 @@ use std::time::{Duration, Instant};
 /// How often `deliver` looks for the new runtime's `runtime.json`.
 const POLL: Duration = Duration::from_millis(25);
 
-/// Send `hello` and `msgs` on one connection, then read the replies so the
-/// runtime has applied them all before the connection closes. Returns the
-/// replies (hello first).
-pub fn send(
-    rt: &Runtime,
-    hello: &Hello,
-    msgs: &[Value],
-    timeout: Duration,
-) -> std::io::Result<Vec<Value>> {
-    let s = connect(rt, timeout)?;
-    send_on(s, rt, hello, msgs, timeout)
-}
+/// The least time between two starts of the runtime in one `deliver`.
+const RESTART: Duration = Duration::from_millis(100);
 
-/// `send` on a connection already made. An error means the batch was not
-/// written; once it was, the replies that came before the connection
-/// closed or `timeout` ran out are returned (a slow runtime still applies
-/// the batch: it must not be sent again).
-pub fn send_on(
-    s: TcpStream,
-    rt: &Runtime,
-    hello: &Hello,
-    msgs: &[Value],
-    timeout: Duration,
-) -> std::io::Result<Vec<Value>> {
-    exchange(s, rt, hello, msgs, timeout).map(|e| e.replies)
-}
+/// `sonarad`'s exit code when another instance holds the lock.
+const ALREADY_RUNNING: i32 = 3;
 
-/// What `send_on` got back for a batch it wrote.
+/// What `exchange` got back for a batch it wrote.
 struct Exchange {
     /// The replies, hello first.
     replies: Vec<Value>,
@@ -49,6 +28,11 @@ struct Exchange {
     timed_out: bool,
 }
 
+/// Send `hello` and `msgs` on the connection `s`, then read the replies so
+/// the runtime has applied them all before the connection closes. An error
+/// means the batch was not written; once it was, the replies that came
+/// before the connection closed or `timeout` ran out are returned (a slow
+/// runtime still applies the batch: it must not be sent again).
 fn exchange(
     mut s: TcpStream,
     rt: &Runtime,
@@ -110,7 +94,7 @@ pub enum Delivery {
     Dropped,
 }
 
-/// Whether the replies of `send_on` start with an ok reply to `hello`.
+/// Whether the replies of `exchange` start with an ok reply to `hello`.
 fn hello_ok(replies: &[Value]) -> bool {
     replies
         .first()
@@ -119,12 +103,21 @@ fn hello_ok(replies: &[Value]) -> bool {
         == Some(true)
 }
 
+/// Whether the runtime refused messages of the batch because it is exiting
+/// (`E_BUSY`; it still answers hello ok then).
+fn exiting(e: &Exchange) -> bool {
+    e.replies
+        .iter()
+        .skip(1)
+        .any(|r| r["error"]["code"].as_str() == Some("E_BUSY"))
+}
+
 /// Whether the wait after a start should try `rt` (the `runtime.json` now
 /// in the home): a runtime other than the `stale` one that did not answer,
 /// or the stale one again once the start has exited (a second runtime
 /// exits at once on the single-instance mutex, so the one named is alive,
 /// only slow to answer the first probe).
-pub fn worth_trying(rt: &Runtime, stale: Option<u64>, start_exited: bool) -> bool {
+fn worth_trying(rt: &Runtime, stale: Option<u64>, start_exited: bool) -> bool {
     start_exited || rt.pid.is_none() || rt.pid != stale
 }
 
@@ -132,8 +125,11 @@ pub fn worth_trying(rt: &Runtime, stale: Option<u64>, start_exited: bool) -> boo
 /// (with `args`) when none answers, `exe` is given and the home is not
 /// `stopped`; the start and the wait for it end by `deadline`. Never
 /// blocks past the deadline for the start, nor past `timeout` for the
-/// replies. A batch is written at most once to a runtime: one that got it
-/// and did not count as delivered (`delivered`) is not tried again.
+/// replies. A runtime that refuses the batch because it is exiting is
+/// waited for: the batch goes to the one that replaces it, started here once
+/// the old one is gone (its `runtime.json` goes after its lock). A batch is
+/// written at most once to a runtime: one that got it and did not count as
+/// delivered (`delivered`) is not tried again.
 pub fn deliver(
     home: &Path,
     hello: &Hello,
@@ -159,9 +155,11 @@ fn owner_checked(rt: &Runtime) -> bool {
 /// replies may still be out), or said nothing before the wait ran out
 /// while `connect` had checked that it holds the port (a busy runtime, not
 /// a squatter). A listener that answers anything else, or closes without
-/// an ok hello, is not the runtime.
+/// an ok hello, is not the runtime. One that is exiting did not take the
+/// batch.
 fn delivered(rt: &Runtime, e: &Exchange) -> bool {
-    hello_ok(&e.replies) || (e.replies.is_empty() && e.timed_out && owner_checked(rt))
+    (hello_ok(&e.replies) && !exiting(e))
+        || (e.replies.is_empty() && e.timed_out && owner_checked(rt))
 }
 
 /// `deliver`, with `start` starting the runtime (the tests: a stand-in).
@@ -175,7 +173,10 @@ fn deliver_with(
     start: &dyn Fn(&Path) -> std::io::Result<Child>,
 ) -> Delivery {
     let before = read_runtime(home);
-    let mut written: Option<Runtime> = None;
+    // The runtimes the batch was written to, and the last one that refused
+    // it because it is exiting.
+    let mut written: Vec<Runtime> = Vec::new();
+    let mut refused: Option<Runtime> = None;
     if let Some(rt) = &before {
         // A crashed runtime leaves runtime.json behind, and another program
         // may hold its port by now: only an ok reply to hello is the runtime.
@@ -184,33 +185,62 @@ fn deliver_with(
                 if delivered(rt, &e) {
                     return Delivery::Sent;
                 }
-                written = Some(rt.clone());
+                refused = exiting(&e).then(|| rt.clone());
+                written.push(rt.clone());
             }
         }
     }
-    let Some(exe) = exe.filter(|_| !stopped(home)) else {
-        return Delivery::Dropped;
-    };
-    if Instant::now() >= deadline {
-        // No time left to start one and wait for it.
+    if exe.is_none() && refused.is_none() {
         return Delivery::Dropped;
     }
-    let Ok(mut child) = start(exe) else {
-        return Delivery::Dropped;
-    };
     let stale = before.and_then(|r| r.pid);
-    while Instant::now() < deadline {
+    let mut child: Option<Child> = None;
+    let mut started: Option<Instant> = None;
+    // A start has exited (`worth_trying`).
+    let mut exited = false;
+    // Checked first: no start when no time is left to wait for it.
+    while Instant::now() < deadline && !stopped(home) {
+        if let Some(exe) = exe.filter(|_| {
+            child.is_none()
+                && started.is_none_or(|t| t.elapsed() >= RESTART)
+                && (refused.is_none() || read_runtime(home) != refused)
+        }) {
+            let Ok(c) = start(exe) else {
+                return Delivery::Dropped;
+            };
+            child = Some(c);
+            started = Some(Instant::now());
+        }
         std::thread::sleep(POLL);
-        let exited = matches!(child.try_wait(), Ok(Some(_)));
-        let Some(rt) = read_runtime(home)
-            .filter(|r| worth_trying(r, stale, exited) && written.as_ref() != Some(r))
+        if let Some(Ok(Some(status))) = child.as_mut().map(Child::try_wait) {
+            exited = true;
+            if status.code() == Some(ALREADY_RUNNING) {
+                // The old runtime still held the lock: start again, unless
+                // the one named answers now.
+                child = None;
+            }
+        }
+        let Some(rt) =
+            read_runtime(home).filter(|r| worth_trying(r, stale, exited) && !written.contains(r))
         else {
             continue;
         };
         let left = deadline.saturating_duration_since(Instant::now());
         if let Ok(s) = connect(&rt, left.min(PROBE)) {
-            let _ = exchange(s, &rt, hello, msgs, timeout);
-            return Delivery::Started;
+            if let Ok(e) = exchange(s, &rt, hello, msgs, timeout) {
+                if delivered(&rt, &e) {
+                    return if started.is_some() {
+                        Delivery::Started
+                    } else {
+                        Delivery::Sent
+                    };
+                }
+                if exiting(&e) {
+                    refused = Some(rt.clone());
+                    child = None;
+                }
+                written.push(rt);
+            }
         }
     }
     Delivery::Dropped
@@ -415,6 +445,166 @@ mod tests {
         })
     }
 
+    /// The answers of a runtime that is exiting: hello ok, then E_BUSY.
+    const BUSY: &[u8] = b"{\"ok\":true}\n{\"ok\":false,\"error\":{\"code\":\"E_BUSY\",\"message\":\"this runtime is exiting\"}}\n";
+
+    /// A stand-in runtime named in `runtime.json`, one connection for each
+    /// of `answers`. Returns the second line each connection sent.
+    fn answering_runtime(
+        dir: &Path,
+        answers: &'static [&'static [u8]],
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        use std::net::TcpListener;
+        std::fs::create_dir_all(dir).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::fs::write(
+            dir.join(crate::home::RUNTIME_FILE),
+            json!({"pid": std::process::id(), "port": port, "token": "tok"}).to_string(),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            let mut got = Vec::new();
+            for answer in answers {
+                let (s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                (&s).write_all(answer).unwrap();
+                got.push(line);
+            }
+            got
+        })
+    }
+
+    /// A child that ends at once with `code`.
+    fn ends_with(code: i32) -> std::io::Result<Child> {
+        let (shell, flag) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+        std::process::Command::new(shell)
+            .args([flag, &format!("exit {code}")])
+            .spawn()
+    }
+
+    #[test]
+    fn a_batch_refused_by_an_exiting_runtime_goes_to_the_one_that_replaces_it() {
+        // Its tcp side answers hello ok and every other message E_BUSY
+        // while it exits: that batch was not applied.
+        let dir = std::env::temp_dir().join(format!("sonara-client-busy-{}", std::process::id()));
+        let old = answering_runtime(&dir, &[BUSY]);
+        let new = std::cell::RefCell::new(None);
+        let swap = dir.clone();
+        let gone = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            std::fs::remove_file(swap.join(crate::home::RUNTIME_FILE)).unwrap();
+        });
+        let d = deliver_with(
+            &dir,
+            &HELLO,
+            &[json!({"type": "stream", "delta": "the turn"})],
+            Some(&dir.join("sonarad.exe")),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(2),
+            &|_| {
+                assert!(
+                    !dir.join(crate::home::RUNTIME_FILE).exists(),
+                    "started while the old one still holds the lock"
+                );
+                *new.borrow_mut() = Some(answering_runtime(
+                    &dir,
+                    &[b"{\"ok\":true}\n{\"ok\":true}\n"],
+                ));
+                ends_with(0)
+            },
+        );
+        gone.join().unwrap();
+        assert_eq!(d, Delivery::Started);
+        assert_eq!(old.join().unwrap().len(), 1, "the old one got it once");
+        let got = new.into_inner().unwrap().join().unwrap();
+        assert!(got[0].contains("the turn"), "{got:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_refused_by_an_exiting_runtime_is_not_reported_as_sent() {
+        let dir = std::env::temp_dir().join(format!("sonara-client-busy2-{}", std::process::id()));
+        let old = answering_runtime(&dir, &[BUSY]);
+        let called = std::cell::Cell::new(false);
+        let d = deliver_with(
+            &dir,
+            &HELLO,
+            &[json!({"type": "stream"})],
+            Some(&dir.join("sonarad.exe")),
+            Instant::now() + Duration::from_millis(400),
+            Duration::from_secs(2),
+            &no_start(&called),
+        );
+        assert_eq!(d, Delivery::Dropped);
+        assert!(!called.get(), "the old one still names itself");
+        old.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_start_refused_by_the_lock_of_the_old_runtime_is_tried_again() {
+        // The old runtime closed its port but still holds the instance
+        // lock: the first start exits with code 3.
+        let dir = std::env::temp_dir().join(format!("sonara-client-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let starts = std::cell::Cell::new(0);
+        let new = std::cell::RefCell::new(None);
+        let d = deliver_with(
+            &dir,
+            &HELLO,
+            &[json!({"type": "stream", "delta": "the turn"})],
+            Some(&dir.join("sonarad.exe")),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(2),
+            &|_| {
+                starts.set(starts.get() + 1);
+                if starts.get() == 1 {
+                    return ends_with(3);
+                }
+                *new.borrow_mut() = Some(answering_runtime(
+                    &dir,
+                    &[b"{\"ok\":true}\n{\"ok\":true}\n"],
+                ));
+                ends_with(0)
+            },
+        );
+        assert_eq!(d, Delivery::Started);
+        assert_eq!(starts.get(), 2);
+        new.into_inner().unwrap().join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_started_runtime_that_refuses_the_batch_is_not_reported_as_started() {
+        let dir = std::env::temp_dir().join(format!("sonara-client-busy3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let new = std::cell::RefCell::new(None);
+        let d = deliver_with(
+            &dir,
+            &HELLO,
+            &[json!({"type": "stream"})],
+            Some(&dir.join("sonarad.exe")),
+            Instant::now() + Duration::from_millis(600),
+            Duration::from_secs(2),
+            &|_| {
+                *new.borrow_mut() = Some(answering_runtime(&dir, &[BUSY]));
+                ends_with(0)
+            },
+        );
+        assert_eq!(d, Delivery::Dropped);
+        assert_eq!(new.into_inner().unwrap().join().unwrap().len(), 1, "once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn no_start(called: &std::cell::Cell<bool>) -> impl Fn(&Path) -> std::io::Result<Child> + '_ {
         |_| {
             called.set(true);
@@ -513,7 +703,9 @@ mod tests {
             got
         });
         let msgs = [json!({"type": "focus"}), json!({"type": "turn_end"})];
-        let replies = send(&rt, &HELLO, &msgs, Duration::from_secs(2)).unwrap();
+        let wait = Duration::from_secs(2);
+        let s = connect(&rt, wait).unwrap();
+        let replies = exchange(s, &rt, &HELLO, &msgs, wait).unwrap().replies;
         assert_eq!(replies.len(), 3);
         let got = server.join().unwrap();
         assert_eq!(got[0]["type"], "hello");

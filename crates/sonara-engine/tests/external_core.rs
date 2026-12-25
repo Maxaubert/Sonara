@@ -6,6 +6,7 @@ mod common;
 use common::{Route, ScriptServer};
 use serde_json::{json, Value};
 use sonara_engine::external::error::cue_text;
+use sonara_engine::external::hold;
 use sonara_engine::external::keys::{KeyResolver, KeyStore, MemoryStore, Secret};
 use sonara_engine::external::profile::Profile;
 use sonara_engine::external::{External, ExternalConfig, Notice};
@@ -106,6 +107,21 @@ fn failure_speaks_the_chunk_with_the_fallback_and_prepends_the_cue_once() {
     assert_eq!(n[0].status, Some(500));
     assert_eq!(n[0].fallback, Some(EngineId("fake")));
     assert!(n[0].message.contains("boom"));
+}
+
+/// The built-in voice cannot read every text (Kokoro: English only). The
+/// user still hears once why the engine they chose is silent.
+#[test]
+fn the_cue_is_heard_when_the_fallback_refuses_the_text() {
+    let r = rig();
+    r.server.on(SPEECH, Route::json(500, ""));
+    let cue = cue_text(Reason::Server, "Test");
+    assert_eq!(samples(&r.engine, "One [fail].").unwrap(), fake_audio(&cue));
+    // Without a cue the refusal is the chunk's failure.
+    assert!(matches!(
+        samples(&r.engine, "Two [fail]."),
+        Err(Error::Engine(_))
+    ));
 }
 
 #[test]
@@ -327,6 +343,99 @@ fn test_has_no_fallback_and_clears_the_block() {
     assert_eq!(t.voice, "nova");
     assert_eq!(t.pcm[0].samples.len(), 2400);
     assert_eq!(r.engine.status().readiness, Readiness::Ready);
+}
+
+/// A test or a preview tries a voice; the status is about the voice that
+/// reads.
+#[test]
+fn a_test_or_preview_of_another_voice_keeps_the_block_of_the_voice_in_use() {
+    let r = rig();
+    r.server.on(
+        SPEECH,
+        Route::json(
+            400,
+            r#"{"error": {"message": "bad voice", "param": "voice"}}"#,
+        ),
+    );
+    samples(&r.engine, "Hello.").unwrap();
+    let blocked = |when: &str| {
+        let s = r.engine.status();
+        assert_eq!(s.readiness, Readiness::Unavailable, "{when}");
+        assert_eq!(s.reason, Some(Reason::BadVoice), "{when}");
+    };
+    blocked("the voice in use is refused");
+    r.server.on(SPEECH, Route::wav(&[1; 2400], 24_000));
+    r.engine.test("Hello.", "v2", 200).unwrap();
+    blocked("after a test of v2");
+    hold::explicit(|| {
+        r.engine
+            .synthesize("Hi.", "v2", 200)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    });
+    blocked("after a preview of v2");
+    // Reading with v2 is a change of the voice in use.
+    let _ = r.engine.synthesize("Hi there.", "v2", 200).unwrap();
+    assert_eq!(r.engine.status().readiness, Readiness::Ready);
+}
+
+#[test]
+fn a_refused_preview_of_another_voice_keeps_the_block_of_the_voice_in_use() {
+    let r = rig();
+    r.server.on(
+        SPEECH,
+        Route::json(
+            400,
+            r#"{"error": {"message": "bad voice", "param": "voice"}}"#,
+        ),
+    );
+    samples(&r.engine, "Hello.").unwrap();
+    hold::explicit(|| r.engine.synthesize("Hi.", "v2", 200).unwrap().count());
+    assert_eq!(r.server.count(SPEECH), 2, "the preview was sent");
+    assert_eq!(r.engine.status().reason, Some(Reason::BadVoice));
+}
+
+#[test]
+fn picking_a_working_voice_ends_the_unavailable_status_before_the_next_reading() {
+    let r = rig();
+    r.server.on(
+        SPEECH,
+        Route::json(
+            400,
+            r#"{"error": {"message": "bad voice", "param": "voice"}}"#,
+        ),
+    );
+    samples(&r.engine, "Hello.").unwrap();
+    assert_eq!(r.engine.status().readiness, Readiness::Unavailable);
+    r.engine.voice_in_use("v2");
+    assert_eq!(r.engine.status().readiness, Readiness::Ready);
+    // Back to the default, which is still refused.
+    r.engine.voice_in_use("");
+    assert_eq!(r.engine.status().reason, Some(Reason::BadVoice));
+}
+
+#[test]
+fn picking_a_voice_ends_the_choose_a_voice_status() {
+    let r = rig_with(json!({"voice": null}), true);
+    samples(&r.engine, "Hello.").unwrap();
+    assert_eq!(r.engine.status().reason, Some(Reason::BadConfig));
+    r.engine.voice_in_use("v2");
+    assert_eq!(r.engine.status().readiness, Readiness::Ready);
+}
+
+#[test]
+fn a_refused_preview_before_any_reading_shows_in_the_status() {
+    let r = rig();
+    r.server.on(
+        SPEECH,
+        Route::json(
+            400,
+            r#"{"error": {"message": "bad voice", "param": "voice"}}"#,
+        ),
+    );
+    hold::explicit(|| samples(&r.engine, "Hello.")).unwrap();
+    assert_eq!(r.engine.status().reason, Some(Reason::BadVoice));
 }
 
 #[test]

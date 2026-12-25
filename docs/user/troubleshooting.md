@@ -44,6 +44,7 @@ Rows appear in this order. Rows from `engine` to `mute level` appear only while 
 | `mute level` | INFO | `0` unmuted, `1` muted (speech), `2` super muted (speech and chimes) | If you hear nothing and it is not 0, press Ctrl+Alt+M until it is |
 | `hooks` | OK | The plugin's hook file is found and matches the runtime | Nothing |
 | `hooks` | WARN | The hook file does not call `bin/sonara-hook-launch`, or the plugin needs a newer runtime than the one running | Start a new Claude Code session so the new runtime installs. Check that the `sonara` plugin is enabled in `/plugin` |
+| `hooks` | WARN | Antigravity CLI: the hook file "was converted from the Claude Code plugin" | Sonara stays silent there. Remove the plugin (`agy plugin uninstall sonara`) and install it for Antigravity (`agy plugin install <folder of the Sonara repository>`) |
 | `hooks` | INFO | "run /sonara:doctor in Claude Code to check the plugin's hooks" | You ran `sonara doctor` outside the plugin. Run the slash command instead |
 | `python sonara` | WARN | The old Python Sonara is still set up in `~\.sonara`. Shown only then | See [the Python plugin](#upgrading-from-the-python-plugin-010-and-older) |
 
@@ -91,7 +92,7 @@ Look at the `hotkeys` row of `/sonara:doctor` first.
 | `... is also bound to <action>` | Two Sonara actions share one chord | Rebind one of them |
 | `types '<character>' with AltGr on this keyboard` | On layouts with AltGr (German, Norwegian, Polish and others), Windows sends AltGr as Ctrl+Alt. The hotkey takes that character away | Rebind that key with Win, for example Win+Alt+Home or Ctrl+Win+Up. Resetting does not help, since the defaults use Ctrl+Alt |
 | `Intel graphics uses Ctrl+Alt+arrows to rotate the screen` | An Intel driver owns the arrow chords | Turn its hotkeys off in Intel Graphics Command Center, or rebind with Win |
-| `keymap.json: ...` | A problem in your saved bindings | Fix it on the Hotkeys page, or **Reset hotkeys to defaults** |
+| `keymap.json: ...` | A problem in your saved bindings | Fix it on the Hotkeys page, or use **Reset all** there |
 | `(not registered now)` | No Claude Code session is connected | Start or restart a session |
 
 Why not Win+Alt as the default: Windows 11 already owns Win+Alt+Up, Down, M and P, plus several others (Game Bar, HDR, voice typing). Full key list: [Hotkeys](hotkeys.md).
@@ -132,7 +133,7 @@ All logs are in `%LOCALAPPDATA%\Sonara\logs\` (on macOS `~/Library/Application S
 
 Older parts are kept as `sonarad.1.log`, `sonarad.2.log` and so on. A file rolls over at about 1 MB. All logs together stay under 10 MB, and the oldest go first.
 
-**The Troubleshooting log setting.** The System page has a switch for the extra detail (key `debug_log`; it is on by default for now). With it on, `sonarad.log` also shows what came in, what Sonara decided and why, and the exact text read. That text comes from your sessions. Turn it off to keep text out of the logs. What each file holds: [PRIVACY.md](../../PRIVACY.md).
+**The Troubleshooting log setting.** The System page has a switch for the extra detail (key `debug_log`; it is on by default for now). With it on, `sonarad.log` also shows what came in, what Sonara decided and why, and the exact text read (a tool that is announced is named without its command). That text comes from your sessions. Turn it off to keep text out of the logs. What each file holds: [PRIVACY.md](../../PRIVACY.md).
 
 **How to read `sonarad.log`.** Each line starts with a UTC time. Useful lines:
 
@@ -157,6 +158,7 @@ Older parts are kept as `sonarad.1.log`, `sonarad.2.log` and so on. A file rolls
 `sonara stop` and `/sonara:uninstall` create an empty file named `stopped` in `%LOCALAPPDATA%\Sonara`. While it exists:
 
 - The hooks do nothing and do not start the runtime.
+- `sonara engines` commands do not start it either: they say that Sonara is stopped. A `command` engine you add is saved and read at the next start.
 - `/sonara:doctor` shows `runtime: stopped; run /sonara:start` (or "running ... but shut down for the hooks").
 
 Run `/sonara:start` to delete it and start Sonara again.

@@ -6,16 +6,33 @@
 //! up by mistake.
 use crate::{Error, Result};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Kokoro's output rate.
 pub const SAMPLE_RATE: u32 = 24_000;
+
+/// Ends the inference it was made for, from any thread (`Acoustic::arm`).
+pub type Stop = Arc<dyn Fn() + Send + Sync>;
 
 /// Something that turns tokens into audio. Tests use a fake.
 pub trait Acoustic: Send {
     /// `tokens` without the pad tokens (at most `MAX_TOKENS`), `style` of
     /// `STYLE_DIM` values, `speed` 0.5..=2.0.
     fn infer(&mut self, tokens: &[i64], style: &[f32], speed: f32) -> Result<Vec<f32>>;
+
+    /// A handle that ends the next `infer` early (it then fails), also when
+    /// called before that `infer` started. `None`: it cannot be ended.
+    fn arm(&mut self) -> Option<Stop> {
+        None
+    }
+}
+
+/// Why Kokoro cannot run without the file `dylib`.
+pub(super) fn runtime_missing(dylib: &Path) -> String {
+    format!(
+        "ONNX Runtime is not installed ({} is missing)",
+        dylib.display()
+    )
 }
 
 /// Load ONNX Runtime from `dylib` once per process. Later calls return the
@@ -24,10 +41,7 @@ pub fn init_runtime(dylib: &Path) -> std::result::Result<(), String> {
     static INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
         if !dylib.is_file() {
-            return Err(format!(
-                "ONNX Runtime is not installed ({} is missing)",
-                dylib.display()
-            ));
+            return Err(runtime_missing(dylib));
         }
         let path = dylib.to_path_buf();
         std::panic::catch_unwind(move || {
@@ -45,6 +59,8 @@ pub fn init_runtime(dylib: &Path) -> std::result::Result<(), String> {
 /// `kokoro-v1.0.onnx` in an ONNX Runtime session.
 pub struct OrtModel {
     session: ort::session::Session,
+    /// The options of the next run (`arm`); terminating them ends it.
+    options: Option<Arc<ort::session::RunOptions>>,
 }
 
 impl OrtModel {
@@ -66,13 +82,25 @@ impl OrtModel {
                 .map_err(|e| fail(e.to_string()))?
                 .commit_from_file(&model)
                 .map_err(|e| fail(e.to_string()))?;
-            Ok(OrtModel { session })
+            Ok(OrtModel {
+                session,
+                options: None,
+            })
         })
         .unwrap_or_else(|_| Err(fail("ONNX Runtime panicked".into())))
     }
 }
 
 impl Acoustic for OrtModel {
+    fn arm(&mut self) -> Option<Stop> {
+        // New options per run: a terminated set stays terminated.
+        self.options = ort::session::RunOptions::new().ok().map(Arc::new);
+        let options = self.options.clone()?;
+        Some(Arc::new(move || {
+            let _ = options.terminate();
+        }))
+    }
+
     fn infer(&mut self, tokens: &[i64], style: &[f32], speed: f32) -> Result<Vec<f32>> {
         use ort::value::Tensor;
         let fail = |e: String| Error::Engine(format!("Kokoro inference failed: {e}"));
@@ -86,14 +114,17 @@ impl Acoustic for OrtModel {
         let style = Tensor::from_array(([1usize, style.len()], style.to_vec()))
             .map_err(|e| fail(e.to_string()))?;
         let speed = Tensor::from_array(([1usize], vec![speed])).map_err(|e| fail(e.to_string()))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![
-                "tokens" => tokens,
-                "style" => style,
-                "speed" => speed,
-            ])
-            .map_err(|e| fail(e.to_string()))?;
+        let inputs = ort::inputs![
+            "tokens" => tokens,
+            "style" => style,
+            "speed" => speed,
+        ];
+        let options = self.options.take();
+        let outputs = match &options {
+            Some(o) => self.session.run_with_options(inputs, o),
+            None => self.session.run(inputs),
+        }
+        .map_err(|e| fail(e.to_string()))?;
         let (_, audio) = outputs["audio"]
             .try_extract_tensor::<f32>()
             .map_err(|e| fail(e.to_string()))?;

@@ -6,7 +6,7 @@
 use sonara_agent::earcon::Library;
 use sonara_agent::{
     Agent, Ask, AskKind, Back, BackgroundPolicy, Channels, Config, Earcon, FlushScope, Forward,
-    Section, Settings, Shown, ShownMove, Skip, Step, Summarizer, SummarySettings,
+    Section, Settings, Shown, ShownMove, Skip, Step, Summarizer, SummarySettings, Verbosity,
 };
 use sonara_audio::{OutputCall, TestOutput};
 use sonara_channels::{Config as ChannelsConfig, Control, Flushed, Policy};
@@ -530,6 +530,87 @@ fn the_question_s_permission_prompt_is_suppressed() {
     r.stays_idle();
 }
 
+/// Tools are not announced (the runtime's default verbosity).
+fn quiet_tools() -> Rig {
+    let settings = Settings {
+        verbosity: Verbosity::SkipCode,
+        ..Settings::default()
+    };
+    Rig::with(settings, None)
+}
+
+#[test]
+fn a_subagents_tool_leaves_the_main_agents_question_waiting() {
+    let r = quiet_tools();
+    let heard = r.agent.subscribe();
+    r.agent
+        .ask("a", &Ask::new(AskKind::Question, "Pick?"))
+        .unwrap();
+    r.read("Pick?");
+    r.agent
+        .tool_from("a", "Bash", "ls", true, Some(5.0))
+        .unwrap();
+    assert!(r.agent.awaiting("a"));
+    // Its own permission prompt stays silent, and Up reads the question.
+    r.agent
+        .ask(
+            "a",
+            &Ask::new(AskKind::Permission, "Claude needs your permission"),
+        )
+        .unwrap();
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Earcon::Choice]);
+    r.stays_idle();
+    r.agent
+        .channels()
+        .control(Control::Restart, Some("a"))
+        .unwrap();
+    r.read("Pick?");
+}
+
+#[test]
+fn a_subagents_tool_after_the_turn_end_starts_no_new_turn() {
+    let r = Rig::with(
+        Settings {
+            verbosity: Verbosity::SkipCode,
+            ..done()
+        },
+        None,
+    );
+    r.stream("a", "The reply.", 0, None);
+    r.agent.turn_end("a", None, None).unwrap();
+    r.read("The reply.");
+    r.agent.tool_from("a", "Bash", "ls", true, None).unwrap();
+    // Late prose of the turn that ended is read, not held for another end.
+    r.stream("a", "Late text.", 1, None);
+    r.read("Late text.");
+}
+
+#[test]
+fn a_tool_that_started_before_a_question_and_arrives_after_it_changes_nothing() {
+    let r = quiet_tools();
+    let mut ask = Ask::new(AskKind::Question, "Pick?");
+    ask.t = Some(10.0);
+    r.agent.ask("a", &ask).unwrap();
+    r.read("Pick?");
+    assert!(!r
+        .agent
+        .tool_from("a", "Bash", "ls", false, Some(9.0))
+        .unwrap());
+    assert!(r.agent.awaiting("a"));
+    r.stays_idle();
+    r.agent
+        .channels()
+        .control(Control::Restart, Some("a"))
+        .unwrap();
+    r.read("Pick?");
+    // One that started after it means the question was answered.
+    assert!(r
+        .agent
+        .tool_from("a", "Bash", "ls", false, Some(11.0))
+        .unwrap());
+    assert!(!r.agent.awaiting("a"));
+}
+
 #[test]
 fn mute_levels_silence_speech_then_earcons() {
     let r = Rig::new();
@@ -672,10 +753,47 @@ fn a_summary_in_flight_is_work_the_idle_checks_wait_for() {
 }
 
 #[test]
+fn a_failed_lead_in_summary_reads_the_lead_in_and_a_skipped_one_does_not() {
+    for (skip, lead_in) in [(false, true), (true, false)] {
+        struct Failing(bool);
+        impl Summarizer for Failing {
+            fn summarize(&self, _: &str, _: &SummarySettings) -> Result<String, String> {
+                Err(if self.0 {
+                    sonara_agent::summarizer::SKIPPED.into()
+                } else {
+                    "exit 1".into()
+                })
+            }
+        }
+        let settings = Settings {
+            summaries: SummarySettings {
+                enabled: true,
+                settle_ms: 0,
+                ..SummarySettings::default()
+            },
+            ..Settings::default()
+        };
+        let r = Rig::with(settings, Some(Arc::new(Failing(skip))));
+        r.stream("a", "Two ways to go.", 0, None);
+        r.agent
+            .ask("a", &Ask::new(AskKind::Question, "Which one?"))
+            .unwrap();
+        if lead_in {
+            r.read("Two ways to go.");
+        }
+        r.read("Which one?");
+        r.stays_idle();
+    }
+}
+
+#[test]
 fn a_failed_summary_reads_the_raw_turn() {
     let (r, _) = summary_rig(None);
+    let chimes = r.agent.subscribe();
     r.stream("a", LONG, 0, None);
     r.agent.turn_end("a", None, None).unwrap();
+    assert_eq!(chimes.recv_timeout(TIMEOUT), Ok(Earcon::TurnDone));
+    assert_eq!(chimes.recv_timeout(TIMEOUT), Ok(Earcon::SummaryFailed));
     for _ in 0..5 {
         r.read("This filler sentence carries the turn well past the threshold.");
     }
@@ -1741,6 +1859,53 @@ fn a_muted_question_set_is_stored_and_navigation_reads_it() {
     r.stays_idle();
 }
 
+/// A muted session is never read, so its question set must not move on
+/// unheard: unmuted, Right still goes to the question after the last heard.
+#[test]
+fn the_question_keys_leave_the_set_of_a_muted_session_alone() {
+    let r = text_and_four_questions();
+    r.read("Here is my answer.");
+    r.read("Question 1 of 4.");
+    r.read("Question text 1?");
+    r.stays_idle();
+    r.agent.question(Step::Next).unwrap();
+    r.read("Question 2 of 4.");
+    r.read("Question text 2?");
+    r.stays_idle();
+    r.agent.set_channel_muted("a", true).unwrap();
+    assert_eq!(r.agent.question(Step::Next).unwrap(), None);
+    assert_eq!(r.agent.question(Step::Previous).unwrap(), None);
+    assert_eq!(r.agent.restart().unwrap(), None);
+    assert_eq!(r.agent.question_set("a"), Some((1, 4)));
+    r.stays_idle();
+    r.agent.set_channel_muted("a", false).unwrap();
+    let (_, nav) = r.agent.question(Step::Next).unwrap().unwrap();
+    assert_eq!(nav.index, 2);
+    r.read("Question 3 of 4.");
+    r.read("Question text 3?");
+    r.stays_idle();
+}
+
+/// The session the user paused ends: the next one waits for Play.
+#[test]
+fn ending_the_paused_session_keeps_the_pause_for_the_next_one() {
+    let r = Rig::new();
+    r.stream("a", "Alpha one.", 0, None);
+    r.wait_for("Alpha one.");
+    r.out.start();
+    r.stream("b", "Beta one.", 0, None);
+    let ch = r.agent.channels();
+    ch.control(Control::Pause, None).unwrap();
+    r.agent.close("a").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let s = ch.reader().state().unwrap();
+    assert!(s.paused && s.now_playing.is_some(), "{s:?}");
+    assert_eq!(r.out.loaded(), None, "nothing is heard");
+    ch.control(Control::Play, None).unwrap();
+    r.read("Beta one.");
+    r.stays_idle();
+}
+
 #[test]
 fn a_question_set_read_after_another_session_was_flushed_moves_on_to_question_two() {
     // Flushing the session being read must not mark another session's
@@ -2328,4 +2493,185 @@ fn up_on_a_followed_set_reads_the_question_on_screen_only() {
     r.read("Question 2 of 3.");
     r.read("Question text 2?");
     r.stays_idle();
+}
+
+/// A summarizer that never answers for text with "Hung" while the test
+/// runs, and at once for any other.
+struct Hanging {
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Summarizer for Hanging {
+    fn summarize(&self, text: &str, _s: &SummarySettings) -> Result<String, String> {
+        if text.contains("Hung") {
+            let _ = self.go.lock().unwrap().recv();
+        }
+        Ok("The recap.".into())
+    }
+}
+
+/// `a`'s summary hangs and `b`'s waits behind it.
+fn hanging_rig() -> (Rig, std::sync::mpsc::Sender<()>) {
+    let (go, rx) = std::sync::mpsc::channel();
+    let settings = Settings {
+        summaries: SummarySettings {
+            enabled: true,
+            settle_ms: 0,
+            ..SummarySettings::default()
+        },
+        background: BackgroundPolicy::All,
+        flush_scope: FlushScope::All,
+        ..Settings::default()
+    };
+    let r = Rig::with(
+        settings,
+        Some(Arc::new(Hanging { go: Mutex::new(rx) }) as Arc<dyn Summarizer>),
+    );
+    let settled = |ch: &str| {
+        let end = Instant::now() + TIMEOUT;
+        while r.agent.summary_state(ch).is_none_or(|s| s.0) {
+            assert!(Instant::now() < end, "{ch} never settled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    r.stream("a", &format!("Hung. {LONG}"), 0, None);
+    r.agent.turn_end("a", None, None).unwrap();
+    settled("a");
+    r.stream("b", LONG, 0, None);
+    r.agent.turn_end("b", None, None).unwrap();
+    settled("b");
+    r.stays_idle();
+    (r, go)
+}
+
+#[test]
+fn a_new_prompt_or_a_close_frees_the_summaries_behind_the_one_it_cancels() {
+    for close in [false, true] {
+        let (r, go) = hanging_rig();
+        if close {
+            r.agent.close("a").unwrap();
+        } else {
+            r.agent.turn_start("a", None, None).unwrap();
+        }
+        r.read("The recap.");
+        r.stays_idle();
+        drop(go);
+    }
+}
+
+#[test]
+fn a_stop_or_a_flush_of_everything_reads_no_summary_it_cancels() {
+    for stop in [false, true] {
+        let (r, go) = hanging_rig();
+        if stop {
+            r.agent.stop().unwrap();
+        } else {
+            r.agent.flush().unwrap();
+        }
+        r.stays_idle();
+        drop(go);
+    }
+}
+
+#[test]
+fn a_dead_session_s_channel_is_closed_once_its_text_was_read() {
+    let r = Rig::forgetting(Settings::default(), None, Duration::from_millis(100));
+    // Beta reads, Alpha's text waits unread behind it.
+    r.stream("b", "Beta reads.", 0, None);
+    r.wait_for("Beta reads.");
+    r.stream("a", "Alpha waits.", 0, None);
+    std::thread::sleep(Duration::from_millis(150));
+    r.agent.turn_end("b", None, None).unwrap();
+    assert_eq!(r.agent.tracked(), ["b"]);
+    assert!(r.agent.channels().channel("a").is_some(), "unread: kept");
+    r.read("Beta reads.");
+    r.read("Alpha waits.");
+    r.stream("b", "Beta again.", 0, None);
+    r.read("Beta again.");
+    r.stays_idle();
+    std::thread::sleep(Duration::from_millis(150));
+    r.agent.turn_end("b", None, None).unwrap();
+    assert!(r.agent.channels().channel("a").is_none(), "closed");
+}
+
+#[test]
+fn holding_right_skips_the_text_to_question_one_of_a_set_read_in_order() {
+    let r = Rig::new();
+    r.stream("a", "Here is my answer. And some more.", 0, None);
+    read_in_order(&r, "a", 2);
+    r.wait_for("Here is my answer.");
+    r.out.start();
+    let Skip::Questions(ch, nav) = r.agent.skip_message().unwrap() else {
+        panic!("to the questions");
+    };
+    assert_eq!((ch.as_str(), nav.index, nav.size), ("a", 0, 2));
+    r.read("Question 1 of 2.");
+    r.read("Question text 1?");
+    r.wait_for("Question 2 of 2.");
+    // On a question of the set there is nothing to go to: a flush.
+    assert!(matches!(r.agent.skip_message().unwrap(), Skip::Flushed(_)));
+    r.stays_idle();
+}
+
+#[test]
+fn holding_right_skips_the_text_to_the_question_on_screen_of_a_followed_set() {
+    let r = Rig::new();
+    r.stream("a", "Here is my answer.", 0, None);
+    read_in_order(&r, "a", 3);
+    r.wait_for("Here is my answer.");
+    r.agent
+        .question_shown("a", Shown::Text("Question text 2?"))
+        .unwrap();
+    let Skip::Questions(_, nav) = r.agent.skip_message().unwrap() else {
+        panic!("to the question on screen");
+    };
+    assert_eq!(nav.index, 1);
+    r.read("Question 2 of 3.");
+    r.read("Question text 2?");
+    r.stays_idle();
+}
+
+#[test]
+fn the_next_sentence_of_a_reply_is_synthesized_while_the_one_before_is_read() {
+    let engine = Arc::new(FakeEngine::new());
+    let r = Rig::on(
+        engine.clone(),
+        Settings::default(),
+        None,
+        sonara_agent::FORGET_AFTER,
+        false,
+        None,
+    );
+    let ahead = |n: usize| {
+        let end = Instant::now() + TIMEOUT;
+        while engine.syntheses() < n {
+            assert!(Instant::now() < end, "{:?}", engine.texts());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    r.stream("a", "One is here. Two is here. Three is here.", 0, None);
+    r.wait_for("One is here.");
+    ahead(2);
+    assert_eq!(engine.texts(), ["One is here.", "Two is here."]);
+    r.read("One is here.");
+    r.wait_for("Two is here.");
+    ahead(3);
+    r.read("Two is here.");
+    r.read("Three is here.");
+    r.stays_idle();
+    assert_eq!(engine.syntheses(), 3, "each once: {:?}", engine.texts());
+    // A sentence prepared at another rate is made again.
+    r.stream("a", "Four is here. Five is here.", 0, None);
+    r.wait_for("Four is here.");
+    ahead(5);
+    r.reader()
+        .set(sonara_reader::Key::Rate, sonara_reader::Value::Number(300))
+        .unwrap();
+    r.read("Four is here.");
+    r.read("Five is here.");
+    r.stays_idle();
+    assert_eq!(
+        engine.texts()[3..],
+        ["Four is here.", "Five is here.", "Five is here."]
+    );
 }

@@ -17,6 +17,7 @@ pub mod agent_ext;
 pub mod args;
 pub mod channels_ext;
 pub mod config;
+mod controls;
 pub mod cues;
 pub mod engines;
 pub mod engines_ext;

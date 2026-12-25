@@ -33,7 +33,7 @@ set "B2=-1"
 set "B3=-1"
 if exist "%ROOT%" (
     for /d %%D in ("%ROOT%\*") do (
-        if exist "%%~fD\sonara-hook.exe" (
+        if exist "%%~fD\sonara-hook.exe" if exist "%%~fD\sonarad.exe" (
             call :parse_ver "%%~nxD" C1 C2 C3
             if defined C1 (
                 call :ge !C1! !C2! !C3! !W1! !W2! !W3! OK_W
@@ -61,15 +61,14 @@ if defined BEST (
     exit /b 0
 )
 
-:: Runtime not installed yet: start background bootstrap once unless stopped.
+:: Runtime not installed yet: start the background bootstrap once, unless
+:: stopped. bin\sonara-bootstrap-once.ps1 holds the lock and back-off rules and
+:: starts it without this hook's handles, so the host never waits for it.
 set "HOME_DIR=%SONARA_HOME%"
 if not defined HOME_DIR set "HOME_DIR=%BASE%"
 if exist "%HOME_DIR%\stopped" goto :finish
-if not exist "%ROOT%" mkdir "%ROOT%" 2>nul
-set "LOCK=%ROOT%\.bootstrap.lock"
-mkdir "%LOCK%" 2>nul || goto :finish
 set "PSModulePath="
-start "" /b powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "%HERE%\sonara-bootstrap.ps1" -Version "%VER%" -Lock "%LOCK%" >nul 2>&1
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%HERE%\sonara-bootstrap-once.ps1" -Version "%VER%" <nul >nul 2>&1
 
 :finish
 if defined IS_AGY echo !AGY_REPLY!

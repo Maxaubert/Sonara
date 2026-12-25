@@ -1,5 +1,5 @@
 //! Split one text into the chunks of one item.
-use crate::assembler::{Chunk, ProseAssembler};
+use crate::assembler::{is_spoken_char, is_wide_end, Chunk, ProseAssembler};
 use crate::code_speech::{unmarked, CODE_LINE, CODE_START, SPOKEN};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -17,7 +17,7 @@ fn spoken_form(text: &str) -> (bool, &str) {
 
 /// The paragraphs of text already in its spoken form, each a list of its
 /// sentences: cut after `.`, `!` or `?` (and any closing quote or bracket)
-/// before whitespace, nothing rewritten.
+/// before whitespace, or after a full-width end mark, nothing rewritten.
 fn spoken_paragraphs(text: &str) -> Vec<Vec<String>> {
     BLANK_LINE
         .split(text)
@@ -31,14 +31,16 @@ fn spoken_paragraphs(text: &str) -> Vec<Vec<String>> {
                     || (matches!(c, '"' | '\'' | ')' | ']' | '\u{201D}' | '\u{2019}')
                         && i > 0
                         && matches!(chars[i - 1], '.' | '!' | '?'));
-                if end && chars.get(i + 1).is_none_or(|n| n.is_whitespace()) {
+                if (end && chars.get(i + 1).is_none_or(|n| n.is_whitespace()))
+                    || is_wide_end(&cur, &chars[i + 1..])
+                {
                     out.push(std::mem::take(&mut cur));
                 }
             }
             out.push(cur);
             out.into_iter()
                 .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-                .filter(|s| s.chars().any(char::is_alphanumeric))
+                .filter(|s| s.chars().any(is_spoken_char))
                 .collect::<Vec<_>>()
         })
         .filter(|p| !p.is_empty())
@@ -219,5 +221,28 @@ fn pack_prose(text: &str, max: usize, bytes: bool, spoken: bool) -> Vec<String> 
         by_para
     } else {
         fewest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spoken_text_is_cut_at_full_width_marks() {
+        let said = |t: &str| split_chunks(&format!("{SPOKEN}{t}"));
+        assert_eq!(
+            said("準備ができました。次に進みますか？！はい"),
+            vec!["準備ができました。", "次に進みますか？！", "はい"]
+        );
+        assert_eq!(
+            said("「はい。」彼は笑った。"),
+            vec!["「はい。」", "彼は笑った。"]
+        );
+        assert_eq!(
+            said("彼は\"はい。\" と言った。"),
+            vec!["彼は\"はい。\"", "と言った。"]
+        );
+        assert_eq!(said("It is 3.5. Next"), vec!["It is 3.5.", "Next"]);
     }
 }

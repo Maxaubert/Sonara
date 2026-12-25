@@ -21,6 +21,8 @@ pub enum ExitReason {
     Idle,
     Takeover,
     Signal,
+    /// Sonara was stopped while this runtime started.
+    Stopped,
 }
 
 pub struct Lifetime {
@@ -101,9 +103,14 @@ impl Lifetime {
         *self.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
+    /// True when the idle exit is off for good: neither is ever undone.
+    fn never_idle_exits(&self) -> bool {
+        self.standalone || self.keep_alive.load(Ordering::SeqCst)
+    }
+
     /// True when the idle countdown may run at all.
     pub fn may_idle_exit(&self) -> bool {
-        !self.standalone && !self.keep_alive.load(Ordering::SeqCst) && self.clients() == 0
+        !self.never_idle_exits() && self.clients() == 0
     }
 
     /// True when the countdown ran out (call only when `may_idle_exit`).
@@ -149,7 +156,8 @@ impl Lifetime {
 /// reading or the engine fetching its model right now (that restarts the
 /// countdown). Once the countdown ran out, `retire` makes the final decision
 /// atomically with the requests that start speech (`Server::retire_if_idle`):
-/// the exit is requested only when it says yes.
+/// the exit is requested only when it says yes. Returns also when the idle
+/// exit is off for good (standalone, `keep_alive`).
 pub async fn monitor<F, G>(life: Arc<Lifetime>, tick: Duration, busy: F, retire: G)
 where
     F: Fn() -> bool + Send + Sync + Clone + 'static,
@@ -159,6 +167,9 @@ where
     loop {
         interval.tick().await;
         if life.exit_requested().is_some() {
+            return;
+        }
+        if life.never_idle_exits() {
             return;
         }
         if !life.may_idle_exit() {
@@ -221,6 +232,19 @@ mod tests {
     fn standalone_never_idles_out() {
         let life = Lifetime::new(Duration::ZERO, true);
         assert!(!life.may_idle_exit());
+    }
+
+    #[tokio::test]
+    async fn the_monitor_ends_once_an_idle_exit_can_never_happen() {
+        let kept = Lifetime::new(Duration::ZERO, false);
+        kept.set_keep_alive();
+        for life in [Lifetime::new(Duration::ZERO, true), kept] {
+            let done = monitor(life.clone(), Duration::from_millis(10), || false, || true);
+            tokio::time::timeout(Duration::from_secs(5), done)
+                .await
+                .expect("the monitor kept ticking");
+            assert_eq!(life.exit_requested(), None);
+        }
     }
 
     #[test]

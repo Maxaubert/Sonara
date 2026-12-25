@@ -24,9 +24,11 @@
 #      one way; with --no-start all stay, as their runtime may still run).
 # bin/sonara-hook-launch runs it in the background from a hook (with
 # --lock, the lock folder it took, removed here when done); bin/sonara runs
-# it in the foreground before a slash command. A failure is logged to
+# it in the foreground before a slash command. A failure (also a program
+# that is gone again after step 5) is logged to
 # <home>/logs/bootstrap.log and recorded in runtime/.bootstrap.failed, so
-# hooks retry only after a few minutes.
+# hooks retry only after a few minutes. A stop made while it runs from a
+# hook (<home>/stopped) ends it without installing or starting anything.
 
 ver=""
 lock=""
@@ -81,6 +83,18 @@ log() {
     return 0
 }
 
+# installed DIR: DIR holds the three programs. A folder that lost one is no
+# install.
+installed() {
+    [ -f "$1/sonara-hook" ] && [ -f "$1/sonara" ] && [ -f "$1/sonarad" ]
+}
+
+# stopped: the user turned Sonara off after a hook started this. A command
+# the user runs (--no-start) installs all the same.
+stopped() {
+    [ -n "$start" ] && [ -e "$home/stopped" ]
+}
+
 # fetch URL FILE: download URL to FILE; sets err and fails on any error.
 fetch() {
     local code
@@ -110,7 +124,15 @@ expected() {
 }
 
 install_runtime() {
+    # `uname -m` says x86_64 under Rosetta too; this key does not.
+    if [ "$(PATH="$PATH:/usr/sbin" sysctl -n hw.optional.arm64 2>/dev/null)" != 1 ]; then
+        err="Sonara needs a Mac with Apple silicon"
+        return 1
+    fi
     mkdir -p "$root" || { err="cannot create $root"; return 1; }
+    # Folders of installs that were killed. One that still runs is younger.
+    find "$root" -maxdepth 1 -type d \( -name '.staging-*' -o -name '.broken-*' \) -mmin +60 \
+        -exec rm -rf {} + 2>/dev/null
     staging="$(mktemp -d "$root/.staging-XXXXXXXX")" || { err="cannot create a staging folder"; return 1; }
     local tgz="$staging/$name" sums="$staging/SHA256SUMS" url="$base_url/v$ver"
     log "Downloading $url/$name"
@@ -146,9 +168,10 @@ install_runtime() {
     for f in sonarad sonara-hook sonara; do
         [ -x "$dir/$f" ] || { err="$name holds no executable $f"; return 1; }
     done
+    stopped && return 0
     # Another bootstrap may have installed it meanwhile, and started it:
     # that install stays.
-    if [ -f "$dest/sonara-hook" ]; then
+    if installed "$dest"; then
         log "The Sonara runtime $ver was installed meanwhile; keeping it"
         return 0
     fi
@@ -173,7 +196,9 @@ trap cleanup EXIT
 
 code=0
 ok=1
-if [ ! -f "$dest/sonara-hook" ]; then
+if installed "$dest"; then
+    log "The Sonara runtime $ver is already installed in $dest"
+else
     install_runtime || ok=""
 fi
 if [ -n "$ok" ]; then
@@ -183,7 +208,10 @@ if [ -n "$ok" ]; then
     # once it has replaced that runtime). SONARA_BOOTSTRAP_START=0 (tests)
     # skips only the start.
     started="$start"
-    if [ -n "$start" ] && [ "$SONARA_BOOTSTRAP_START" != 0 ]; then
+    if stopped; then
+        log "Sonara was stopped meanwhile: not started"
+        started=""
+    elif [ -n "$start" ] && [ "$SONARA_BOOTSTRAP_START" != 0 ]; then
         out="$("$dest/sonara" start 2>&1)"
         rc=$?
         while IFS= read -r line; do
@@ -195,6 +223,13 @@ EOF
             log "sonara start exited with $rc"
             started=""
         fi
+    fi
+    # Antivirus may take a program away again as soon as it is installed or
+    # started: a failure like any other, or every hook would download again.
+    if ! stopped && ! installed "$dest"; then
+        err="a program is gone from $dest right after the install (antivirus?)"
+        ok=""
+        started=""
     fi
     # Remove older releases once this one runs (a folder still in use stays
     # and the next `sonara start` removes it). Upgrades go one way: a newer
@@ -213,10 +248,12 @@ EOF
             fi
         done
     fi
-else
+fi
+if [ -z "$ok" ]; then
     code=1
     log "Sonara runtime $ver not installed: $err"
-    mkdir -p "$root" 2>/dev/null &&
-        printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$err" > "$failed" 2>/dev/null
+    # An uninstall meanwhile removed the folder: it is not made again.
+    stopped || { mkdir -p "$root" 2>/dev/null &&
+        printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$err" > "$failed" 2>/dev/null; }
 fi
 exit $code

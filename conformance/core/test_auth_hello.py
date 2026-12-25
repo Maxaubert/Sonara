@@ -1,6 +1,8 @@
 """Core: authentication and the hello handshake (spec 4, 4.1)."""
 from __future__ import annotations
 
+import json
+
 
 def test_first_tcp_message_must_be_hello(rt):
     c = rt.tcp(hello=False)
@@ -24,6 +26,44 @@ def test_garbage_before_hello_is_e_auth(rt):
     r = c.reply()
     assert r["error"]["code"] == "E_AUTH"
     assert c.closed()
+
+
+# The longest TCP line (newline included) and HTTP body.
+LIMIT = 1 << 20
+
+
+def _get_volume(size: int, **fields) -> bytes:
+    """A ``get volume`` request padded with spaces to ``size`` bytes."""
+    return json.dumps({**fields, "key": "volume"}).encode().ljust(size)
+
+
+def test_a_tcp_line_over_1_mib_is_refused_and_closes(rt):
+    for hello, code in ((False, "E_AUTH"), (True, "E_BAD_REQUEST")):
+        c = rt.tcp(hello=hello)
+        c.send_raw(_get_volume(LIMIT, type="get") + b"\n")
+        assert c.reply()["error"]["code"] == code
+        assert c.closed()
+
+
+def test_a_tcp_line_far_over_1_mib_still_gets_its_reply(rt):
+    c = rt.tcp()
+    c.send_raw(_get_volume(4 * LIMIT, type="get") + b"\n")
+    assert c.reply()["error"]["code"] == "E_BAD_REQUEST"
+    assert c.closed()
+
+
+def test_a_tcp_line_of_1_mib_is_accepted(rt):
+    c = rt.tcp()
+    c.send_raw(_get_volume(LIMIT - 1, type="get") + b"\n")
+    assert c.reply()["ok"] is True
+
+
+def test_an_http_body_over_1_mib_is_refused_and_one_of_1_mib_accepted(rt):
+    status, body = rt.post("get", raw=_get_volume(LIMIT + 1))
+    assert status == 400
+    assert body["error"]["code"] == "E_BAD_REQUEST"
+    status, body = rt.post("get", raw=_get_volume(LIMIT))
+    assert status == 200, body
 
 
 def test_http_needs_the_bearer_token(rt):

@@ -1,0 +1,19 @@
+{
+  "event": "ToolNotice",
+  "payload": {
+    "session_id": "sess-1",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "ls"
+    }
+  },
+  "env": {},
+  "messages": [
+    {
+      "type": "tool",
+      "channel": "sess-1",
+      "name": "Bash",
+      "summary": "ls"
+    }
+  ]
+}

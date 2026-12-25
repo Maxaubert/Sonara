@@ -8,9 +8,9 @@
 //! While it plays, change the default output (Windows: Sound settings >
 //! Output; macOS: System Settings > Sound > Output, or the menu bar), connect
 //! or disconnect Bluetooth headphones (AirPods), or unplug a USB or HDMI
-//! device. Pass: every chunk ends (finished, or failed for a lost device on
-//! Windows), the tone moves to the new device by the next chunk, and the
-//! printed log names each device the output opened.
+//! device. Pass: every chunk ends (finished, or `DeviceLost` on Windows,
+//! where the reader would play it again), the tone moves to the new device by
+//! the next chunk, and the printed log names each device the output opened.
 use sonara_audio::{AudioEvent, ItemId, Output, PcmChunk, RodioOutput};
 use std::sync::mpsc::channel;
 use std::sync::Mutex;
@@ -53,7 +53,10 @@ fn the_output_follows_a_new_default_device_and_never_stalls() {
             match events.recv_timeout(Duration::from_secs(10)) {
                 Ok(AudioEvent::ChunkStarted { gen: g }) if g == gen => continue,
                 Ok(AudioEvent::ChunkFinished { gen: g }) if g == gen => break,
-                Ok(AudioEvent::Failed { gen: g, reason }) if g == gen => {
+                Ok(
+                    AudioEvent::Failed { gen: g, reason }
+                    | AudioEvent::DeviceLost { gen: g, reason },
+                ) if g == gen => {
                     eprintln!("chunk {chunk}: {reason}");
                     lost += 1;
                     break;
@@ -66,5 +69,5 @@ fn the_output_follows_a_new_default_device_and_never_stalls() {
             eprintln!("chunk {chunk}: {line}");
         }
     }
-    eprintln!("done: {lost} chunk(s) failed on a lost device");
+    eprintln!("done: {lost} chunk(s) failed or lost their device");
 }

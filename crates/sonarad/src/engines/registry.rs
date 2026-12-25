@@ -99,18 +99,25 @@ impl Engines {
         self.lock().iter().any(|e| e.id == id)
     }
 
-    /// Before a save: take in what was written to the file since it was
-    /// last read or saved (a lost update otherwise). A file that is not
-    /// JSON is refused, never overwritten.
     /// Delete the stored key of `raw`'s id when it is bound to another
-    /// origin than the entry's (or to none).
+    /// origin than the entry's (or to none). An entry without a valid
+    /// address (a typo) keeps it: it cannot send, and a key never goes to
+    /// another origin than its own.
     pub(super) fn drop_key_bound_elsewhere(&self, raw: &Value) {
         let Some(id) = raw.get("id").and_then(Value::as_str) else {
             return;
         };
+        let origin = origin_of(raw);
+        if origin.is_some() {
+            self.drop_key_not_for(id, origin.as_deref());
+        }
+    }
+
+    /// Delete the stored key of `id` when its origin is not `origin`.
+    fn drop_key_not_for(&self, id: &str, origin: Option<&str>) {
         let store = self.keys.store();
         if let Ok(Some(k)) = store.get(id) {
-            if k.origin != origin_of(raw) {
+            if k.origin.as_deref() != origin {
                 match store.delete(id) {
                     Ok(()) => self.note(&format!(
                         "engine {id}: its key was for another address; deleted"
@@ -121,18 +128,22 @@ impl Engines {
         }
     }
 
-    pub(super) fn check_secret(secret: &str) -> Result<(), Failure> {
-        if secret.trim().is_empty() {
+    /// The secret to store: without the white space around it (a key read
+    /// from a file ends in a newline, which no request header can hold).
+    pub(super) fn check_secret(secret: &str) -> Result<&str, Failure> {
+        let secret = secret.trim();
+        if secret.is_empty() {
             return Err(bad("'secret' is empty"));
         }
         if secret.len() > MAX_KEY_BYTES {
             return Err(bad("key too long"));
         }
-        Ok(())
+        Ok(secret)
     }
 
-    /// `engine_add`: validate, store the secret, save, register. Returns
-    /// whether it replaced an existing profile.
+    /// `engine_add`: validate, save, store the secret, register. Returns
+    /// whether it replaced an existing profile. When the save or the key
+    /// store fails, nothing changed.
     pub fn add(
         &self,
         engine: &Value,
@@ -153,19 +164,22 @@ impl Engines {
                 return Err(Failure::new(Code::Forbidden, COMMAND_FORBIDDEN));
             }
         }
-        if let Some(s) = secret {
-            Self::check_secret(s)?;
+        let secret = secret.map(Self::check_secret).transpose()?;
+        if secret.is_some() {
             match raw.get("key_ref") {
                 None | Some(Value::Null) => {
                     raw.insert("key_ref".into(), json!(OS_KEY_REF));
                 }
                 Some(Value::String(k)) if k == "credman" || k == "keychain" => {}
                 Some(Value::String(k)) if k.starts_with("env:") => {
+                    // A name that is not allowed is refused without repeating
+                    // it: it may be a key pasted here by mistake.
+                    KeyRef::parse(raw.get("key_ref")).map_err(bad)?;
                     return Err(bad(format!(
                         "this engine reads its key from the environment variable {}; \
                          do not send a secret",
                         &k[4..]
-                    )))
+                    )));
                 }
                 Some(_) => return Err(bad("this engine has key_ref none: it takes no key")),
             }
@@ -214,50 +228,41 @@ impl Engines {
                 m.insert(KEY_ORIGIN.into(), json!(c));
             }
         }
-        let store = self.keys.store();
-        match secret {
-            Some(s) => {
-                let o = origin
-                    .as_deref()
-                    .ok_or_else(|| bad("this engine has no address to bind a key to"))?;
-                store.set(&id, &Secret::new(s), o).map_err(|e| {
-                    Failure::new(Code::Engine, format!("cannot store the key: {e}"))
-                })?;
-            }
-            None => {
-                // A key entered for another origin (or none) is never sent
-                // here: delete it rather than keep a key that a later
-                // change could point somewhere else.
-                if let Ok(Some(k)) = store.get(&id) {
-                    if k.origin != origin {
-                        match store.delete(&id) {
-                            Ok(()) => self.note(&format!(
-                                "engine {id}: its key was for another address; deleted"
-                            )),
-                            Err(e) => self
-                                .note(&format!("engine {id}: the key could not be deleted: {e}")),
-                        }
-                    }
-                }
-            }
+        if secret.is_some() && origin.is_none() {
+            return Err(bad("this engine has no address to bind a key to"));
         }
         let ext = self.build(&stored).map_err(|e| bad(e.to_string()))?;
         let was_registered = at.is_some_and(|i| matches!(entries[i].state, State::Ready(_)));
-        let new_entry = || Entry {
+        let new_entry = Entry {
             id: id.clone(),
-            raw: stored.clone(),
+            raw: stored,
             state: State::Ready(ext.clone()),
         };
-        let mut next: Vec<Entry> = entries
-            .drain(..)
-            .map(|e| if e.id == id { new_entry() } else { e })
-            .collect();
-        if at.is_none() {
-            next.push(new_entry());
+        let mut next = entries.clone();
+        match at {
+            Some(i) => next[i] = new_entry,
+            None => next.push(new_entry),
         }
-        let saved = self.save(&next);
+        // The file first: nothing else changes when it cannot be written.
+        self.save(&next, &self.skipped())?;
+        match (secret, origin.as_deref()) {
+            (Some(s), Some(o)) => {
+                if let Err(e) = self.keys.store().set(&id, &Secret::new(s), o) {
+                    if let Err(f) = self.save(&entries, &self.skipped()) {
+                        self.note(&format!("engine {id}: {}", f.message));
+                    }
+                    return Err(Failure::new(
+                        Code::Engine,
+                        format!("cannot store the key: {e}"),
+                    ));
+                }
+            }
+            // A key entered for another origin (or none) is never sent
+            // here: delete it rather than keep a key that a later change
+            // could point somewhere else.
+            _ => self.drop_key_not_for(&id, origin.as_deref()),
+        }
         *entries = next;
-        saved?;
         drop(entries);
         for r in self.registries() {
             let done = if was_registered {
@@ -295,8 +300,8 @@ impl Engines {
         }
         raw.insert("id".into(), json!(DRAFT_ID));
         raw.remove(KEY_ORIGIN);
-        if let Some(s) = secret {
-            Self::check_secret(s)?;
+        let secret = secret.map(Self::check_secret).transpose()?;
+        if secret.is_some() {
             match raw.get("key_ref") {
                 None | Some(Value::Null) => {
                     raw.insert("key_ref".into(), json!(OS_KEY_REF));
@@ -366,17 +371,40 @@ impl Engines {
         Ok(Models::of(&ext, refresh || ext.models_stale()))
     }
 
-    /// `engine_remove` (after the caller moved off it when current).
+    /// `remove_with` for an engine nobody uses now.
+    #[cfg(test)]
     pub fn remove(&self, id: &str, forget_key: bool) -> Result<(), Failure> {
+        self.remove_with(id, forget_key, || Ok(()))
+    }
+
+    /// `engine_remove`. When the save fails, the engine and its key stay.
+    /// `move_off` runs once it is saved and before the engine is
+    /// unregistered: it switches the reader when `id` is current. Its
+    /// failure is returned after the removal is finished.
+    pub fn remove_with(
+        &self,
+        id: &str,
+        forget_key: bool,
+        move_off: impl FnOnce() -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         self.take_in_file_changes()?;
         let mut entries = self.lock();
         let at = entries
             .iter()
             .position(|e| e.id == id)
             .ok_or_else(|| Failure::new(Code::NotFound, format!("no engine '{id}'")))?;
-        let removed = entries.remove(at);
-        let saved = self.save(&entries);
+        let mut next = entries.clone();
+        let removed = next.remove(at);
+        // Its duplicates go too, or one would take its place at the next
+        // start.
+        let mut skipped = self.skipped().clone();
+        skipped.retain(|r| r.get("id").and_then(Value::as_str) != Some(id));
+        self.save(&next, &skipped)?;
+        *self.skipped() = skipped;
+        *entries = next;
+        // Not held while `move_off` takes the `set` lock.
         drop(entries);
+        let moved = move_off();
         if let State::Ready(x) = &removed.state {
             x.cancel();
             for r in self.registries() {
@@ -389,7 +417,7 @@ impl Engines {
             }
         }
         self.note(&format!("engine remove id={id}"));
-        saved
+        moved
     }
 
     /// `engine_key`: store (or with `None` delete) a profile's key.
@@ -429,7 +457,7 @@ impl Engines {
         let store = self.keys.store();
         match secret {
             Some(s) => {
-                Self::check_secret(s)?;
+                let s = Self::check_secret(s)?;
                 let o = origin
                     .as_deref()
                     .ok_or_else(|| bad(format!("engine '{id}' has no address to bind a key to")))?;

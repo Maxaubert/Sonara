@@ -399,6 +399,8 @@ pub struct OpenEngine {
     /// `Engine::input_limit` in characters.
     pub limit: usize,
     pub voices_seen: Mutex<Vec<String>>,
+    /// Every `Engine::voice_in_use`.
+    pub voices_picked: Mutex<Vec<String>>,
 }
 
 impl OpenEngine {
@@ -410,6 +412,7 @@ impl OpenEngine {
             send_mode: SendMode::Sentence,
             limit: 4096,
             voices_seen: Mutex::new(Vec::new()),
+            voices_picked: Mutex::new(Vec::new()),
         }
     }
 }
@@ -454,6 +457,10 @@ impl Engine for OpenEngine {
 
     fn accepts_unlisted_voices(&self) -> bool {
         true
+    }
+
+    fn voice_in_use(&self, voice: &str) {
+        self.voices_picked.lock().unwrap().push(voice.to_string());
     }
 }
 
@@ -555,4 +562,63 @@ impl Engine for ColdEngine {
     }
 
     fn cancel(&self) {}
+}
+
+/// A streaming engine whose every synthesis breaks off after its first
+/// piece of 100 samples, once `go` is set.
+#[derive(Clone)]
+pub struct BreaksOffEngine {
+    pub go: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BreaksOffEngine {
+    pub fn new(go: bool) -> Self {
+        BreaksOffEngine {
+            go: std::sync::Arc::new(go.into()),
+            started: Default::default(),
+        }
+    }
+}
+
+impl Engine for BreaksOffEngine {
+    fn id(&self) -> EngineId {
+        EngineId("breaks-off")
+    }
+
+    fn license_class(&self) -> LicenseClass {
+        LicenseClass::Permissive
+    }
+
+    fn voices(&self) -> Vec<Voice> {
+        Vec::new()
+    }
+
+    fn warm(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn synthesize(&self, _: &str, _: &str, _: u32) -> Result<PcmStream> {
+        let piece = PcmChunk {
+            samples: vec![0; 100],
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        use std::sync::atomic::Ordering::SeqCst;
+        self.started.fetch_add(1, SeqCst);
+        let go = self.go.clone();
+        let cut = std::iter::once_with(move || {
+            while !go.load(SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(Error::Engine("the fallback failed too".into()))
+        });
+        Ok(Box::new(std::iter::once(Ok(piece)).chain(cut)))
+    }
+
+    fn cancel(&self) {}
+
+    fn streams(&self) -> bool {
+        true
+    }
 }

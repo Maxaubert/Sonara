@@ -18,6 +18,11 @@ pub const MAX_LINE: usize = 1 << 20;
 /// gets `E_AUTH` and is closed.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the rest of a refused line is read and thrown away before the
+/// connection closes: closing with unread input resets it, and the client
+/// loses the reply.
+const DRAIN_MAX: Duration = Duration::from_secs(2);
+
 pub async fn serve(listener: TcpListener, server: Arc<Server>) {
     serve_with(listener, server, HELLO_TIMEOUT).await
 }
@@ -43,7 +48,8 @@ enum Line {
 }
 
 /// Reads lines on its own task, so a partly read line is never lost when an
-/// event is written meanwhile.
+/// event is written meanwhile. After a `Line::Bad` the rest is thrown away
+/// until the client closes (`DRAIN_MAX` bounds it).
 async fn read_lines(stream: tokio::net::tcp::OwnedReadHalf, tx: mpsc::Sender<Line>) {
     let mut reader = BufReader::new(stream);
     loop {
@@ -67,8 +73,12 @@ async fn read_lines(stream: tokio::net::tcp::OwnedReadHalf, tx: mpsc::Sender<Lin
                 Err(_) => Line::Bad(Failure::new(Code::BadRequest, "not UTF-8")),
             }
         };
-        let stop = matches!(line, Line::Bad(_));
-        if tx.send(line).await.is_err() || stop {
+        let bad = matches!(line, Line::Bad(_));
+        if tx.send(line).await.is_err() {
+            return;
+        }
+        if bad {
+            let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
             return;
         }
     }
@@ -89,7 +99,8 @@ async fn connection(
     let _ = stream.set_nodelay(true);
     let (rd, mut wr) = stream.into_split();
     let (tx, mut lines) = mpsc::channel(16);
-    let reader_task = tokio::spawn(read_lines(rd, tx));
+    let mut reader_task = tokio::spawn(read_lines(rd, tx));
+    let mut refused = false;
     let mut session = Session::tcp();
     let mut events: Option<mpsc::Receiver<crate::events::WireEvent>> = None;
     let mut client = None;
@@ -108,8 +119,13 @@ async fn connection(
             line = lines.recv() => {
                 let text = match line {
                     None => break Ok(()),
-                    Some(Line::Bad(f)) => {
+                    Some(Line::Bad(mut f)) => {
+                        // Before hello, garbage is an authentication failure.
+                        if !session.authed {
+                            f.code = Code::Auth;
+                        }
                         let _ = send(&mut wr, &wire::error_reply(None, &f).to_string()).await;
+                        refused = true;
                         break Ok(());
                     }
                     Some(Line::Text(t)) => t,
@@ -117,7 +133,11 @@ async fn connection(
                 if text.trim().is_empty() {
                     continue;
                 }
-                server.lifetime().touch();
+                // Only a client with the token keeps the runtime from its idle
+                // exit, as over HTTP; a good hello counts through `client`.
+                if session.authed {
+                    server.lifetime().touch();
+                }
                 let request: Value = match serde_json::from_str(&text) {
                     Ok(v) => v,
                     Err(e) if session.authed => {
@@ -184,7 +204,9 @@ async fn connection(
             }
         }
     };
-    reader_task.abort();
+    if !refused {
+        reader_task.abort();
+    }
     let _ = wr.shutdown().await;
     if let Some(hold) = system_hold {
         // The last client that needed `system` left: other apps are
@@ -192,6 +214,10 @@ async fn connection(
         let _ = tokio::task::spawn_blocking(move || drop(hold)).await;
     }
     drop(client);
+    if refused {
+        let _ = tokio::time::timeout(DRAIN_MAX, &mut reader_task).await;
+        reader_task.abort();
+    }
     result
 }
 
@@ -205,12 +231,15 @@ mod tests {
     use std::time::Duration;
 
     fn server() -> Arc<Server> {
+        server_with(Lifetime::new(Duration::from_secs(30), false))
+    }
+
+    fn server_with(life: Arc<Lifetime>) -> Arc<Server> {
         let registry = Registry::default();
         registry.register(Arc::new(FakeEngine::new())).unwrap();
         let (out, rx) = TestOutput::new();
         let reader =
             ReaderHandle::new(Config::new(registry).with_output(Box::new(out), rx)).unwrap();
-        let life = Lifetime::new(Duration::from_secs(30), false);
         Arc::new(Server::new(reader, "secret".into(), life))
     }
 
@@ -234,5 +263,85 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(n, 0, "the connection closes after E_AUTH");
+    }
+
+    /// A connection to a fresh server, after `hello` when `authed`.
+    async fn connect(server: Arc<Server>, authed: bool) -> BufReader<TcpStream> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, server));
+        let mut c = BufReader::new(TcpStream::connect(addr).await.unwrap());
+        if authed {
+            let r = request(&mut c, b"{\"type\":\"hello\",\"token\":\"secret\"}\n").await;
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        c
+    }
+
+    async fn read(c: &mut BufReader<TcpStream>) -> String {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), c.read_line(&mut line))
+            .await
+            .expect("no reply")
+            .unwrap();
+        line
+    }
+
+    async fn request(c: &mut BufReader<TcpStream>, line: &[u8]) -> Value {
+        c.get_mut().write_all(line).await.unwrap();
+        serde_json::from_str(&read(c).await).unwrap()
+    }
+
+    /// `get volume` as a line of `len` bytes, newline included.
+    fn padded(len: usize) -> Vec<u8> {
+        let mut line = b"{\"type\":\"get\",\"key\":\"volume\"}".to_vec();
+        line.resize(len - 1, b' ');
+        line.push(b'\n');
+        line
+    }
+
+    #[tokio::test]
+    async fn a_line_too_long_or_not_utf8_is_e_auth_before_hello_and_e_bad_request_after() {
+        for (authed, code) in [(false, "E_AUTH"), (true, "E_BAD_REQUEST")] {
+            for bad in [padded(MAX_LINE + 1), b"\xFF\xFE\n".to_vec()] {
+                let mut c = connect(server(), authed).await;
+                let r = request(&mut c, &bad).await;
+                assert_eq!(r["error"]["code"], code, "authed {authed}: {r}");
+                assert_eq!(read(&mut c).await, "", "the connection closes");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_far_over_the_limit_still_gets_its_reply() {
+        // Closing with unread input resets the connection, which lost the
+        // reply (and broke the client's send).
+        for (authed, code) in [(false, "E_AUTH"), (true, "E_BAD_REQUEST")] {
+            let mut c = connect(server(), authed).await;
+            c.get_mut().write_all(&padded(4 * MAX_LINE)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let r: Value = serde_json::from_str(&read(&mut c).await).unwrap();
+            assert_eq!(r["error"]["code"], code, "authed {authed}: {r}");
+            assert_eq!(read(&mut c).await, "", "the connection closes");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_of_the_longest_length_is_accepted() {
+        let mut c = connect(server(), true).await;
+        let r = request(&mut c, &padded(MAX_LINE)).await;
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_line_without_the_token_does_not_reset_the_idle_timer() {
+        let server = server_with(Lifetime::new(Duration::from_millis(100), false));
+        let life = server.lifetime().clone();
+        let mut c = connect(server, false).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(life.idle_expired());
+        let r = request(&mut c, b"{\"type\":\"hello\",\"token\":\"stale\"}\n").await;
+        assert_eq!(r["error"]["code"], "E_AUTH", "{r}");
+        assert!(life.idle_expired(), "the idle timer was reset");
     }
 }

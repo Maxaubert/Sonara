@@ -20,16 +20,53 @@ use std::sync::LazyLock;
 
 const FENCE: &str = "```";
 
+/// A letter or digit in any script: a chunk without one is not speakable.
+/// Not the emoji Unicode counts as letters (the information sign, circled M
+/// and the squared A, B, O and P).
+pub(crate) fn is_spoken_char(c: char) -> bool {
+    c.is_alphanumeric() && !matches!(c, 'ℹ' | 'Ⓜ' | '\u{1F130}'..='\u{1F189}')
+}
+
 // A complete sentence ends at . ! or ? (plus any closing quotes/brackets/
 // markdown markers) followed by WHITESPACE. Requiring the whitespace keeps
 // intra-token dots intact ("3.14", "daemon.py:123", "v2.1.3") and stops a
 // delta boundary that happens to land right after a period from emitting a
 // premature half-sentence; the trailing fragment is delivered by the final
 // flush instead (#56). `[\s\x1C-\x1F]` is Python's `\s` (see text.rs).
-static SENTENCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?s)(.+?[.!?]["'’”)\]*_`]*)[\s\x1C-\x1F]+"#).unwrap());
-// a chunk is speakable only if it contains at least one word character
-static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9]").unwrap());
+// The full-width marks of Chinese and Japanese end a sentence without a
+// space; then only a closing mark that cannot open one goes with them.
+static SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?s)(.+?(?:[.!?]["'’”)\]*_`]*[\s\x1C-\x1F]+|[。！？]+(?:["'’”)\]*_`」』）】]*(?:[\s\x1C-\x1F]+|\z)|[’”)\]」』）】]*)))"#,
+    )
+    .unwrap()
+});
+/// A full-width sentence end (U+3002, U+FF01, U+FF1F).
+const WIDE_END: [char; 3] = ['。', '！', '？'];
+/// Marks that close a sentence after its full-width end, with no space.
+const WIDE_CLOSE: [char; 8] = ['’', '”', ')', ']', '」', '』', '）', '】'];
+
+/// What may still belong to a sentence after its full-width end.
+fn is_wide_tail(c: char) -> bool {
+    WIDE_END.contains(&c) || WIDE_CLOSE.contains(&c) || matches!(c, '"' | '\'' | '*' | '_' | '`')
+}
+
+/// `cur` ends a sentence at a full-width mark, with `rest` after it: the
+/// same cut as `SENTENCE`, for text in its spoken form.
+pub(crate) fn is_wide_end(cur: &str, rest: &[char]) -> bool {
+    if !cur[cur.trim_end_matches(is_wide_tail).len()..].contains(WIDE_END) {
+        return false;
+    }
+    match rest.first() {
+        Some(c) if WIDE_END.contains(c) || WIDE_CLOSE.contains(c) => false,
+        // A quote closes the sentence before a space, else it opens the next.
+        Some(c) if is_wide_tail(*c) => rest
+            .iter()
+            .find(|c| !is_wide_tail(**c))
+            .is_some_and(|c| !c.is_whitespace()),
+        _ => true,
+    }
+}
 // A list item's first line, after `stabilize_ordinals` ("3. " is "3: "):
 // a bullet or an ordinal, then a space (#324).
 static LIST_ITEM: LazyLock<Regex> =
@@ -39,6 +76,9 @@ static LIST_ITEM: LazyLock<Regex> =
 // blank line straddles two streamed deltas. feed() yields ParagraphBreak between
 // paragraphs so the daemon can group history by paragraph (the nav 'item' unit).
 static PARA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[ \t]*\n").unwrap());
+// What may stand before a fence on its line: indent, and one list marker.
+static FENCE_LEAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ \t]*((?:[-*+]|\d{1,3}[.)])[ \t]+)?$").unwrap());
 
 /// One unit of `ProseAssembler::feed` output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +212,8 @@ pub struct ProseAssembler {
     in_fence: bool,
     /// backticks in the opening run: only a run at least this long closes
     fence_ticks: usize,
+    /// the list marker before the opening run, taken out of the prose
+    fence_marker: String,
     fence_lang: String,
     fence_lines: Vec<String>,
     /// have we consumed the opening info-string line?
@@ -264,12 +306,16 @@ impl ProseAssembler {
     /// a complete line. Leftover ambiguous tail stays in `pending` unless force.
     fn consume(&mut self, force: bool) -> Vec<Chunk> {
         let mut out = Vec::new();
-        loop {
+        'scan: loop {
             if self.in_fence {
-                if let Some(nl) = self.pending.find('\n') {
-                    let line = self.pending[..nl].to_string();
-                    self.pending = self.pending[nl + 1..].to_string();
-                    let stripped = py_strip(&line);
+                // Lines are slices of `pending`; what is left of it is copied
+                // once, when the scan of the fence stops.
+                let pending = std::mem::take(&mut self.pending);
+                let mut at = 0;
+                while let Some(nl) = pending[at..].find('\n') {
+                    let line = &pending[at..at + nl];
+                    at += nl + 1;
+                    let stripped = py_strip(line);
                     // A closing fence STARTS its line with >= 3 backticks and is
                     // followed by nothing (or whitespace + trailing prose, which
                     // resumes as prose). Matching ``` ANYWHERE closed early on
@@ -278,29 +324,32 @@ impl ProseAssembler {
                     // by a word ("```python") are content, not a close.
                     if let Some(close_rest) = self.closing_fence_rest(stripped) {
                         out.extend(self.close_fence());
-                        if !close_rest.is_empty() {
-                            self.pending = format!("{close_rest}\n{}", self.pending);
-                        }
-                        continue;
+                        self.pending = if close_rest.is_empty() {
+                            pending[at..].to_string()
+                        } else {
+                            format!("{close_rest}\n{}", &pending[at..])
+                        };
+                        continue 'scan;
                     }
                     if !self.fence_opened_line && line.contains('`') {
                         // "```js``` here" is inline code, not a fence: an
                         // info string has no backtick (CommonMark)
-                        self.in_fence = false;
-                        let ticks = "`".repeat(self.fence_ticks);
-                        self.buf.push_str(&format!("{ticks}{line}\n"));
+                        self.reopen_as_prose();
+                        self.buf.push_str(line);
+                        self.buf.push('\n');
                         out.extend(self.split_sentences());
-                        continue;
+                        self.pending = pending[at..].to_string();
+                        continue 'scan;
                     }
                     if !self.fence_opened_line {
                         // first line after opening ``` is the info string
                         self.fence_lang = stripped.to_string();
                         self.fence_opened_line = true;
                     } else {
-                        self.fence_lines.push(line);
+                        self.fence_lines.push(line.to_string());
                     }
-                    continue;
                 }
+                self.pending = pending[at..].to_string();
                 // no complete line yet
                 if force {
                     // unterminated fence at EOF: the tail is either a
@@ -309,8 +358,7 @@ impl ProseAssembler {
                     let stripped = py_strip(&tail);
                     if !self.fence_opened_line && tail.contains('`') {
                         // inline code on the last line, not a fence
-                        self.in_fence = false;
-                        self.buf.push_str(&"`".repeat(self.fence_ticks));
+                        self.reopen_as_prose();
                         self.buf.push_str(&tail);
                         out.extend(self.split_sentences());
                         break;
@@ -345,6 +393,10 @@ impl ProseAssembler {
                 }
                 self.pending = self.pending[open_at + ticks..].to_string();
                 self.fence_ticks = ticks;
+                // A list marker before the fence is not read on its own.
+                let line_at = self.buf.rfind('\n').map_or(0, |nl| nl + 1);
+                let marker_at = self.buf.len() - self.buf[line_at..].trim_start().len();
+                self.fence_marker = self.buf.split_off(marker_at);
                 out.extend(self.split_sentences());
                 // An unterminated lead-in ("Here is the code:") must be
                 // spoken BEFORE the fence summary -- it used to sit as the
@@ -386,6 +438,14 @@ impl ProseAssembler {
         out
     }
 
+    /// The run taken for a fence was inline code: its marker and backticks
+    /// are prose after all.
+    fn reopen_as_prose(&mut self) {
+        self.in_fence = false;
+        self.buf.push_str(&std::mem::take(&mut self.fence_marker));
+        self.buf.push_str(&"`".repeat(self.fence_ticks));
+    }
+
     /// If `stripped` (a fence-interior line) is a closing fence, return the
     /// trailing prose after it ("" if none); else None. A close = the line
     /// STARTS with as many backticks as opened the fence (at least 3),
@@ -412,24 +472,23 @@ impl ProseAssembler {
 
     /// The first run of 3 or more backticks in `pending` that opens a fence,
     /// as (byte offset, run length). A fence opens only at the start of a
-    /// line, after nothing but indent (#7): "wrap it in ``` fences" mid-line
-    /// is prose, not a block that swallows the rest of the reply. Any indent
-    /// counts, since a fence under a list item is often indented 4 spaces.
+    /// line, after nothing but indent and one list marker ("- ```bash", #7):
+    /// "wrap it in ``` fences" mid-line is prose, not a block that swallows
+    /// the rest of the reply. Any indent counts, since a fence under a list
+    /// item is often indented 4 spaces.
     fn fence_opening(&self) -> Option<(usize, usize)> {
         let mut from = 0;
         while let Some(rel) = self.pending[from..].find(FENCE) {
             let at = from + rel;
             let ticks = self.pending[at..].len() - self.pending[at..].trim_start_matches('`').len();
             let before = &self.pending[..at];
-            let indent = match before.rfind('\n') {
-                Some(nl) => &before[nl + 1..],
-                None => before,
-            };
-            let line_start = indent.chars().all(|c| c == ' ' || c == '\t')
-                && (before.contains('\n') || {
+            let line_start = match before.rfind('\n') {
+                Some(nl) => FENCE_LEAD.is_match(&before[nl + 1..]),
+                None => {
                     let tail = &self.buf[self.buf.rfind('\n').map_or(0, |nl| nl + 1)..];
-                    tail.chars().all(|c| c == ' ' || c == '\t')
-                });
+                    FENCE_LEAD.is_match(&format!("{tail}{before}"))
+                }
+            };
             if line_start {
                 return Some((at, ticks));
             }
@@ -458,6 +517,15 @@ impl ProseAssembler {
 
     fn fence_chunks(&mut self) -> Vec<Chunk> {
         self.fence_ticks = 0;
+        self.fence_marker.clear();
+        if self.fence_lines.iter().all(|l| l.trim().is_empty()) {
+            // Nothing in it to announce ("Code block, 0 lines.").
+            self.fence_lines.clear();
+            self.fence_lang.clear();
+            self.in_fence = false;
+            self.fence_opened_line = false;
+            return Vec::new();
+        }
         let n = self.fence_lines.len();
         let lang = std::mem::take(&mut self.fence_lang);
         if prose_fence(&lang, &self.fence_lines) {
@@ -495,7 +563,7 @@ impl ProseAssembler {
     /// unpaired marker is simply stripped by normalize_for_speech.
     fn emit_chunk(raw: &str, out: &mut Vec<Chunk>) {
         let cleaned = normalize_for_speech(raw);
-        if WORD.is_match(&cleaned) {
+        if cleaned.chars().any(is_spoken_char) {
             out.push(Chunk::Text(cleaned));
         }
     }
@@ -587,8 +655,16 @@ impl ProseAssembler {
         let mut out = Vec::new();
         let mut last_end = 0;
         for caps in SENTENCE.captures_iter(text) {
-            Self::emit_chunk(&caps[1], &mut out);
-            last_end = caps.get(0).map_or(last_end, |m| m.end());
+            let end = caps.get(0).map_or(last_end, |m| m.end());
+            // A closing mark after a full-width end may still arrive.
+            if keep_remainder
+                && caps[1].ends_with(|c| !is_py_space(c))
+                && text[end..].trim_start_matches(is_wide_tail).is_empty()
+            {
+                break;
+            }
+            Self::emit_chunk(caps[1].trim_end_matches(is_py_space), &mut out);
+            last_end = end;
         }
         let mut remainder = &text[last_end..];
         if !keep_remainder {
@@ -749,6 +825,122 @@ mod tests {
         {
             let _ = a.feed(d, i as u32, i == 3);
         }
+    }
+
+    fn read(text: &str) -> Vec<Option<String>> {
+        texts(ProseAssembler::new().feed(text, 0, true))
+    }
+
+    /// `text` fed one character at a time.
+    fn read_streamed(text: &str) -> Vec<Option<String>> {
+        let mut a = ProseAssembler::new();
+        let mut out = Vec::new();
+        for (i, c) in text.chars().enumerate() {
+            out.extend(a.feed(&c.to_string(), i as u32, false));
+        }
+        out.extend(a.feed("", text.chars().count() as u32, true));
+        texts(out)
+    }
+
+    fn some(v: &[&str]) -> Vec<Option<String>> {
+        v.iter()
+            .map(|s| (!s.is_empty()).then(|| s.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn text_without_a_latin_letter_is_read() {
+        for (text, want) in [
+            (
+                "Привет, мир. Всё готово.",
+                &["Привет, мир.", "Всё готово."][..],
+            ),
+            ("Γεια σου.", &["Γεια σου."][..]),
+            ("你好", &["你好"][..]),
+            ("🚀 🎉", &[][..]),
+            // Emoji and signs that Unicode counts as letters.
+            ("ℹ️", &[][..]),
+            ("🅰️ Ⓜ️ 🅿️", &[][..]),
+            ("...", &[][..]),
+        ] {
+            assert_eq!(read(text), some(want), "{text}");
+            assert_eq!(read_streamed(text), some(want), "streamed: {text}");
+        }
+    }
+
+    #[test]
+    fn full_width_marks_end_a_sentence_without_a_space() {
+        for (text, want) in [
+            (
+                "準備ができました。次に進みますか？はい！終わり",
+                &["準備ができました。", "次に進みますか？", "はい！", "終わり"][..],
+            ),
+            (
+                "「はい。」彼は笑った。",
+                &["「はい。」", "彼は笑った。"][..],
+            ),
+            ("本当？！そうです。", &["本当？！", "そうです。"][..]),
+            ("完了。\n次へ。", &["完了。", "次へ。"][..]),
+            (
+                "彼は\"はい。\" と言った。",
+                &["彼は\"はい。\"", "と言った。"][..],
+            ),
+            // The closing quote at the end of the text stays too.
+            ("彼は\"はい。\"", &["彼は\"はい。\""][..]),
+            ("\"はい。\"\n\n次へ。", &["\"はい。\"", "", "次へ。"][..]),
+            // No second full stop after a full-width one.
+            ("1. 完了。\n   続き。", &["1: 完了。 続き。"][..]),
+            (
+                "| 名前 | 状態 |\n|---|---|\n| 甲 | 完了。 |",
+                &["名前: 甲. 状態: 完了。"][..],
+            ),
+        ] {
+            assert_eq!(read(text), some(want), "{text}");
+            assert_eq!(read_streamed(text), some(want), "streamed: {text}");
+        }
+    }
+
+    #[test]
+    fn a_fence_on_a_list_marker_line_is_a_code_block() {
+        let text = "- ```bash\n  npm i\n  ```\n- Restart app\n- Check logs";
+        let want = some(&["Bash code block, 1 line.", "", "Restart app", "Check logs"]);
+        assert_eq!(read(text), want);
+        assert_eq!(read_streamed(text), want);
+
+        for marker in ["*", "+", "1.", "12)"] {
+            let text = format!("Steps:\n  {marker}  ```sh\nls\n```\nDone.");
+            let want = some(&["Steps:", "shell code block, 1 line.", "", "Done."]);
+            assert_eq!(read(&text), want, "{marker}");
+            assert_eq!(read_streamed(&text), want, "streamed: {marker}");
+        }
+    }
+
+    #[test]
+    fn inline_code_after_a_list_marker_keeps_its_ordinal() {
+        let text = "1. ```js``` is the info string";
+        assert_eq!(read(text), read_streamed(text));
+        assert!(read(text)[0].as_deref().unwrap().starts_with("1: "));
+        // More than a marker before the run is still prose (#7).
+        let text = "- wrap it in ``` fences\n- Next";
+        assert_eq!(read(text), some(&["wrap it in fences", "Next"]));
+    }
+
+    #[test]
+    fn a_fence_without_content_is_not_announced() {
+        for text in ["Done.\n```", "Done.\n```python", "Done.\n```\n\n```"] {
+            assert_eq!(read(text), some(&["Done.", ""]), "{text}");
+            assert_eq!(read_streamed(text), some(&["Done.", ""]), "{text}");
+        }
+        assert_eq!(read("One.\n```\n```\nTwo."), some(&["One.", "", "Two."]));
+    }
+
+    #[test]
+    fn a_table_with_only_empty_rows_reads_its_header() {
+        assert_eq!(
+            read("| Name | Date |\n|---|---|\n| | |"),
+            read("| Name | Date |")
+        );
+        assert_eq!(read("| Name | Date |").len(), 1);
     }
 
     #[test]

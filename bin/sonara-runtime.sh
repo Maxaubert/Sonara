@@ -26,19 +26,19 @@ sonara_ver_lt() {
 # sonara_pick_runtime ROOT WANTED FILE: sets sonara_rt to the newest
 # version folder in ROOT that holds FILE and is not older than WANTED
 # (WANTED itself when it is installed and nothing newer is); empty when
-# there is none.
+# there is none. With FILE2 the folder must hold that file too.
 sonara_pick_runtime() {
-    local root="$1" wanted="$2" file="$3" d n
+    local root="$1" wanted="$2" file="$3" file2="${4:-$3}" d n
     sonara_rt=""
     if ! [[ "$wanted" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        [ -f "$root/$wanted/$file" ] && sonara_rt="$wanted"
+        [ -f "$root/$wanted/$file" ] && [ -f "$root/$wanted/$file2" ] && sonara_rt="$wanted"
         return 0
     fi
     for d in "$root"/*/; do
         n="${d%/}"
         n="${n##*/}"
         [[ "$n" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-        [ -f "$root/$n/$file" ] || continue
+        [ -f "$root/$n/$file" ] && [ -f "$root/$n/$file2" ] || continue
         sonara_ver_lt "$n" "$wanted" && continue
         if [ -z "$sonara_rt" ] || sonara_ver_lt "$sonara_rt" "$n"; then
             sonara_rt="$n"

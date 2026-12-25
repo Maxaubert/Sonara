@@ -1,0 +1,16 @@
+{
+  "event": "StopFailure",
+  "payload": {
+    "session_id": "sess-1",
+    "transcript_path": "C:\\t\\s.jsonl",
+    "error": "rate_limit",
+    "last_assistant_message": "API Error: Rate limit reached"
+  },
+  "env": {},
+  "messages": [
+    {
+      "type": "turn_end",
+      "channel": "sess-1"
+    }
+  ]
+}

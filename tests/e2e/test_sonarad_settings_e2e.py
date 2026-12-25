@@ -416,6 +416,30 @@ def test_reading_mode_switches_and_shows_the_queue_size_only_for_queue(live, bro
     page.close()
 
 
+@pytest.mark.parametrize("reload", [True, False])
+def test_result_only_off_brings_the_reading_mode_back(live, browser, reload):
+    lv = live()
+    page = open_page(browser, lv.url)
+    page.click("[data-page=summary]")
+    queue = page.locator("#readmode-seg [data-value=queue]")
+    queue.click()
+    assert eventually(lambda: lv.saved().get("read_mode") == "queue")
+    pw.expect(queue).to_have_attribute("aria-checked", "true")
+    page.click("#resultonly-switch")
+    assert eventually(lambda: lv.saved().get("read_mode") == "final")
+    pw.expect(page.locator("#resultonly-switch")).to_have_attribute("aria-checked", "true")
+    if reload:
+        page.reload()
+        pw.expect(page.locator("#rt-version")).not_to_have_text("\u2013")
+        page.click("[data-page=summary]")
+        pw.expect(page.locator("#resultonly-switch")).to_have_attribute("aria-checked", "true")
+    pw.expect(queue).to_have_attribute("aria-checked", "true")
+    page.click("#resultonly-switch")
+    assert eventually(lambda: lv.saved().get("read_mode") != "final")
+    assert lv.saved().get("read_mode") == "queue"
+    page.close()
+
+
 def test_flush_scope_switches_shows_its_hint_and_survives_a_reload(live, browser):
     # #228: "Flush skips: This session | Everything queued" on the Hotkeys page.
     lv = live()
@@ -629,6 +653,148 @@ def test_escape_ends_a_capture_and_changes_nothing(live, browser):
     page.close()
 
 
+def pause_binding(lv):
+    b = next(x for x in lv.get("hotkeys")["bindings"] if x["action"] == "pause")
+    return b["key"], sorted(b.get("mods") or [])
+
+
+def arm_pause(page):
+    page.click("[data-page=hotkeys]")
+    page.locator("[data-action=pause] .kbd").click()
+    page.wait_for_selector("[data-action=pause].listen")
+
+
+def send_key(page, **init):
+    page.locator("[data-action=pause] .kbd").dispatch_event(
+        "keydown", {"bubbles": True, "cancelable": True, "ctrlKey": True, "altKey": True, **init})
+
+
+@pytest.mark.parametrize("init, want", [
+    # QWERTZ: the key labelled Z sits where US has Y.
+    ({"key": "z", "code": "KeyY", "keyCode": 90}, "z"),
+    # AltGr or Option changes the character, never the letter's key code.
+    ({"key": "\u00e5", "code": "KeyA", "keyCode": 65}, "a"),
+    # No key code (an input method): the position is all there is.
+    ({"key": "Process", "code": "KeyS", "keyCode": 229}, "s"),
+    # A digit is its key, whatever AltGr types there.
+    ({"key": "{", "code": "Digit7", "keyCode": 55}, "7"),
+])
+def test_a_captured_hotkey_is_the_key_the_layout_names(live, browser, init, want):
+    lv = live()
+    page = open_page(browser, lv.url)
+    arm_pause(page)
+    send_key(page, **init)
+    assert eventually(lambda: pause_binding(lv) == (want, ["alt", "ctrl"])), pause_binding(lv)
+    page.close()
+
+
+@pytest.mark.parametrize("press, want", [
+    ("Period", "period"), ("BracketLeft", "leftbracket"), ("BracketRight", "rightbracket")])
+def test_shift_chords_on_the_period_and_the_brackets_can_be_captured(live, browser, press, want):
+    lv = live()
+    page = open_page(browser, lv.url)
+    arm_pause(page)
+    page.keyboard.press("Control+Alt+Shift+" + press)
+    assert eventually(lambda: pause_binding(lv) == (want, ["alt", "ctrl", "shift"])), pause_binding(lv)
+    page.close()
+
+
+FIREFOX = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+
+
+def refused_key(page, name):
+    pw.expect(page.locator("#toast")).to_contain_text(f'Key "{name}" is not supported')
+    assert page.locator(".listen").count() == 0
+
+
+@pytest.mark.parametrize("init", [
+    # Norwegian: these keys are VK 0xDD and 0xBA. Firefox reports the US code
+    # of the position for a key that types no ASCII character.
+    {"key": "\u00e5", "code": "BracketLeft", "keyCode": 219},
+    {"key": "Dead", "code": "BracketRight", "keyCode": 221},
+])
+@pytest.mark.skipif(MAC, reason="on macOS the brackets go by position")
+def test_a_key_code_firefox_guessed_is_refused_not_bound_to_another_key(live, browser, init):
+    lv = live()
+    page = browser.new_page(user_agent=FIREFOX)
+    page.goto(lv.url)
+    pw.expect(page.locator("#rt-version")).not_to_have_text("\u2013")
+    before = pause_binding(lv)
+    arm_pause(page)
+    send_key(page, **init)
+    refused_key(page, init["key"])
+    assert pause_binding(lv) == before
+    # What Firefox does report by character still works.
+    arm_pause(page)
+    send_key(page, key="{", code="BracketLeft", keyCode=219, shiftKey=True)
+    assert eventually(lambda: pause_binding(lv) == ("leftbracket", ["alt", "ctrl", "shift"])), pause_binding(lv)
+    page.close()
+
+
+@pytest.mark.parametrize("init", [
+    {"key": ".", "code": "NumpadDecimal", "keyCode": 110},
+    {"key": "7", "code": "Numpad7", "keyCode": 103},
+])
+def test_a_number_pad_character_is_refused_not_bound_to_the_main_key(live, browser, init):
+    lv = live()
+    page = open_page(browser, lv.url)
+    before = pause_binding(lv)
+    arm_pause(page)
+    send_key(page, **init)
+    refused_key(page, init["key"])
+    assert pause_binding(lv) == before
+    page.close()
+
+
+@pytest.mark.parametrize("init, want", [
+    ({"key": "\u00e5", "code": "KeyA", "keyCode": 65}, "a"),
+    ({"key": "\u00fc", "code": "BracketLeft", "keyCode": 186}, "leftbracket"),
+    # Dvorak: the period sits where US has E, and the runtime registers the
+    # US period position, so this key cannot be bound.
+    ({"key": ".", "code": "KeyE", "keyCode": 190}, None),
+])
+def test_the_macos_page_takes_letters_by_layout_and_punctuation_by_position(live, browser, init, want):
+    lv = live()
+    page = browser.new_page()
+
+    def as_macos(route):
+        r = route.fetch()
+        body, n = re.subn(r'"os":\s*"\w+"', '"os":"macos"', r.text())
+        assert n == 1
+        route.fulfill(response=r, body=body)
+    page.route(lambda u: "token=" in u, as_macos)
+    page.goto(lv.url)
+    pw.expect(page.locator("#rt-version")).not_to_have_text("\u2013")
+    page.unroute_all()   # else every request waits for this thread, which sleeps below
+    before = pause_binding(lv)
+    arm_pause(page)
+    send_key(page, **init)
+    if want is None:
+        refused_key(page, init["key"])
+        assert pause_binding(lv) == before
+    else:
+        assert eventually(lambda: pause_binding(lv) == (want, ["alt", "ctrl"])), pause_binding(lv)
+    page.close()
+
+
+@pytest.mark.parametrize("press", ["Tab", "Shift+Tab"])
+def test_tab_leaves_a_pending_capture_and_moves_on(live, browser, press):
+    lv = live()
+    page = open_page(browser, lv.url)
+    posts = hotkey_posts(page)
+    arm_pause(page)
+    kbd = page.locator("[data-action=pause] .kbd")
+    pw.expect(kbd).to_be_focused()
+    page.keyboard.press(press)
+    assert page.locator(".listen").count() == 0
+    pw.expect(kbd).not_to_be_focused()
+    assert page.evaluate("document.activeElement !== document.body")
+    page.wait_for_timeout(200)
+    pw.expect(page.locator("#toast")).not_to_have_class(re.compile("error"))
+    assert posts == []
+    page.close()
+
+
 def test_a_slider_label_holds_while_the_slider_is_dragged(live, browser):
     # #86: the 3 s poll must not rewrite the label of a slider that has focus.
     lv = live()
@@ -705,6 +871,10 @@ def test_offline_banner_when_the_runtime_exits(live, browser):
     page = open_page(browser, lv.url)
     lv.rt.close()
     page.wait_for_selector("#offline-banner", state="visible", timeout=8000)
+    # A restarted runtime has another port and token: this tab cannot come
+    # back, so the banner says how to open the page again.
+    pw.expect(page.locator("#offline-banner")).to_contain_text("/sonara:settings")
+    pw.expect(page.locator("#offline-banner")).not_to_contain_text("reconnects")
     page.close()
 
 

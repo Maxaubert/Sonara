@@ -53,6 +53,26 @@ Install the same way, with the same two commands. What differs:
 | Other apps' audio | Pause reaches Music and Spotify, and the app shown in Now Playing (Control Center): a YouTube video in Chrome or Safari, Podcasts, VLC and others. Only that one app, only while it plays, and only that title is resumed (after a failed resume or a crash Sonara resumes whatever that app has paused). Now Playing needs no permission. **Duck is not available on macOS**: macOS has no per-app volume, so a saved Duck pauses instead ([settings.md](settings.md)) |
 | First steps | The table below holds, with Ctrl+Option in place of Ctrl+Alt and the macOS voices in place of a Windows voice |
 
+## Antigravity CLI
+
+Sonara also has a plugin for the Antigravity CLI (`agy`). It uses the same runtime, settings and
+hotkeys. Get the repository and install its folder:
+
+```
+git clone --depth 1 https://github.com/Maxaubert/Sonara
+agy plugin install ./Sonara
+```
+
+Then restart `agy`. The first hook installs the runtime as described above, or uses the one already there.
+
+| | Antigravity CLI |
+|---|---|
+| What is read | The reply once the agent is done, and the agent's questions with their options. Permission prompts are not read: Antigravity's own prompts stay as they are |
+| Commands | Ask the agent for them: the plugin adds the skills `sonara-cmd-start`, `sonara-cmd-doctor`, `sonara-cmd-settings` and `sonara-cmd-uninstall` in place of the `/sonara:` commands |
+| Update | `git -C Sonara pull`, then `agy plugin install ./Sonara` again |
+| Remove | Uninstall Sonara as below, then `agy plugin uninstall sonara` |
+| Privacy | Antigravity does not send the reply to plugins, so the hook reads it from the end of the session's transcript ([PRIVACY.md](../../PRIVACY.md#what-sonara-processes)) |
+
 ## Your first 5 minutes
 
 | When | Do this | You should |

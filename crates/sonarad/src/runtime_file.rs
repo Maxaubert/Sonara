@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeInfo {
@@ -68,13 +68,26 @@ pub fn write(
             .and_then(|_| f.sync_all())
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        rename_over(&tmp, path)
             .map_err(|e| format!("cannot move {} into place: {e}", tmp.display()))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// On Windows a client that has the old file open can deny the rename for
+/// a moment, so it is retried briefly (like `sonara_system::state_file`).
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 20;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(_) if tries > 1 => tries -= 1,
+            done => return done,
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn temp_path(path: &Path, pid: u32) -> PathBuf {
@@ -134,7 +147,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn info(pid: u32) -> RuntimeInfo {
         RuntimeInfo {
@@ -193,6 +205,29 @@ mod tests {
         assert!(path.exists(), "another pid's file stays");
         remove_if_ours(&path, 42);
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_waits_for_a_client_that_has_the_old_file_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("held");
+        let path = dir.join("runtime.json");
+        std::fs::write(&path, "stale").unwrap();
+        // Read and write sharing only, as Python's open(): no rename over it.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+        });
+        write(&path, &info(8), |_| Ok(())).unwrap();
+        reader.join().unwrap();
+        assert_eq!(read_pid(&path), Some(8));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

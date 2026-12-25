@@ -11,14 +11,15 @@
 //
 // Earcon sounds are not copied: they are built into sonarad.exe.
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const pkgDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repo = join(pkgDir, "..", "..");
 const args = process.argv.slice(2);
 const exeArg = args.indexOf("--exe");
-const exe = exeArg >= 0 ? args[exeArg + 1] : join(repo, "target", "release", "sonarad.exe");
+const target = resolve(repo, process.env.CARGO_TARGET_DIR || "target");
+const exe = exeArg >= 0 ? args[exeArg + 1] : join(target, "release", "sonarad.exe");
 
 function fail(message) {
   console.error(`build: ${message}`);

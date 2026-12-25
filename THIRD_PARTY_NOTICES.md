@@ -68,7 +68,7 @@ The npm packages `@sonara/client` and `@sonara/runtime-win32-x64` and the Python
 | ort | 2.0.0-rc.13 | MIT OR Apache-2.0 | MIT | pyke.io, Nicolas Bigaouette | https://github.com/pykeio/ort |
 | ort-sys | 2.0.0-rc.13 | MIT OR Apache-2.0 | MIT | pyke.io | https://github.com/pykeio/ort |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | MIT | The rust-url developers | https://github.com/servo/rust-url/ |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | MIT | the pin-project-lite authors | https://github.com/taiki-e/pin-project-lite |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | MIT | the pin-project-lite authors | https://github.com/taiki-e/pin-project-lite |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | MIT | David Tolnay, Alex Crichton | https://github.com/dtolnay/proc-macro2 |
 | quote | 1.0.47 | MIT OR Apache-2.0 | MIT | David Tolnay | https://github.com/dtolnay/quote |
 | rawpointer | 0.2.1 | MIT/Apache-2.0 | MIT | bluss | https://github.com/bluss/rawpointer/ |
@@ -77,16 +77,16 @@ The npm packages `@sonara/client` and `@sonara/runtime-win32-x64` and the Python
 | regex-syntax | 0.8.11 | MIT OR Apache-2.0 | MIT | The Rust Project Developers, Andrew Gallant | https://github.com/rust-lang/regex |
 | ring | 0.17.14 | Apache-2.0 AND ISC | Apache-2.0 AND ISC | the ring authors | https://github.com/briansmith/ring |
 | rodio | 0.21.1 | MIT OR Apache-2.0 | MIT | the rodio authors | https://github.com/RustAudio/rodio |
-| rustls | 0.23.45 | Apache-2.0 OR ISC OR MIT | MIT | the rustls authors | https://github.com/rustls/rustls |
+| rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT | MIT | the rustls authors | https://github.com/rustls/rustls |
 | rustls-pki-types | 1.15.1 | MIT OR Apache-2.0 | MIT | the rustls-pki-types authors | https://github.com/rustls/pki-types |
 | rustls-platform-verifier | 0.7.1 | MIT OR Apache-2.0 | MIT | the rustls-platform-verifier authors | https://github.com/rustls/rustls-platform-verifier |
-| rustls-webpki | 0.103.15 | ISC | ISC | the rustls-webpki authors | https://github.com/rustls/webpki |
+| rustls-webpki | 0.103.17 | ISC | ISC | the rustls-webpki authors | https://github.com/rustls/webpki |
 | security-framework | 3.7.0 | MIT OR Apache-2.0 | MIT | Steven Fackler, Kornel | https://github.com/kornelski/rust-security-framework |
 | security-framework-sys | 2.17.0 | MIT OR Apache-2.0 | MIT | Steven Fackler, Kornel | https://github.com/kornelski/rust-security-framework |
-| serde | 1.0.229 | MIT OR Apache-2.0 | MIT | Erick Tryzelaar, David Tolnay | https://github.com/serde-rs/serde |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | MIT | Erick Tryzelaar, David Tolnay | https://github.com/serde-rs/serde |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 | MIT | Erick Tryzelaar, David Tolnay | https://github.com/serde-rs/serde |
-| serde_json | 1.0.151 | MIT OR Apache-2.0 | MIT | Erick Tryzelaar, David Tolnay | https://github.com/serde-rs/json |
+| serde | 1.0.230 | MIT OR Apache-2.0 | MIT | Erick Tryzelaar, David Tolnay | https://github.com/serde-rs/serde |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | MIT | Erick Tryzelaar, David Tolnay | https://github.com/serde-rs/serde |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | MIT | Erick Tryzelaar, David Tolnay | https://github.com/serde-rs/serde |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | MIT | the serde_json authors | https://github.com/serde-rs/json |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | MIT | RustCrypto Developers | https://github.com/RustCrypto/hashes |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 | MIT | Michal 'vorner' Vaner, Masaki Hara | https://github.com/vorner/signal-hook |
 | smallvec | 1.16.2 | MIT OR Apache-2.0 | MIT | The Servo Project Developers | https://github.com/servo/rust-smallvec |
@@ -96,15 +96,15 @@ The npm packages `@sonara/client` and `@sonara/runtime-win32-x64` and the Python
 | syn | 3.0.6 | MIT OR Apache-2.0 | MIT | David Tolnay | https://github.com/dtolnay/syn |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | MIT | David Tolnay | https://github.com/dtolnay/thiserror |
 | thiserror-impl | 2.0.21 | MIT OR Apache-2.0 | MIT | David Tolnay | https://github.com/dtolnay/thiserror |
-| tokio | 1.53.1 | MIT | MIT | Tokio Contributors | https://github.com/tokio-rs/tokio |
+| tokio | 1.54.2 | MIT | MIT | Tokio Contributors | https://github.com/tokio-rs/tokio |
 | tokio-macros | 2.7.2 | MIT | MIT | Tokio Contributors | https://github.com/tokio-rs/tokio |
 | tracing | 0.1.44 | MIT | MIT | Eliza Weisman, Tokio Contributors | https://github.com/tokio-rs/tracing |
 | tracing-core | 0.1.36 | MIT | MIT | Tokio Contributors | https://github.com/tokio-rs/tracing |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | MIT | the typenum authors | https://github.com/paholg/typenum |
 | unicode-ident | 1.0.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | MIT AND Unicode-3.0 | David Tolnay | https://github.com/dtolnay/unicode-ident |
 | untrusted | 0.9.0 | ISC | ISC | Brian Smith | https://github.com/briansmith/untrusted |
-| ureq | 3.4.2 | MIT OR Apache-2.0 | MIT | Martin Algesten, Jacob Hoffman-Andrews | https://github.com/algesten/ureq |
-| ureq-proto | 0.6.4 | MIT OR Apache-2.0 | MIT | Martin Algesten | https://github.com/algesten/ureq-proto |
+| ureq | 3.5.2 | MIT OR Apache-2.0 | MIT | Martin Algesten, Jacob Hoffman-Andrews | https://github.com/algesten/ureq |
+| ureq-proto | 0.7.2 | MIT OR Apache-2.0 | MIT | Martin Algesten | https://github.com/algesten/ureq-proto |
 | utf8-zero | 0.8.1 | MIT OR Apache-2.0 | MIT | Simon Sapin, Martin Algesten | https://github.com/algesten/utf8-zero |
 | windows | 0.54.0 | MIT OR Apache-2.0 | MIT | Microsoft | https://github.com/microsoft/windows-rs |
 | windows | 0.62.2 | MIT OR Apache-2.0 | MIT | the windows authors | https://github.com/microsoft/windows-rs |
@@ -161,7 +161,7 @@ Hand-maintained (`packaging/notices/models-and-data.md`). Each entry says whethe
 
 ### Sonara earcons
 
-- Sonara earcons: original procedural sounds, generated by packaging/sounds, MIT. The eight `crates/sonara-agent/sounds/<kind>.wav` files are synthesised from scratch (sines, FM, modal resonators, seeded noise) by `packaging/sounds/build_earcons.py`; no samples, recordings or third-party sounds are used.
+- Sonara earcons: original procedural sounds, generated by packaging/sounds, MIT. The `crates/sonara-agent/sounds/<kind>.wav` files are synthesised from scratch (sines, FM, modal resonators, seeded noise) by `packaging/sounds/build_earcons.py`; no samples, recordings or third-party sounds are used.
 - Ships: yes, compiled into `sonarad.exe`.
 
 ### Windows voices (OneCore)

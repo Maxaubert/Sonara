@@ -3,6 +3,8 @@
 //! error classification) live here so they are tested on any machine; the
 //! WinRT calls are in `winrt.rs`.
 use crate::{EngineId, Error};
+use std::collections::HashSet;
+use std::sync::{Mutex, MutexGuard};
 
 #[cfg(all(windows, feature = "onecore"))]
 mod winrt;
@@ -80,6 +82,60 @@ pub fn choose_voice<'a>(
         .filter(en_us)
         .find(onecore)
         .or_else(|| voices.iter().find(en_us)))
+}
+
+/// The voices whose data a synthesis found missing (D7), by id. Only these
+/// are reported as not installed; the others may speak.
+#[derive(Default)]
+pub struct MissingData(Mutex<HashSet<String>>);
+
+impl MissingData {
+    fn lock(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The error of a synthesis that failed with `voice`, or with the
+    /// system's default (`None`: any listed voice may be the one).
+    pub fn failed(
+        &self,
+        hresult: i32,
+        message: &str,
+        voice: Option<&VoiceInfo>,
+        listed: &[VoiceInfo],
+    ) -> Error {
+        let used = voice.map_or(listed, std::slice::from_ref);
+        let names: Vec<String> = used.iter().map(|v| v.name.clone()).collect();
+        let error = classify_failure(hresult, message, &names);
+        if matches!(error, Error::MissingVoiceData { .. }) {
+            self.lock().extend(used.iter().map(|v| v.id.clone()));
+        }
+        error
+    }
+
+    /// `voice` spoke, or the system's default did.
+    pub fn spoke(&self, voice: Option<&VoiceInfo>) {
+        let mut missing = self.lock();
+        match voice {
+            Some(v) => {
+                missing.remove(&v.id);
+            }
+            None => missing.clear(),
+        }
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.lock().contains(id)
+    }
+
+    /// The error that names every listed voice found missing.
+    pub fn error(&self, listed: &[VoiceInfo]) -> Error {
+        let names: Vec<String> = listed
+            .iter()
+            .filter(|v| self.contains(&v.id))
+            .map(|v| v.name.clone())
+            .collect();
+        classify_failure(FILE_NOT_FOUND, "", &names)
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +223,43 @@ mod tests {
             name: name.into(),
             language: language.into(),
         }
+    }
+
+    #[test]
+    fn one_voice_with_missing_data_does_not_mark_the_others() {
+        let voices = vec![
+            v("ID-ZIRA", "Microsoft Zira", "en-US"),
+            v("ID-DAVID", "Microsoft David", "en-US"),
+        ];
+        let missing = MissingData::default();
+        let e = missing.failed(FILE_NOT_FOUND, "", Some(&voices[0]), &voices);
+        assert_eq!(
+            e,
+            Error::MissingVoiceData {
+                voices: "Microsoft Zira is".into()
+            }
+        );
+        assert!(missing.contains("ID-ZIRA") && !missing.contains("ID-DAVID"));
+        // Another voice that speaks says nothing about this one.
+        missing.spoke(Some(&voices[1]));
+        assert!(missing.contains("ID-ZIRA"));
+        missing.failed(FILE_NOT_FOUND, "", Some(&voices[1]), &voices);
+        assert_eq!(
+            missing.error(&voices),
+            Error::MissingVoiceData {
+                voices: "Microsoft Zira, Microsoft David are".into()
+            }
+        );
+        missing.spoke(Some(&voices[0]));
+        assert!(!missing.contains("ID-ZIRA"));
+        // The system's default may be any of them; other errors mark none.
+        let missing = MissingData::default();
+        missing.failed(0x8000_4005_u32 as i32, "", Some(&voices[0]), &voices);
+        assert!(!missing.contains("ID-ZIRA"));
+        missing.failed(PATH_NOT_FOUND, "", None, &voices);
+        assert!(missing.contains("ID-ZIRA") && missing.contains("ID-DAVID"));
+        missing.spoke(None);
+        assert!(!missing.contains("ID-ZIRA") && !missing.contains("ID-DAVID"));
     }
 
     #[test]

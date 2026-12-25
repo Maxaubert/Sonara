@@ -5,9 +5,11 @@
 //! `keymap.json` holds only the user's overrides (`{"mute": {"key": "k",
 //! "mods": ["ctrl", "alt"]}}`); a binding with no key is an explicit
 //! unbind. Loading never fails: a missing or corrupt file gives the
-//! defaults, unknown actions are ignored, and an entry naming a key or
-//! modifier this table lacks is reported and skipped instead of taking
-//! every hotkey down (#38). `bind` validates before anything is written.
+//! defaults (a corrupt one is reported, `file_problem`, and copied to
+//! `keymap.json.bad` before it is replaced), unknown actions are ignored
+//! and kept, and an entry naming a key or modifier this table lacks is
+//! reported and skipped instead of taking every hotkey down (#38). `bind`
+//! validates before anything is written.
 //!
 //! The Windows virtual-key codes and `MOD_*` bits are the internal ids on
 //! every platform (macOS translates them when it registers, `crate::mac`),
@@ -15,7 +17,6 @@
 use crate::platform::KeyboardLayout;
 use crate::state_file;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::Path;
 
 /// What a hotkey does. The host maps each action to protocol controls.
@@ -298,16 +299,56 @@ pub fn defaults() -> Keymap {
     }
 }
 
-type Overrides = BTreeMap<String, Binding>;
+type Entries = serde_json::Map<String, serde_json::Value>;
+
+/// The entries of `keymap.json` as they are, or why it cannot be read (it
+/// is not there: no entries).
+fn read_entries(path: &Path) -> Result<Entries, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Entries::new()),
+        Err(e) => return Err(format!("the file cannot be read ({e})")),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| "the file is not UTF-8 text")?;
+    // An editor may save it with a byte order mark.
+    match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(serde_json::Value::Object(m)) => Ok(m),
+        Ok(_) => Err("the file is not a JSON object".into()),
+        Err(e) => Err(format!("the file is not valid JSON ({e})")),
+    }
+}
+
+/// Why `keymap.json` as a whole is not used (the default hotkeys are), for
+/// the `problems` of `get hotkeys`.
+pub fn file_problem(path: &Path) -> Option<String> {
+    read_entries(path)
+        .err()
+        .map(|e| format!("{e}; the default hotkeys are used"))
+}
+
+/// The entries of `keymap.json` for a change of it. A file that cannot be
+/// read is copied to `keymap.json.bad` first; while that fails it is not
+/// replaced.
+fn entries_to_change(path: &Path) -> Result<Entries, String> {
+    read_entries(path).or_else(|why| {
+        let mut bad = path.as_os_str().to_owned();
+        bad.push(".bad");
+        match std::fs::copy(path, &bad) {
+            Ok(_) => Ok(Entries::new()),
+            Err(e) => Err(format!(
+                "{} is not changed: {why}, and it cannot be copied to {}: {e}",
+                path.display(),
+                Path::new(&bad).display()
+            )),
+        }
+    })
+}
 
 /// The user's overrides, keyed by the current action names; unknown actions
-/// and entries that are not `{key, mods}` are dropped.
+/// and entries that are not `{key, mods}` are left out.
 fn read_overrides(path: &Path) -> Vec<(Action, Binding)> {
-    let Some(serde_json::Value::Object(raw)) = state_file::read::<serde_json::Value>(path) else {
-        return Vec::new();
-    };
     let mut out: Vec<(Action, Binding)> = Vec::new();
-    for (name, v) in raw {
+    for (name, v) in read_entries(path).unwrap_or_default() {
         let Some(action) = Action::parse(&name) else {
             continue;
         };
@@ -325,12 +366,23 @@ fn read_overrides(path: &Path) -> Vec<(Action, Binding)> {
     out
 }
 
-fn write_overrides(path: &Path, list: &[(Action, Binding)]) -> Result<(), String> {
-    let map: Overrides = list
-        .iter()
-        .map(|(a, b)| (a.as_str().to_string(), b.clone()))
-        .collect();
-    state_file::write(path, &map).map_err(|e| format!("cannot write {}: {e}", path.display()))
+fn write_entries(path: &Path, entries: &Entries) -> Result<(), String> {
+    state_file::write(path, entries).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Replace the override of `action` (its legacy names included) and leave
+/// every other entry as it is, also one this build does not know.
+fn change(path: &Path, action: Action, to: Option<Binding>) -> Result<(), String> {
+    let mut entries = entries_to_change(path)?;
+    entries.retain(|name, _| Action::parse(name) != Some(action));
+    if let Some(b) = to {
+        entries.insert(action.as_str().into(), entry(&b));
+    }
+    write_entries(path, &entries)
+}
+
+fn entry(b: &Binding) -> serde_json::Value {
+    serde_json::json!({"key": b.key, "mods": b.mods})
 }
 
 /// The defaults with the user's overrides from `path` on top.
@@ -351,8 +403,23 @@ pub struct Resolved {
     pub mods: u32,
 }
 
+/// Whether a global hotkey with this mask leaves plain typing alone: it
+/// holds Ctrl, Alt or Win (E13).
+fn holds_modifier(mask: u32) -> bool {
+    mask & (MOD_CTRL | MOD_ALT | MOD_WIN) != 0
+}
+
+fn needs_modifier() -> String {
+    let needed = match Labels::OS {
+        Labels::Windows => "Ctrl, Alt or Win",
+        Labels::Mac => "Ctrl, Option or Cmd",
+    };
+    format!("a hotkey needs {needed}: without one it would take that key away from every app")
+}
+
 /// The bound actions as key codes and masks. An entry with an unknown key
-/// or modifier is skipped and reported, never fatal for the others.
+/// or modifier, or without Ctrl, Alt and Win, is skipped and reported,
+/// never fatal for the others.
 pub fn resolve(km: &Keymap) -> (Vec<Resolved>, Vec<String>) {
     let mut out = Vec::new();
     let mut problems = Vec::new();
@@ -375,6 +442,10 @@ pub fn resolve(km: &Keymap) -> (Vec<Resolved>, Vec<String>) {
                     ok = false;
                 }
             }
+        }
+        if ok && !holds_modifier(mask) {
+            problems.push(format!("{}: {}", action.as_str(), needs_modifier()));
+            ok = false;
         }
         if ok {
             out.push(Resolved {
@@ -409,14 +480,8 @@ pub fn bind(path: &Path, action: Action, key: &str, mods: &[String]) -> Result<(
             clean.push(m);
         }
     }
-    if held & (MOD_CTRL | MOD_ALT | MOD_WIN) == 0 {
-        let needed = match Labels::OS {
-            Labels::Windows => "Ctrl, Alt or Win",
-            Labels::Mac => "Ctrl, Option or Cmd",
-        };
-        return Err(format!(
-            "a hotkey needs {needed}: without one it would take that key away from every app"
-        ));
+    if !holds_modifier(held) {
+        return Err(needs_modifier());
     }
     // Two actions on one chord: the second would never fire, and Windows
     // reports it like a chord another program owns (#43).
@@ -432,38 +497,31 @@ pub fn bind(path: &Path, action: Action, key: &str, mods: &[String]) -> Result<(
             other.action.as_str()
         ));
     }
-    let mut list = read_overrides(path);
     let b = Binding {
         key: Some(key),
         mods: clean,
     };
-    match list.iter_mut().find(|(a, _)| *a == action) {
-        Some(slot) => slot.1 = b,
-        None => list.push((action, b)),
-    }
-    write_overrides(path, &list)
+    change(path, action, Some(b))
 }
 
 /// No hotkey for `action`: an explicit unbound override when it has a
 /// default binding, else its user binding is dropped.
 pub fn unbind(path: &Path, action: Action) -> Result<(), String> {
-    let mut list = read_overrides(path);
-    list.retain(|(a, _)| *a != action);
-    if default_binding(action).is_bound() {
-        list.push((action, Binding::unbound()));
-    }
-    write_overrides(path, &list)
+    let explicit = default_binding(action).is_bound().then(Binding::unbound);
+    change(path, action, explicit)
 }
 
 /// Replace the user's overrides with the default bindings (#160); every
 /// override, explicit unbinds included, is dropped.
 pub fn reset(path: &Path) -> Result<(), String> {
-    let list: Vec<(Action, Binding)> = defaults()
+    entries_to_change(path)?;
+    let entries = defaults()
         .bindings
-        .into_iter()
+        .iter()
         .filter(|(_, b)| b.is_bound())
+        .map(|(a, b)| (a.as_str().to_string(), entry(b)))
         .collect();
-    write_overrides(path, &list)
+    write_entries(path, &entries)
 }
 
 /// The chord bound to `action`, as `combo_label` writes it; `None` when

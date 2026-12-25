@@ -12,7 +12,8 @@
 //! - A failed synthesis is reported to the reader as `AudioEvent::Failed`
 //!   under the `gen` of the chunk's `PlayChunk` (the rule documented on
 //!   `Effect::Synthesize`), so the chunk is skipped, and to subscribers as
-//!   `Event::Log`.
+//!   `Event::Log`. A streamed chunk that fails after its first audio keeps
+//!   that audio, and the error is an `Event::Log` too.
 //! - `subscribe` gives every subscriber every event from then on. Sending
 //!   never waits (the channels are unbounded), so a slow subscriber never
 //!   blocks the reader; a dropped one is forgotten on the next event. A host
@@ -290,6 +291,19 @@ impl ReaderHandle {
             voice,
             reply,
         })
+    }
+
+    /// The text that will probably be spoken next (`None`: no longer): its
+    /// first chunk is synthesized ahead, once the engine's lookahead reaches
+    /// past the item being read, and `speak` takes that audio when it asks
+    /// for the same words in the same voice and rate. Nothing is
+    /// queued. One text at a time; ignored in send mode `message`. Does
+    /// not wait for the reader.
+    pub fn prepare(&self, text: Option<String>) -> Result<()> {
+        self.shared
+            .tx
+            .send(Msg::Prepare(text))
+            .map_err(|_| Error::Closed)
     }
 
     /// A playback control; returns once the reader has carried it out.

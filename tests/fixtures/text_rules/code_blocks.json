@@ -151,6 +151,32 @@
         null,
         "After that, done."
       ]
+    },
+    {
+      "name": "fence_on_a_list_marker_line",
+      "fn": "assemble",
+      "deltas": [
+        "- ```bash\n  npm i\n",
+        "  ```\n- Restart app\n- Check logs"
+      ],
+      "output": [
+        "Bash code block, 1 line.",
+        null,
+        "Restart app",
+        "Check logs"
+      ]
+    },
+    {
+      "name": "fence_without_content_is_not_announced",
+      "fn": "assemble",
+      "deltas": [
+        "Done.\n```\n```\nNext."
+      ],
+      "output": [
+        "Done.",
+        null,
+        "Next."
+      ]
     }
   ]
 }

@@ -485,3 +485,89 @@ fn a_fresh_duck_keeps_the_original_of_a_pending_record() {
     assert!(approx(fake.volume(100), 1.0));
     assert!(!state.exists());
 }
+
+#[test]
+fn restore_keeps_a_volume_the_user_changed_while_ducked() {
+    // F53: an app turned down in the volume mixer during speech jumped
+    // back to its old, louder level.
+    let (fake, mut d, state) = setup("user-change");
+    fake.add_audio(100, "vlc.exe", 1.0);
+    fake.add_audio(200, "zen.exe", 0.9);
+    d.duck(&[], 30);
+    fake.edit(|w| w.audio[0].volume = 0.1);
+    d.restore();
+    assert_eq!(volumes(&fake), vec![0.1, 0.9]);
+    assert!(!state.exists());
+}
+
+#[test]
+fn a_pending_record_never_gives_its_original_to_another_session_of_the_app() {
+    // F63: headphones drop during speech and the app goes on on the
+    // speakers, at the user's own level there.
+    let (fake, mut d, state) = setup("two-ids");
+    fake.add_audio(100, "vlc.exe", 1.0);
+    d.duck(&[], 30);
+    let headphones = fake.world().audio[0].clone();
+    fake.edit(|w| w.audio.clear());
+    d.restore();
+    assert_eq!(d.pending().len(), 1);
+    fake.add_audio(100, "vlc.exe", 0.8);
+    d.duck(&[], 30);
+    d.restore();
+    assert!(approx(fake.volume(100), 0.8));
+    // The headphones come back at the duck level and get theirs.
+    fake.edit(|w| w.audio.push(headphones));
+    d.retry();
+    assert_eq!(volumes(&fake), vec![0.8, 1.0]);
+    assert!(!state.exists());
+}
+
+#[test]
+fn a_session_opened_while_ducked_is_restored_too() {
+    // F121: Windows opens an app's new session at the app's last level,
+    // the duck level.
+    let (fake, mut d, state) = setup("new-session");
+    fake.add_audio(100, "vlc.exe", 0.9);
+    fake.add_audio(300, "zen.exe", 0.3);
+    d.duck(&[], 30);
+    fake.add_audio(200, "vlc.exe", 0.3); // a second window
+    fake.add_audio(201, "vlc.exe", 0.6); // set by the user since
+    fake.add_audio(400, "other.exe", 0.3);
+    d.restore();
+    assert_eq!(volumes(&fake), vec![0.9, 0.3, 0.9, 0.6, 0.3]);
+    assert!(!state.exists());
+}
+
+#[test]
+fn a_session_opened_while_ducked_that_fails_to_restore_stays_recorded() {
+    // F121
+    let (fake, mut d, _) = setup("new-session-fail");
+    fake.add_audio(100, "vlc.exe", 0.9);
+    d.duck(&[], 30);
+    fake.add_audio(200, "vlc.exe", 0.3);
+    fake.edit(|w| w.audio[1].fail_set_on = Some(1));
+    d.restore();
+    assert_eq!(d.pending().len(), 1);
+    d.retry();
+    assert_eq!(volumes(&fake), vec![0.9, 0.9]);
+}
+
+#[test]
+fn a_new_session_that_fails_to_restore_once_leaves_no_second_record() {
+    // F121 review: the app reopened its session while ducked. Its record
+    // took the new session and failed, and the pass over new sessions then
+    // raised the same one: a record that waits 30 days was left.
+    let (fake, mut d, state) = setup("new-session-once");
+    fake.add_audio(100, "vlc.exe", 0.9);
+    d.duck(&[], 30);
+    fake.edit(|w| w.audio.clear());
+    fake.add_audio(200, "vlc.exe", 0.3);
+    fake.edit(|w| w.audio[0].fail_set_on = Some(1));
+    d.restore();
+    assert!(approx(fake.volume(200), 0.3), "tried once");
+    assert_eq!(d.pending().len(), 1);
+    d.retry();
+    assert!(approx(fake.volume(200), 0.9));
+    assert!(d.pending().is_empty());
+    assert!(!state.exists());
+}

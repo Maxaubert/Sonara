@@ -1,7 +1,7 @@
 //! `sonara.exe`: see the library docs. Exit codes: 0 done, 1 failed (for
 //! `doctor`: a `FAIL` row), 2 bad command line.
 use serde_json::{json, Value};
-use sonara_cli::client::attach;
+use sonara_cli::client::{attach, Conn, PRODUCT};
 use sonara_cli::doctor::{self, Row, Status};
 use sonara_cli::engines::{self, Action};
 use sonara_cli::engines_file;
@@ -9,7 +9,7 @@ use sonara_cli::lifecycle::{self, Running, Stopped};
 use sonara_cli::paths::{self, Paths};
 use sonara_cli::uninstall::{self, Keep};
 use sonara_cli::VERSION;
-use sonara_client::{runtime_args, RUNTIME_EXE, STOPPED};
+use sonara_client::{runtime_args, stopped, RUNTIME_EXE};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -210,22 +210,37 @@ fn settings_line(url: &str, opened: bool) -> String {
     }
 }
 
-/// `sonara engines ...`: one protocol request to the running runtime
-/// (started if needed).
+/// The runtime for `sonara engines`, started if needed. While Sonara is
+/// stopped only one that runs anyway: an engines command does not turn
+/// Sonara on again.
+fn engines_conn(paths: &Paths) -> Result<Conn, String> {
+    if !stopped(&paths.home) {
+        return ensure(paths, false).map(|r| r.conn);
+    }
+    attach(&paths.home, PRODUCT, false)
+        .map(|(_, conn, _)| conn)
+        .ok_or_else(|| "Sonara is stopped; run /sonara:start".to_string())
+}
+
+/// `sonara engines ...`: one protocol request to the runtime
+/// (`engines_conn`).
 fn engines_cmd(paths: &Paths, action: Action) -> Result<(), String> {
     let request = match action {
         Action::List => json!({"type": "engine_list"}),
         Action::Request(r) => r,
         Action::AddLocal { profile, replace } => return add_local(paths, &profile, replace),
         Action::SetKey { id } => {
+            // Refused before the user types a key.
+            if stopped(&paths.home) {
+                engines_conn(paths)?;
+            }
             let key = engines::read_key()?;
             json!({"type": "engine_key", "engine": id, "secret": key})
         }
     };
-    let mut r = ensure(paths, false)?;
+    let mut conn = engines_conn(paths)?;
     // A test or a voice list may wait for the provider.
-    let reply = r
-        .conn
+    let reply = conn
         .request_timeout(request.clone(), Duration::from_secs(150))
         .map_err(|e| format!("no answer from the runtime: {e}"))?;
     if reply["ok"] != true {
@@ -257,22 +272,21 @@ fn engines_cmd(paths: &Paths, action: Action) -> Result<(), String> {
 fn add_local(paths: &Paths, profile: &Value, replace: bool) -> Result<(), String> {
     let id = profile["id"].as_str().unwrap_or("?").to_string();
     let written = engines_file::write(&paths.home, profile, replace)?;
-    let reload = |r: &mut Running| {
-        r.conn
-            .request_timeout(json!({"type": "engine_reload"}), Duration::from_secs(30))
+    let reload = |c: &mut Conn| {
+        c.request_timeout(json!({"type": "engine_reload"}), Duration::from_secs(30))
             .map_err(|e| format!("no answer from the runtime: {e}"))
     };
-    let mut r = match ensure(paths, false) {
-        Ok(r) => r,
+    let mut conn = match engines_conn(paths) {
+        Ok(c) => c,
         Err(e) => {
             println!(
-                "Added {id} to {}; the runtime did not start ({e}), it reads it when it starts.",
+                "Added {id} to {}; the runtime does not run ({e}), it reads it when it starts.",
                 written.file.display()
             );
             return Ok(());
         }
     };
-    let reply = reload(&mut r)?;
+    let reply = reload(&mut conn)?;
     let view = if reply["ok"] == true {
         engines_file::reloaded_view(&reply, &id)
     } else {
@@ -286,7 +300,7 @@ fn add_local(paths: &Paths, profile: &Value, replace: bool) -> Result<(), String
         }
         Err(e) => {
             written.undo()?;
-            let _ = reload(&mut r);
+            let _ = reload(&mut conn);
             Err(e)
         }
     }
@@ -320,14 +334,16 @@ fn hooks_row() -> Row {
             "run /sonara:doctor in Claude Code to check the plugin's hooks",
         );
     };
-    let root = Path::new(&root);
+    hooks_row_of(Path::new(&root), prefer_root_hooks)
+}
+
+/// `hooks_row` of the plugin in `root`: its `hooks/hooks.json` (Claude
+/// Code), or with `prefer_root_hooks` its root `hooks.json` (Antigravity).
+fn hooks_row_of(root: &Path, prefer_root_hooks: bool) -> Row {
     let root_hooks = root.join("hooks.json");
     let claude_hooks = root.join("hooks").join("hooks.json");
-    let hooks = if prefer_root_hooks && root_hooks.is_file() {
-        root_hooks
-    } else if claude_hooks.is_file() {
-        claude_hooks
-    } else if root_hooks.is_file() {
+    let antigravity = root_hooks.is_file() && (prefer_root_hooks || !claude_hooks.is_file());
+    let hooks = if antigravity {
         root_hooks
     } else {
         claude_hooks
@@ -338,6 +354,20 @@ fn hooks_row() -> Row {
             Status::Warn,
             "hooks",
             format!("{} does not call bin/sonara-hook-launch", hooks.display()),
+        );
+    }
+    // Antigravity's import of the Claude Code plugin rewrites its hooks: they
+    // name no host, so the runtime takes the events for Claude Code's.
+    if antigravity && !(text.contains("--host agy") && text.contains("PreInvocation")) {
+        return Row::new(
+            Status::Warn,
+            "hooks",
+            format!(
+                "{} was converted from the Claude Code plugin and does not work in Antigravity; \
+                 remove the plugin there (agy plugin uninstall sonara) and install Sonara for \
+                 Antigravity (agy plugin install <folder of the Sonara repository>)",
+                hooks.display()
+            ),
         );
     }
     let wanted = std::fs::read_to_string(root.join("bin").join("runtime-version"))
@@ -401,8 +431,7 @@ fn doctor(paths: &Paths) -> ExitCode {
             doctor::onnx_runtime().1,
         ),
     ];
-    let stopped = paths.home.join(STOPPED).exists();
-    let running = if stopped {
+    let running = if stopped(&paths.home) {
         match attach(&paths.home, &[], false) {
             Some((rt, conn, h)) => {
                 rows.push(Row::new(
@@ -560,6 +589,37 @@ fn uninstall(paths: &Paths, exe: &Path, keep: &[Keep]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plugin folder with the root `hooks.json` and `hooks/hooks.json`
+    /// given.
+    fn plugin(name: &str, root_hooks: &str, claude_hooks: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("sonara-cli-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(d.join("hooks")).unwrap();
+        std::fs::write(d.join("hooks.json"), root_hooks).unwrap();
+        std::fs::write(d.join("hooks").join("hooks.json"), claude_hooks).unwrap();
+        d
+    }
+
+    #[test]
+    fn hooks_converted_from_the_claude_plugin_are_a_warning_in_antigravity() {
+        // As an import of the Claude Code plugin left them.
+        let converted = r#"{"sonara": {"Stop": [{"type": "command",
+            "command": "\"./bin/sonara-hook-launch\" Stop", "timeout": 60}]}}"#;
+        let ours = include_str!("../../../hooks.json");
+        let claude = include_str!("../../../hooks/hooks.json");
+        let d = plugin("converted", converted, claude);
+        let row = hooks_row_of(&d, true);
+        assert_eq!(row.status, Status::Warn, "{row}");
+        assert!(
+            row.to_string().contains("converted from the Claude"),
+            "{row}"
+        );
+        // Claude Code reads the other file.
+        assert_eq!(hooks_row_of(&d, false).status, Status::Ok);
+        let d = plugin("native", ours, claude);
+        assert_eq!(hooks_row_of(&d, true).status, Status::Ok);
+        assert_eq!(hooks_row_of(&d, false).status, Status::Ok);
+    }
 
     #[test]
     fn the_browser_opens_through_the_platforms_own_opener() {

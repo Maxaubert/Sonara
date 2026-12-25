@@ -48,7 +48,10 @@
 //!   then the first `ask` carries `lead_in_pending` and a detached
 //!   follow-up (`FOLLOW_ARG`) sends the lead-in when it is on disk.
 //!   `ExitPlanMode` -> `ask` `plan` (PLAN).
-//!   Any other tool -> `tool` with a short summary (TOOL).
+//!   Any other tool -> `tool` with a short summary (TOOL), marked
+//!   `subagent` when a subagent runs it. `hooks.json` runs two hooks for
+//!   the event: Claude Code waits for the one of the two decisions, and not
+//!   for the one of every tool (`TOOL_NOTICE`).
 //! - `PostToolUse` `AskUserQuestion` -> `answered` (CHOICE_ANSWERED).
 //! - `Notification` `permission_prompt` -> `ask` `permission` (EARCON
 //!   permission + PERMISSION); other notifications send nothing.
@@ -56,7 +59,8 @@
 //!   `last_assistant_message` as `reply` (read alone in `read_mode`
 //!   `final`) and, from the transcript, the text of the turn's last
 //!   message with a tool as `before_reply` (read too when the reply is
-//!   short, `transcript::before_reply`).
+//!   short, `transcript::before_reply`). `StopFailure` (an API error ended
+//!   the turn) -> `turn_end` alone.
 //! - `UserPromptSubmit` -> `channel_open`, `focus`, `turn_start`
 //!   (SET_FOREGROUND + FLUSH).
 //! - `SessionStart` -> `channel_open`, `focus` (SET_FOREGROUND +
@@ -66,7 +70,8 @@
 //! `<home>\logs\hook.log` (`sonara_log`: the folder's 10 MB budget, oldest
 //! first out): the event, the outcome (`sent`, `started`, `dropped`,
 //! `nothing to send`), the time it took, the messages sent and the raw
-//! payload (a string field over `FIELD_MAX` clipped). With `debug_log`
+//! payload (a string field over `FIELD_MAX` clipped), never a tool's
+//! command (`slim_tool_input`, `slim_background`). With `debug_log`
 //! off in `config.json` the payload and the messages' text are left out.
 //! The log never holds up or fails the hook: the lock is waited for
 //! `LOG_WAIT` at most and every error is ignored.
@@ -118,6 +123,45 @@ where
     }
     (host, event)
 }
+
+/// The host a hook runs in: `given` (`--host`), else Antigravity when the
+/// payload is one of its own. A plugin imported from Claude Code into
+/// Antigravity runs the Claude hooks, without `--host`.
+pub fn host_of(given: Host, payload: &Value) -> Host {
+    if text(payload, "session_id").is_empty() && !text(payload, "conversationId").is_empty() {
+        Host::Agy
+    } else {
+        given
+    }
+}
+
+/// What the hook writes to stdout: nothing for Claude Code. Antigravity
+/// parses it as strict protojson: `PreToolUse` needs an explicit decision
+/// (an empty object is treated as a denial), the other events an empty
+/// object. Its own hooks run `PreToolUse` for `ask_question` only; the
+/// imported Claude hooks (`host_of`) run it for every tool, and then any
+/// other tool gets no answer: Sonara never approves one for the user.
+pub fn agy_reply(given: Host, event: &str, payload: &Value) -> Option<&'static str> {
+    if host_of(given, payload) != Host::Agy {
+        return None;
+    }
+    if !matches!(event, "PreToolUse" | TOOL_NOTICE) {
+        return Some("{}");
+    }
+    let asks = payload
+        .get("toolCall")
+        .is_some_and(|c| text(c, "name") == "ask_question");
+    (given == Host::Agy || asks).then_some(r#"{"decision":"allow"}"#)
+}
+
+/// The event name `hooks.json` gives the `PreToolUse` hook that runs for
+/// every tool without Claude Code waiting for it (`async`): as `PreToolUse`,
+/// but the decisions are left to the one Claude Code waits for.
+pub const TOOL_NOTICE: &str = "ToolNotice";
+
+/// The runtime reads the text before a reply only when the reply has fewer
+/// words than this (`sonara-agent` `SHORT_REPLY`; a test pins it).
+pub const SHORT_REPLY: usize = 40;
 
 /// How long a hook may spend starting the runtime and waiting for it.
 pub const START_BUDGET: Duration = Duration::from_secs(1);
@@ -451,7 +495,17 @@ fn map_unlabelled(
         "" => DEFAULT_CHANNEL,
         s => s,
     };
+    // A subagent's event comes with its main agent's session.
+    let subagent = !text(payload, "agent_id").is_empty();
     match event {
+        TOOL_NOTICE
+            if matches!(
+                text(payload, "tool_name"),
+                "AskUserQuestion" | "ExitPlanMode"
+            ) =>
+        {
+            Vec::new()
+        }
         "MessageDisplay" => {
             let mut m = msg("stream", channel);
             m.insert("delta".into(), json!(text(payload, "delta")));
@@ -464,7 +518,7 @@ fn map_unlabelled(
             m.insert("final".into(), json!(fin));
             vec![Value::Object(m)]
         }
-        "PreToolUse" => {
+        "PreToolUse" | TOOL_NOTICE => {
             let tool = text(payload, "tool_name");
             let empty = Value::Object(Map::new());
             let input = payload.get("tool_input").unwrap_or(&empty);
@@ -510,6 +564,10 @@ fn map_unlabelled(
                     let mut m = msg("tool", channel);
                     m.insert("name".into(), json!(tool));
                     m.insert("summary".into(), json!(tool_summary(tool, input)));
+                    if subagent {
+                        // The main agent did not go on: its question waits.
+                        m.insert("subagent".into(), json!(true));
+                    }
                     vec![Value::Object(m)]
                 }
             }
@@ -542,9 +600,11 @@ fn map_unlabelled(
             let reply = text(payload, "last_assistant_message").trim();
             if !reply.is_empty() {
                 m.insert("reply".into(), json!(reply));
-                // The text before it, read too when the reply is short.
+                // The text before it, read too when the reply is short: a
+                // longer one skips the read of the transcript.
                 let path = text(payload, "transcript_path");
-                let before = (!path.is_empty() && text(payload, "agent_id").is_empty())
+                let short = reply.split_whitespace().count() < SHORT_REPLY;
+                let before = (short && !path.is_empty() && !subagent)
                     .then(|| before_reply(Path::new(path)))
                     .flatten();
                 if let Some(b) = before {
@@ -553,6 +613,10 @@ fn map_unlabelled(
             }
             vec![Value::Object(m)]
         }
+        // Runs instead of Stop when an API error ends the turn: what Claude
+        // wrote until then is read. No `reply`: `last_assistant_message`
+        // holds the error's text here.
+        "StopFailure" if !subagent => vec![Value::Object(msg("turn_end", channel))],
         "UserPromptSubmit" => vec![
             open(channel, label().as_deref(), env),
             Value::Object(msg("focus", channel)),
@@ -588,7 +652,7 @@ const READ_TOOLS: &[&str] = &["AskUserQuestion", "ask_question"];
 
 /// Every tool fires `PreToolUse`, so its `tool_input` (or AGY `toolCall.args`)
 /// may be a shell command or a whole file: for a tool Sonara does not read,
-/// only the input's field names are kept.
+/// only the input's field names are kept, and nothing of its output.
 pub fn slim_tool_input(payload: &mut Value) {
     let tool = payload
         .get("tool_name")
@@ -622,6 +686,37 @@ pub fn slim_tool_input(payload: &mut Value) {
     }
     if let Some(out) = payload.get_mut("tool_response") {
         *out = json!("[omitted]");
+    }
+    // An AGY tool's output and error (`Stop` has an `error` of its own).
+    if payload.get("toolCall").is_some() {
+        for key in ["result", "error"] {
+            if let Some(out) = payload.get_mut(key).filter(|v| !v.is_null() && *v != "") {
+                *out = json!("[omitted]");
+            }
+        }
+    }
+}
+
+/// `Stop` lists what still runs in the background, with whole shell
+/// commands and prompts: every text but these fields is omitted.
+fn slim_background(payload: &mut Value) {
+    const KEPT: &[&str] = &["id", "type", "status", "schedule"];
+    for key in ["background_tasks", "session_crons"] {
+        let Some(Value::Array(items)) = payload.get_mut(key) else {
+            continue;
+        };
+        for item in items {
+            let Value::Object(o) = item else {
+                *item = json!("[omitted]");
+                continue;
+            };
+            for (k, v) in o.iter_mut() {
+                let plain = v.is_null() || v.is_boolean() || v.is_number();
+                if !plain && !KEPT.contains(&k.as_str()) {
+                    *v = json!("[omitted]");
+                }
+            }
+        }
     }
 }
 
@@ -670,20 +765,23 @@ pub fn log_line(
     }
     if debug {
         let mut sent = Value::Array(msgs.to_vec());
+        for m in sent.as_array_mut().into_iter().flatten() {
+            if let (true, Some(o)) = (m["type"] == "tool", m.as_object_mut()) {
+                o.remove("summary"); // it may be a shell command
+            }
+        }
         scrub(&mut sent);
         line.push_str(&format!(" sent={sent}"));
         match payload {
             Some(mut p) => {
                 slim_tool_input(&mut p);
+                slim_background(&mut p);
                 scrub(&mut p);
                 line.push_str(&format!(" payload={p}"));
             }
             None if raw.is_empty() => line.push_str(" payload=none"),
-            None => {
-                let text = String::from_utf8_lossy(raw);
-                let text = sonara_log::clip(&text, FIELD_MAX).into_owned();
-                line.push_str(&format!(" raw={}", Value::String(text)));
-            }
+            // Not JSON: nothing tells a command in it from other text.
+            None => line.push_str(&format!(" raw_bytes={}", raw.len())),
         }
     } else {
         let types: Vec<&str> = msgs
@@ -854,6 +952,110 @@ mod tests {
     }
 
     #[test]
+    fn stop_reads_the_transcript_only_for_a_short_reply() {
+        // The runtime reads the text before a reply only when the reply is
+        // under its `SHORT_REPLY` words: this pins the hook's copy to it.
+        let rules = include_str!("../../sonara-agent/src/rules.rs");
+        assert!(rules.contains(&format!("pub const SHORT_REPLY: usize = {SHORT_REPLY};")));
+        let stop = |n: usize| {
+            let p = json!({"session_id": "s", "transcript_path": "t.jsonl",
+                           "last_assistant_message": vec!["word"; n].join(" ")});
+            let looked = std::cell::Cell::new(false);
+            map_event_full("Stop", &p, &|_| None, &|_, _| Lead::None, &|_| {
+                looked.set(true);
+                None
+            });
+            looked.get()
+        };
+        assert!(stop(SHORT_REPLY - 1));
+        assert!(!stop(SHORT_REPLY));
+    }
+
+    #[test]
+    fn a_tool_notice_leaves_the_decisions_to_pre_tool_use() {
+        let p = |tool: &str| {
+            json!({"session_id": "s", "tool_name": tool,
+                                 "tool_input": {"command": "ls"}})
+        };
+        let out = map_event("ToolNotice", &p("Bash"), &|_| None);
+        assert_eq!(out, map_event("PreToolUse", &p("Bash"), &|_| None));
+        assert_eq!(out[0]["type"], "tool");
+        for tool in ["AskUserQuestion", "ExitPlanMode"] {
+            assert!(map_event("ToolNotice", &p(tool), &|_| None).is_empty());
+            assert_eq!(
+                map_event("PreToolUse", &p(tool), &|_| None)[0]["type"],
+                "ask"
+            );
+        }
+    }
+
+    #[test]
+    fn an_antigravity_payload_without_host_is_recognised() {
+        let agy = json!({"conversationId": "c", "transcriptPath": "t"});
+        assert_eq!(host_of(Host::Claude, &agy), Host::Agy);
+        for claude in [
+            json!({"session_id": "s"}),
+            json!({"session_id": "s", "conversationId": "c"}),
+            json!({"conversationId": ""}),
+            json!({}),
+        ] {
+            assert_eq!(host_of(Host::Claude, &claude), Host::Claude, "{claude}");
+            assert_eq!(host_of(Host::Agy, &claude), Host::Agy, "{claude}");
+        }
+    }
+
+    #[test]
+    fn antigravity_gets_a_decision_only_for_the_tool_sonara_reads() {
+        let p = |tool: &str| json!({"conversationId": "c", "toolCall": {"name": tool}});
+        const ALLOW: Option<&str> = Some(r#"{"decision":"allow"}"#);
+        let ask = p("ask_question");
+        let cmd = p("run_command");
+        assert_eq!(agy_reply(Host::Agy, "PreToolUse", &ask), ALLOW);
+        assert_eq!(agy_reply(Host::Agy, "PreToolUse", &json!({})), ALLOW);
+        assert_eq!(agy_reply(Host::Agy, "Stop", &json!({})), Some("{}"));
+        // Imported Claude hooks run for every tool: never approve one for
+        // the user.
+        assert_eq!(agy_reply(Host::Claude, "PreToolUse", &ask), ALLOW);
+        for event in ["PreToolUse", "ToolNotice"] {
+            assert_eq!(agy_reply(Host::Claude, event, &cmd), None);
+        }
+        assert_eq!(
+            agy_reply(Host::Claude, "Stop", &json!({"conversationId": "c"})),
+            Some("{}")
+        );
+        // Claude Code reads nothing.
+        assert_eq!(
+            agy_reply(Host::Claude, "Stop", &json!({"session_id": "s"})),
+            None
+        );
+    }
+
+    #[test]
+    fn the_log_keeps_no_output_of_an_antigravity_tool_sonara_does_not_read() {
+        let line = |tool: &str| {
+            let raw = json!({"conversationId": "c", "toolCall": {"name": tool, "args": {}},
+                             "result": "private output", "error": "private error"})
+            .to_string();
+            log_line(
+                "PostToolUse",
+                raw.as_bytes(),
+                &[],
+                "sent",
+                Duration::ZERO,
+                true,
+            )
+        };
+        let cmd = line("run_command");
+        assert!(!cmd.contains("private"), "{cmd}");
+        assert!(cmd.contains(r#""result":"[omitted]""#), "{cmd}");
+        assert!(line("ask_question").contains("private output"));
+        // The error a run stopped with is no tool output.
+        let raw = json!({"conversationId": "c", "error": "model overloaded"}).to_string();
+        let stop = log_line("Stop", raw.as_bytes(), &[], "sent", Duration::ZERO, true);
+        assert!(stop.contains("model overloaded"), "{stop}");
+    }
+
+    #[test]
     fn a_question_set_carries_set_index_and_size_and_its_hints_on_the_first() {
         let out = map_event("PreToolUse", &ask_payload(3), &|_| None);
         assert_eq!(out.len(), 3);
@@ -942,6 +1144,53 @@ mod tests {
             "{line}"
         );
         assert!(line.contains(r#""api_key":"[redacted]""#), "{line}");
+    }
+
+    #[test]
+    fn the_log_keeps_no_command_of_the_tool_message_it_sent() {
+        let claude = json!({"session_id": "s1", "tool_name": "Bash",
+            "tool_input": {"command": "deploy --to private-host"}});
+        let agy = json!({"conversationId": "s1", "toolCall": {"name": "run_command",
+            "args": {"CommandLine": "deploy --to private-host"}}});
+        for (payload, msgs) in [
+            (&claude, map_event("ToolNotice", &claude, &|_| None)),
+            (&agy, agy::map_event("PreToolUse", &agy, &|_| None)),
+        ] {
+            let tool = msgs.iter().find(|m| m["type"] == "tool").expect("a tool");
+            assert_eq!(
+                tool["summary"], "deploy --to private-host",
+                "sent as before"
+            );
+            let raw = payload.to_string();
+            let line = log_line("E", raw.as_bytes(), &msgs, "sent", Duration::ZERO, true);
+            assert!(!line.contains("private-host"), "{line}");
+            assert!(line.contains(r#""type":"tool""#), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_log_keeps_no_command_of_a_background_task() {
+        let raw = json!({
+            "session_id": "s1",
+            "last_assistant_message": "It runs.",
+            "background_tasks": [{"id": "b1", "type": "shell", "status": "running",
+                "description": "Deploy to private-host", "command": "deploy --to private-host"}],
+            "session_crons": [{"id": "c1", "schedule": "0 9 * * *", "prompt": "check private-host"}],
+        })
+        .to_string();
+        let line = log_line("Stop", raw.as_bytes(), &[], "sent", Duration::ZERO, true);
+        assert!(!line.contains("private-host"), "{line}");
+        for kept in ["It runs.", "b1", "shell", "running", "0 9 * * *"] {
+            assert!(line.contains(kept), "{kept}: {line}");
+        }
+    }
+
+    #[test]
+    fn the_log_keeps_no_command_of_a_payload_that_is_cut_short() {
+        let raw = br#"{"tool_name": "Bash", "tool_input": {"command": "deploy --to priv"#;
+        let line = log_line("ToolNotice", raw, &[], "sent", Duration::ZERO, true);
+        assert!(!line.contains("deploy"), "{line}");
+        assert!(line.contains(&format!("raw_bytes={}", raw.len())), "{line}");
     }
 
     #[test]

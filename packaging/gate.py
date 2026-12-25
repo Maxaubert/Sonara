@@ -25,7 +25,8 @@ gate runs when a changed path starts with one of its triggers (GATES):
 limits clippy and the tests to the changed crates and every crate that
 depends on them. Conformance and e2e use target/debug (SONARAD and
 SONARA_HOOK point there), so a release build of the SDK gate never shadows
-them. Works from PowerShell or Git Bash on Windows and from a macOS shell
+them. With CARGO_TARGET_DIR set every gate uses that folder, as cargo does.
+Works from PowerShell or Git Bash on Windows and from a macOS shell
 (executables without .exe); needs cargo on PATH (~/.cargo/bin, or
 /opt/homebrew/opt/rustup/bin with Homebrew's rustup).
 
@@ -61,8 +62,9 @@ bump_version = _load_bump_version()
 # The ci.yml jobs every PR must pass (branch protection, #250).
 REQUIRED_CHECKS = ("check", "rust", "conformance", "clients", "deny")
 # The other ci.yml jobs: advisory until branch protection requires them
-# (moving one to REQUIRED_CHECKS goes with that settings change).
-ADVISORY_CHECKS = ("macos",)
+# (moving one to REQUIRED_CHECKS goes with that settings change). Only the
+# required ones hold back a release (packaging/release_gate.py).
+ADVISORY_CHECKS = ("macos", "e2e")
 # The executables' suffix on this platform.
 EXE = ".exe" if sys.platform == "win32" else ""
 
@@ -82,7 +84,7 @@ CONFORMANCE = RUST + ("conformance/", "bin/", "hooks/", "packaging/release_zip.p
 E2E = ("crates/sonarad/assets/settings/", "crates/sonarad/src/settings_page.rs",
        "crates/sonarad/src/config.rs", "tests/e2e/")
 SDK = ("clients/", "packaging/npm-runtime/", "packaging/smoke/", "examples/",
-       "packaging/build_packages.py") + tuple(bump_version.all_paths())
+       "packaging/build_packages.py", "packaging/requirements-publish.txt") + tuple(bump_version.all_paths())
 # What an app that embeds Sonara runs: the runtime and the crates it speaks
 # with, the SDKs and packages, and the docs the raw host is written from.
 EMBED = ("clients/", "packaging/npm-runtime/", "packaging/release_zip.py", "packaging/runtime_dlls.py",
@@ -184,8 +186,14 @@ def _step(label: str, argv: Sequence[str], cwd: Optional[str] = None,
     return (label, list(argv), cwd, dict(env or {}))
 
 
+def _target_dir() -> Path:
+    """Where cargo builds: ``CARGO_TARGET_DIR`` (a relative one is in the
+    repository, where the gate runs cargo), else ``target``."""
+    return REPO_ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target")
+
+
 def _debug_env() -> Dict[str, str]:
-    debug = REPO_ROOT / "target" / "debug"
+    debug = _target_dir() / "debug"
     return {"SONARAD": str(debug / f"sonarad{EXE}"), "SONARA_HOOK": str(debug / f"sonara-hook{EXE}")}
 
 
@@ -219,12 +227,13 @@ def steps_for(gate: str, crates: Optional[List[str]], nextest: bool) -> List[Ste
     if gate == "sdk":
         npm = shutil.which("npm") or "npm"
         node = shutil.which("node") or "node"
-        exe = str(REPO_ROOT / "target" / "release" / f"sonarad{EXE}")
+        built = _target_dir() / "release"
+        exe = str(built / f"sonarad{EXE}")
         release = {"SONARAD": exe}
         # The Python host imports sonara_client the way an app does; CI pip-installs it.
         host = {"SONARA_RUNTIME": exe, "PYTHONPATH": str(REPO_ROOT / "clients" / "python" / "src")}
         out = [_step("cargo build sonarad (release)", ["cargo", "build", "-p", "sonarad", "--release"]),
-               _step("stage runtime DLLs", [py, "packaging/runtime_dlls.py", "stage", "target/release"])]
+               _step("stage runtime DLLs", [py, "packaging/runtime_dlls.py", "stage", str(built)])]
         for where in ("clients/ts", "clients/player"):
             out += [_step(where + ": npm ci", [npm, "ci"], where),
                     _step(where + ": typecheck", [npm, "run", "typecheck"], where),
@@ -249,10 +258,11 @@ def steps_for(gate: str, crates: Optional[List[str]], nextest: bool) -> List[Ste
         return out
     if gate == "embed":
         npm = shutil.which("npm") or "npm"
-        exe = str(REPO_ROOT / "target" / "release" / f"sonarad{EXE}")
+        built = _target_dir() / "release"
+        exe = str(built / f"sonarad{EXE}")
         return [_step("cargo build runtime (release)", ["cargo", "build", "-p", "sonarad", "-p", "sonara-hook",
                                                         "-p", "sonara-cli", "--release"]),
-                _step("stage runtime DLLs", [py, "packaging/runtime_dlls.py", "stage", "target/release"]),
+                _step("stage runtime DLLs", [py, "packaging/runtime_dlls.py", "stage", str(built)]),
                 _step("clients/ts: npm ci", [npm, "ci"], "clients/ts"),
                 _step("clients/ts: build", [npm, "run", "build"], "clients/ts"),
                 _step("tests/embed", [py, "-m", "pytest", "tests/embed", "-q", "-rs"], env={"SONARAD": exe})]

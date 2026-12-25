@@ -264,3 +264,24 @@ fn progress_is_reported_while_downloading() {
     }
     assert_eq!(m.phase(), Phase::Ready);
 }
+
+#[test]
+fn model_download_that_goes_silent_ends_soon_and_resumes() {
+    let fx = Fixture::new();
+    let silence = Duration::from_secs(20);
+    fx.server
+        .fault("model.onnx", Fault::StallAfter(120_000, silence));
+    let m = fx.manager(quick()).with_stall(Duration::from_millis(500));
+    let started = Instant::now();
+    let e = fetch(&m).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(10), "{e}");
+    assert!(e.contains("model.onnx"), "{e}");
+    let part = fx.dir.path().join("kokoro/v1.0/model.onnx.part");
+    let kept = std::fs::metadata(&part).unwrap().len();
+    assert!(kept > 0 && kept <= 120_000, "{kept}");
+    std::thread::sleep(Duration::from_millis(250));
+    fetch(&m).unwrap();
+    let ranges: Vec<_> = fx.server.seen().into_iter().map(|s| s.range).collect();
+    assert_eq!(ranges[1], Some(format!("bytes={kept}-")));
+    assert_eq!(fx.file("model.onnx"), fx.model);
+}

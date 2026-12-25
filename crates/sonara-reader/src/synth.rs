@@ -33,6 +33,13 @@ pub(crate) enum Done {
         chunk: usize,
         pcm: PcmChunk,
     },
+    /// A streamed chunk failed after its first audio: its `Chunk` follows
+    /// with the audio that came.
+    Cut {
+        item: ItemId,
+        chunk: usize,
+        error: sonara_engine::Error,
+    },
     Chunk {
         item: ItemId,
         chunk: usize,
@@ -113,6 +120,23 @@ impl Synth {
             .position(|t| matches!(t, Task::Chunk(j) if j.item == item && j.chunk == chunk));
         if let Some(task) = at.and_then(|i| q.tasks.remove(i)) {
             q.tasks.push_front(task);
+        }
+    }
+
+    /// The job of `from` now makes `item`'s chunk `chunk`.
+    pub fn readdress(&self, from: ItemId, item: ItemId, chunk: usize) {
+        let mut q = self.shared.lock();
+        for t in q.tasks.iter_mut() {
+            if let Task::Chunk(j) = t {
+                if j.item == from {
+                    (j.item, j.chunk) = (item, chunk);
+                }
+            }
+        }
+        if let Some((busy, _)) = &mut q.in_flight {
+            if *busy == Some(from) {
+                *busy = Some(item);
+            }
         }
     }
 
@@ -243,7 +267,14 @@ fn synthesize(
                     Err(e) if all.is_empty() || matches!(e, sonara_engine::Error::Cancelled) => {
                         return Err(e)
                     }
-                    Err(_) => break,
+                    Err(error) => {
+                        done(Done::Cut {
+                            item: job.item,
+                            chunk: job.chunk,
+                            error,
+                        });
+                        break;
+                    }
                 }
             }
             Ok(all)
