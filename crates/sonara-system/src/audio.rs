@@ -85,8 +85,8 @@ pub const RETRY_AFTER: [Duration; 4] = [
     Duration::from_secs(60),
 ];
 
-/// How often a session resumed just before a pause is looked at again
-/// (`MediaPauser::pause_late`).
+/// How often a session that may report its pause or resume late is looked
+/// at again (`MediaPauser::awaits_late`).
 const LATE_POLL: Duration = Duration::from_millis(200);
 
 /// How long the exit waits for media whose pause was not reported yet.
@@ -553,8 +553,13 @@ impl Worker {
             self.retry_media();
         }
         if self.pauser.awaits_late() {
-            let apps = self.pauser.pause_late();
-            self.note_paused(&apps, &self.engage_reason());
+            if self.pauser.is_paused() {
+                let apps = self.pauser.pause_late();
+                self.note_paused(&apps, &self.engage_reason());
+            } else {
+                let apps = self.pauser.resume_late();
+                self.note_resumed(&apps, "retry");
+            }
         }
         if self.pauser.is_paused() && self.refreshed.elapsed() >= self.pause_refresh {
             self.pauser.refresh();

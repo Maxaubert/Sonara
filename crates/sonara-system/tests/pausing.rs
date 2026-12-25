@@ -262,6 +262,37 @@ fn a_session_the_user_started_during_speech_is_left_alone_in_the_end() {
     assert!(!state.exists());
 }
 
+#[test]
+fn media_the_user_paused_long_after_the_pause_is_not_started_again() {
+    // The user pressed play while Sonara read and paused again later: a
+    // retry took that for Sonara's own pause, reported late.
+    let (fake, mut p, state) = setup("user-paused");
+    fake.add_media("spotify", true);
+    p.pause();
+    fake.edit(|w| w.media[0].playing = true);
+    p.resume();
+    std::thread::sleep(SETTLE);
+    fake.edit(|w| w.media[0].playing = false);
+    assert!(p.retry().is_empty());
+    assert_eq!(fake.media("spotify").unwrap().plays, 0);
+    assert!(!p.has_pending());
+    assert!(!state.exists());
+}
+
+#[test]
+fn media_the_user_paused_is_not_started_after_the_next_message() {
+    let (fake, mut p, _) = setup("user-paused-next");
+    fake.add_media("spotify", true);
+    p.pause();
+    fake.edit(|w| w.media[0].playing = true);
+    p.resume();
+    std::thread::sleep(SETTLE);
+    fake.edit(|w| w.media[0].playing = false);
+    p.pause();
+    assert!(p.resume().is_empty());
+    assert_eq!(fake.media("spotify").unwrap().plays, 0);
+}
+
 fn clocked(tag: &str) -> (Fake, MediaPauser, PathBuf, Rc<Cell<u64>>) {
     let (fake, p, state) = setup(tag);
     let now = Rc::new(Cell::new(1_000_000));

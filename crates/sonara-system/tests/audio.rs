@@ -374,6 +374,28 @@ fn a_mute_just_as_reading_starts_never_leaves_media_paused() {
 }
 
 #[test]
+fn media_that_reports_its_pause_seconds_late_is_resumed() {
+    let (fake, c) = paused_rig(2000);
+    c.set_activity(Activity::Held);
+    c.sync();
+    assert!(eventually(|| fake.media("spotify").unwrap().playing));
+}
+
+#[test]
+fn media_the_user_started_and_paused_again_after_a_message_stays_paused() {
+    // The pause was reported while Sonara read, so what plays at the end
+    // was started by the user.
+    let (fake, c) = paused_rig(0);
+    std::thread::sleep(Duration::from_millis(600));
+    fake.edit(|w| w.media[0].playing = true);
+    c.set_activity(Activity::Idle);
+    c.sync();
+    fake.edit(|w| w.media[0].playing = false);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(fake.media("spotify").unwrap().plays, 0);
+}
+
+#[test]
 fn a_shutdown_just_as_reading_starts_never_leaves_media_paused() {
     // F25
     let (fake, c) = paused_rig(300);
