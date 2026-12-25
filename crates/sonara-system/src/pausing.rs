@@ -17,9 +17,10 @@
 //! as playing right after its pause is not taken as started by the user,
 //! unless it has read as paused in between (`pause_late` looks): it stays
 //! pending until `SETTLE` has passed, looked at often (`resume_late`).
-//! After that nothing is owed: one that reads as paused then was paused by
-//! the user. A session just resumed that still reads as paused when the
-//! next pause comes is looked at again for `RESUME_LAG` (`pause_late`).
+//! The first look after that is the last one: paused is resumed (the worker
+//! may have been held up by a slow app), playing was started by the user.
+//! A session just resumed that still reads as paused when the next pause
+//! comes is looked at again for `RESUME_LAG` (`pause_late`).
 use crate::log::{self as activity, LogFn};
 use crate::platform::{self, MediaSession, MediaSessions};
 use crate::state_file;
@@ -34,8 +35,7 @@ use std::time::{Duration, Instant};
 pub const PENDING_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// How long after a pause a session that reads as playing may only be
-/// late: its app has not carried out or reported the pause yet. A pause
-/// first seen later is the user's own.
+/// late: its app has not carried out or reported the pause yet.
 pub const SETTLE: Duration = Duration::from_secs(3);
 
 /// How long after a resume a session that reads as paused may only be
@@ -252,12 +252,11 @@ impl MediaPauser {
         }
     }
 
-    /// Forget what is pending for too long: a resume that keeps failing,
-    /// and a pause not reported within `SETTLE`.
+    /// Forget what is pending for too long (a resume that keeps failing).
+    /// A pause not reported within `SETTLE` ends in `play`, never unread.
     fn drop_expired(&mut self) {
         let now = (self.clock)();
-        self.pending
-            .retain(|p| !expired(p.at, now) && p.unseen.is_none_or(|t| t.elapsed() < SETTLE));
+        self.pending.retain(|p| !expired(p.at, now));
     }
 
     /// Pause every media session that is playing. A no-op while paused; when
@@ -352,7 +351,7 @@ impl MediaPauser {
             return Vec::new();
         }
         for h in self.saved.iter_mut().filter(|h| h.unseen()) {
-            h.seen = matches!(h.session.is_playing(), Ok(false));
+            h.seen = h.session.reads_paused();
         }
         let mut apps = Vec::new();
         for h in std::mem::take(&mut self.recent) {
