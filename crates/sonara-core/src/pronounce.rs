@@ -911,7 +911,7 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
             r"([$£€])(\d(?:[\d,]*\d)?(?:\.\d+)?)(?:\s?(bn|million|billion|thousand|trillion|k|K|m|M|b|B)\b)?(?:\s?[-–]\s?[$£€]?(\d(?:[\d,]*\d)?(?:\.\d+)?)(?:\s?(bn|million|billion|thousand|trillion|k|K|m|M|b|B)\b)?)?",
         ),
         nok_scale: re(
-            r"(NOK|kr\.?) ?(\d{1,3}(?:[ .,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?: ?(to|and|-|–) ?(?:(?:NOK|kr\.?) ?)?(\d+(?:[.,]\d+)*))?[\s-]?((?i:thousand|million|billion|trillion|mill|mrd|bn))",
+            r"(NOK|kr\.?) ?(\d{1,3}(?:[ .,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?: ?(to|and|-|–) ?((?:NOK|kr\.?) ?)?(\d{1,3}(?:[ .,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?))?[\s-]?((?i:thousand|million|billion|trillion|mill|mrd|bn)|M)",
         ),
         nok_before: re(r"(?:NOK|kr\.?) ?(\d{1,3}(?:[ .,]\d{3})+|\d+)(?:[.,](\d{2}|-))?"),
         nok_after: re(r"(\d{1,3}(?:[ .,]\d{3})+|\d+)(?:[.,](\d{2}|-))? ?(?:kr|NOK)"),
@@ -1505,16 +1505,44 @@ fn money(t: &str) -> String {
             return None;
         }
         let words = |n: &str| number_words("", &one_separator(n));
-        let second = c.get(4).map_or(String::new(), |n| {
+        let scale = match &c[6] {
+            "bn" => "billion",
+            "M" => "million",
+            word => word,
+        };
+        // "NOK 300 and NOK 2 million" are two amounts, each with its own size.
+        let decimals = |n: &str| n.contains(['.', ',']);
+        if c.get(3).is_some_and(|w| w.as_str() == "and")
+            && word_before(&cur, s) != "between"
+            && (c.get(4).is_some() || !decimals(&c[2]) || !decimals(&c[5]))
+        {
+            let (whole, ore) = match c[2].rsplit_once(['.', ',']) {
+                Some((w, o)) if o.len() == 2 => (w, Some(o)),
+                _ => (&c[2], None),
+            };
+            let first = kroner(whole, ore)?;
+            let second = match c.get(4) {
+                Some(code) => format!("{} {} {scale}", code.as_str().trim(), words(&c[5])),
+                None => cur[c.get(5)?.start()..e].to_string(),
+            };
+            return Some(format!("{first} and {second}"));
+        }
+        let second = c.get(5).map_or(String::new(), |n| {
             let to = if &c[3] == "and" { "and" } else { "to" };
             format!(" {to} {}", words(n.as_str()))
         });
-        let scale = if &c[5] == "bn" { "billion" } else { &c[5] };
         Some(format!("{} {}{second} {scale}", &c[1], words(&c[2])))
     });
     let cur = t.clone();
     let t = each(&cur, &r.nok_before, |c, s, e| {
-        if !free(&cur, s, e) {
+        // An amount with a size that is not read above has no ore either.
+        let after = cur[e..].trim_start_matches([' ', '\n', '-']);
+        let word: String = after.chars().take_while(|c| c.is_alphabetic()).collect();
+        let sized = matches!(
+            word.to_ascii_lowercase().as_str(),
+            "thousand" | "million" | "billion" | "trillion" | "mill" | "mrd" | "bn"
+        );
+        if sized || !free(&cur, s, e) {
             return None;
         }
         kroner(&c[1], c.get(2).map(|m| m.as_str()))
@@ -2070,7 +2098,7 @@ fn size_is_a_name(t: &str, s: usize, a: &str, b: &str, unit: &str) -> bool {
         // A version has one digit: "10-20K" is always a range.
         "k" | "K" if from >= 10.0 && to >= 10.0 => false,
         "K" | "B" => !range_may_start(t, s),
-        "M" if (from < 10.0 || a.contains('.')) && to > from * 10.0 => !range_may_start(t, s),
+        "M" if (from < 10.0 || a.contains('.')) && to > from * 50.0 => !range_may_start(t, s),
         "k" | "M" | "bn" => named_number(t, s),
         _ => false,
     }

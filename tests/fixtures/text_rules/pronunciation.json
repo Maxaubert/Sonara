@@ -1746,6 +1746,30 @@
       "fn": "pronounce",
       "input": "NOK 2.75 to NOK 3.25 billion",
       "output": "NOK two point seven five to three point two five billion"
+    },
+    {
+      "name": "two_krone_amounts_joined_by_and_stay_two",
+      "fn": "pronounce",
+      "input": "We paid NOK 300 and NOK 2 million. It costs NOK 500 and 3 million users pay it.",
+      "output": "We paid three hundred kroner and NOK two million. It costs five hundred kroner and 3 million users pay it."
+    },
+    {
+      "name": "a_krone_range_after_between_shares_its_scale",
+      "fn": "pronounce",
+      "input": "between NOK 500 and NOK 700 million",
+      "output": "between NOK five hundred and seven hundred million"
+    },
+    {
+      "name": "a_krone_range_with_a_scale_on_both_ends_has_no_ore",
+      "fn": "pronounce",
+      "input": "NOK 500 million-2 billion and NOK 2.75 million-3.25 million",
+      "output": "NOK 500 million-2 billion and NOK two point seven five million-3.25 million"
+    },
+    {
+      "name": "a_krone_range_with_spaced_groups_or_a_letter_scale_is_read_whole",
+      "fn": "pronounce",
+      "input": "NOK 1 000 to 2 000 million, NOK 500 to 1 000 million and NOK 2.75 to 3.25M",
+      "output": "NOK one thousand to two thousand million, NOK five hundred to one thousand million and NOK two point seven five to three point two five million"
     }
   ]
 }

@@ -133,6 +133,7 @@ fn a_scale_range_without_a_range_word_before_it_still_says_to() {
         // An M range is a name only with a much larger second number.
         ("we store 1-2M rows", "we store one to two million rows"),
         ("we store 1-10M rows", "we store one to ten million rows"),
+        ("we store 1-20M rows", "we store one to twenty million rows"),
         (
             "we store 50-900M rows",
             "we store fifty to nine hundred million rows",
