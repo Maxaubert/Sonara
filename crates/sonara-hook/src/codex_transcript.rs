@@ -154,8 +154,8 @@ fn agent_text(item: &Value) -> Option<String> {
 }
 
 /// Whether `script`, the JavaScript the `exec` tool runs, calls a question
-/// tool: outside its strings and comments, where the name may be what the
-/// agent searches for. `Some(false)`: it may not have got there, or have
+/// tool: outside its quotes and comments, where the name may be what the
+/// agent searches for (a template literal may hold a call). `Some(false)`: it may not have got there, or have
 /// caught the error.
 fn asks(script: &str) -> Option<bool> {
     let mut code = String::new();
@@ -166,6 +166,9 @@ fn asks(script: &str) -> Option<bool> {
                 while let Some(d) = chars.next().filter(|d| *d != c) {
                     if d == '\\' {
                         chars.next();
+                    } else if c == '`' && !d.is_whitespace() {
+                        // `${...}` in it is code, so all of it counts.
+                        code.push(d);
                     }
                 }
                 code.push(c);
@@ -192,16 +195,20 @@ fn asks(script: &str) -> Option<bool> {
 }
 
 /// Whether the output `p` is that of a question the user got. A script that
-/// still runs counts: it may wait for the answer.
+/// still runs counts: it may wait for the answer. `aborted before dispatch`:
+/// the call was dropped before it ran.
 fn was_asked(p: &Value) -> bool {
-    match p.get("output") {
-        Some(Value::Array(parts)) => {
-            !(parts.first()).is_some_and(|c| text(c, "text").starts_with("Script failed"))
-        }
-        // The answers, or `aborted by user`; anything else is an error.
-        Some(Value::String(s)) => s.starts_with('{') || s.starts_with("aborted"),
-        _ => true,
+    // A list of parts, or one string (a script that printed nothing).
+    let out = match p.get("output") {
+        Some(Value::Array(parts)) => parts.first().map_or("", |c| text(c, "text")),
+        Some(Value::String(s)) => s,
+        _ => return true,
+    };
+    if text(p, "type") == "custom_tool_call_output" {
+        return !out.starts_with("Script failed") && !out.starts_with("aborted before");
     }
+    // The answers, or `aborted by user`; anything else is an error.
+    out.starts_with('{') || out.starts_with("aborted by")
 }
 
 /// The messages of turn `turn` since its last tool result, and `TurnText`.
@@ -487,8 +494,15 @@ mod tests {
     #[test]
     fn a_question_that_failed_keeps_the_text_before_it() {
         let ask = "text(await tools.request_user_input({questions: []}))";
-        let got = before_reply_of_script(ask, script_output("Script failed"));
-        assert_eq!(got.as_deref(), Some("Soup is warm."));
+        for out in [
+            script_output("Script failed"),
+            json!("Script failed\nWall time 0.0 seconds\nOutput:\n"),
+            // Dropped before it ran, as for a message of another agent.
+            json!("aborted before dispatch"),
+        ] {
+            let got = before_reply_of_script(ask, out.clone());
+            assert_eq!(got.as_deref(), Some("Soup is warm."), "{out}");
+        }
         // The model called a tool that this session does not have, alone or
         // beside another one.
         let question = row(
@@ -531,7 +545,9 @@ mod tests {
             .join("\n");
             turn_text_from(&tail, "t1").before_reply
         };
-        assert_eq!(of("some new error").as_deref(), Some("Soup is warm."));
+        for error in ["some new error", "aborted before dispatch"] {
+            assert_eq!(of(error).as_deref(), Some("Soup is warm."), "{error}");
+        }
         for shown in [
             r#"{"answers":{}}"#,
             r#"{"accepted":true}"#,
@@ -568,11 +584,16 @@ mod tests {
         for script in [
             "text(await tools.request_user_input({questions: []}))",
             "const t = \"it's\";\nawait tools\n  .request_user_input_async({questions: []})",
+            "text(`It's: ${JSON.stringify(await tools.request_user_input({questions: []}))}`)",
         ] {
             // `running`: the script still waits for the user.
             for state in ["Script completed", "Script running with cell ID 1"] {
-                let got = before_reply_of_script(script, script_output(state));
-                assert_eq!(got, None, "{script} {state}");
+                // One that printed nothing yet has a plain string.
+                let bare = json!(format!("{state}\nWall time 0.0 seconds\nOutput:\n"));
+                for out in [script_output(state), bare] {
+                    let got = before_reply_of_script(script, out);
+                    assert_eq!(got, None, "{script} {state}");
+                }
             }
         }
     }
