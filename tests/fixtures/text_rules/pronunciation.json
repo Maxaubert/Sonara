@@ -1734,6 +1734,18 @@
       "fn": "pronounce",
       "input": "It ran on 3/16 GPUs.",
       "output": "It ran on three sixteenths G P U's."
+    },
+    {
+      "name": "a_krone_amount_with_two_dot_groups_is_no_version",
+      "fn": "pronounce",
+      "input": "NOK 1.250.000 million, NOK 1.250.000, kr. 1.250.000 each and 1.250.000 kr",
+      "output": "NOK one million two hundred and fifty thousand million, one million two hundred and fifty thousand kroner, one million two hundred and fifty thousand kroner each and one million two hundred and fifty thousand kroner"
+    },
+    {
+      "name": "a_krone_range_with_the_code_twice_shares_its_scale",
+      "fn": "pronounce",
+      "input": "NOK 2.75 to NOK 3.25 billion",
+      "output": "NOK two point seven five to three point two five billion"
     }
   ]
 }

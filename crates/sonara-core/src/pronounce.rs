@@ -911,7 +911,7 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
             r"([$£€])(\d(?:[\d,]*\d)?(?:\.\d+)?)(?:\s?(bn|million|billion|thousand|trillion|k|K|m|M|b|B)\b)?(?:\s?[-–]\s?[$£€]?(\d(?:[\d,]*\d)?(?:\.\d+)?)(?:\s?(bn|million|billion|thousand|trillion|k|K|m|M|b|B)\b)?)?",
         ),
         nok_scale: re(
-            r"(NOK|kr\.?) ?(\d{1,3}(?:[ .,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?: ?(to|and|-|–) ?(\d+(?:[.,]\d+)*))?[\s-]?((?i:thousand|million|billion|trillion|mill|mrd|bn))",
+            r"(NOK|kr\.?) ?(\d{1,3}(?:[ .,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?: ?(to|and|-|–) ?(?:(?:NOK|kr\.?) ?)?(\d+(?:[.,]\d+)*))?[\s-]?((?i:thousand|million|billion|trillion|mill|mrd|bn))",
         ),
         nok_before: re(r"(?:NOK|kr\.?) ?(\d{1,3}(?:[ .,]\d{3})+|\d+)(?:[.,](\d{2}|-))?"),
         nok_after: re(r"(\d{1,3}(?:[ .,]\d{3})+|\d+)(?:[.,](\d{2}|-))? ?(?:kr|NOK)"),
@@ -1342,6 +1342,13 @@ fn versions(t: &str) -> String {
         // `12.12.2026` is a date, not a version.
         let p: Vec<&str> = c[1].split('.').collect();
         if p.len() == 3 && p[2].len() == 4 && p[0].len() <= 2 && p[1].len() <= 2 {
+            return None;
+        }
+        // `NOK 1.250.000` and `1.250.000 kr` are amounts.
+        let before = cur[..s].trim_end().trim_end_matches('.');
+        if matches!(word_before(before, before.len()).as_str(), "nok" | "kr")
+            || matches!(next_word(&cur, e), "NOK" | "kr")
+        {
             return None;
         }
         // `section 3.2.1` numbers a part: no "version".
