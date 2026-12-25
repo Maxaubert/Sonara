@@ -155,8 +155,9 @@ fn agent_text(item: &Value) -> Option<String> {
 
 /// Whether `script`, the JavaScript the `exec` tool runs, calls a question
 /// tool: outside its strings and comments, where the name may be what the
-/// agent searches for.
-fn asks(script: &str) -> bool {
+/// agent searches for. `Some(false)`: it may not have got there, or have
+/// caught the error.
+fn asks(script: &str) -> Option<bool> {
     let mut code = String::new();
     let mut chars = script.chars().peekable();
     while let Some(c) = chars.next() {
@@ -184,27 +185,32 @@ fn asks(script: &str) -> bool {
             _ => code.push(c),
         }
     }
-    ["", "_async"]
+    let calls = ["", "_async"]
         .iter()
-        .any(|end| code.contains(&format!("tools.request_user_input{end}(")))
+        .any(|end| code.contains(&format!("tools.request_user_input{end}(")));
+    calls.then(|| !code.contains("catch") && !code.contains("typeof"))
 }
 
-/// Whether the output `p` says that its call or script failed. A script that
-/// still runs did not: it may wait for the user's answer.
-fn failed(p: &Value) -> bool {
-    let start = match p.get("output") {
-        Some(Value::Array(parts)) => parts.first().map_or("", |c| text(c, "text")),
-        _ => text(p, "output"),
-    };
-    start.starts_with("Script failed") || start.starts_with("unsupported call")
+/// Whether the output `p` is that of a question the user got. A script that
+/// still runs counts: it may wait for the answer.
+fn was_asked(p: &Value) -> bool {
+    match p.get("output") {
+        Some(Value::Array(parts)) => {
+            !(parts.first()).is_some_and(|c| text(c, "text").starts_with("Script failed"))
+        }
+        // The answers, or `aborted by user`; anything else is an error.
+        Some(Value::String(s)) => s.starts_with('{') || s.starts_with("aborted"),
+        _ => true,
+    }
 }
 
 /// The messages of turn `turn` since its last tool result, and `TurnText`.
 fn read_turn(tail: &str, turn: &str) -> (Vec<String>, TurnText) {
     let mut said: Vec<String> = Vec::new();
     let mut out = TurnText::default();
-    // The calls that ask a question and have no output yet.
-    let mut asking: Vec<&str> = Vec::new();
+    // The calls that ask a question and have no output yet, and whether
+    // they surely do.
+    let mut asking: Vec<(&str, bool)> = Vec::new();
     let rows: Vec<Value> = rows(tail).collect();
     for row in &rows {
         let Some(p) = row.get("payload") else {
@@ -237,20 +243,20 @@ fn read_turn(tail: &str, turn: &str) -> (Vec<String>, TurnText) {
             let id = text(p, "call_id");
             match text(p, "type") {
                 "function_call" if text(p, "name").starts_with("request_user_input") => {
-                    asking.push(id);
+                    asking.push((id, true));
                 }
-                "custom_tool_call" if asks(text(p, "input")) => asking.push(id),
+                "custom_tool_call" => {
+                    asking.extend(asks(text(p, "input")).map(|sure| (id, sure)));
+                }
                 "function_call_output" | "custom_tool_call_output" => {
-                    let question = asking.iter().position(|a| *a == id);
-                    if let Some(i) = question {
-                        asking.remove(i);
-                    }
+                    let question = asking.iter().position(|(a, _)| *a == id);
+                    let question = question.map(|i| asking.remove(i).1 && was_asked(p));
                     let text = (!said.is_empty()).then(|| said.join("\n\n"));
                     match question {
-                        // Never asked, so its text was not read: the agent
-                        // may ask again, with that text before it.
-                        Some(_) if failed(p) => out.before_reply = text.or(out.before_reply),
-                        Some(_) => {
+                        // Perhaps never asked and its text not read: the
+                        // agent may ask again, with that text before it.
+                        Some(false) => out.before_reply = text.or(out.before_reply),
+                        Some(true) => {
                             said.clear();
                             out.before_reply = None;
                         }
@@ -504,6 +510,34 @@ mod tests {
             }
             let got = turn_text_from(&tail, "t1").before_reply;
             assert_eq!(got.as_deref(), Some("Soup is warm."), "{tail}");
+        }
+    }
+
+    #[test]
+    fn a_question_that_may_have_failed_keeps_the_text_before_it() {
+        for script in [
+            "try { await tools.request_user_input({}) } catch (e) { text(e.message) }",
+            "if (typeof tools.request_user_input === 'function') await tools.request_user_input({})",
+        ] {
+            let got = before_reply_of_script(script, script_output("Script completed"));
+            assert_eq!(got.as_deref(), Some("Soup is warm."), "{script}");
+        }
+        let of = |out: &str| {
+            let tail = [
+                said("t1", "Soup is warm."),
+                call("request_user_input"),
+                row(json!({"type": "function_call_output", "output": out})),
+            ]
+            .join("\n");
+            turn_text_from(&tail, "t1").before_reply
+        };
+        assert_eq!(of("some new error").as_deref(), Some("Soup is warm."));
+        for shown in [
+            r#"{"answers":{}}"#,
+            r#"{"accepted":true}"#,
+            "aborted by user after 3.6s",
+        ] {
+            assert_eq!(of(shown), None, "{shown}");
         }
     }
 
