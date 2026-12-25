@@ -417,6 +417,31 @@ def test_the_wrapper_repairs_a_runtime_that_lost_sonarad(box, releases, exes):
     assert (box.dest / ph.SONARAD).is_file()
 
 
+def test_a_hook_repairs_a_runtime_that_lost_sonarad(box, releases, exes):
+    r = serve_good_release(box, releases, exes)
+    box.install(exes)
+    (box.dest / ph.SONARAD).unlink()
+    code, _ = box.launch("SessionStart", {}, NO_START)
+    assert code == 0
+    box.wait_for(lambda: (box.dest / ph.SONARAD).is_file(), what="the repair")
+    box.wait_bootstrap()
+    assert r.hits.get(ph.ZIP_NAME) == 1, r.hits
+
+
+def test_a_hook_uses_the_whole_runtime_when_a_newer_one_lost_sonarad(box, releases, exes, tmp_path):
+    r = serve_good_release(box, releases, exes)
+    box.install(exes)
+    newer = box.install(exes, "99.0.0")
+    (newer / ph.SONARAD).unlink()
+    # Only the whole one can answer.
+    (newer / ph.HOOK).write_bytes(b"not a program")
+    capture = tmp_path / "capture"
+    code, _ = box.launch("SessionStart", {}, {"SONARA_CAPTURE": str(capture), "SONARA_NO_START": "1"})
+    assert code == 0
+    assert list(capture.glob("*.json")), "the whole runtime got the event"
+    assert r.hits == {}, "nothing downloaded"
+
+
 def test_leftovers_of_a_killed_install_are_removed_by_the_next_one(box, releases, exes):
     serve_good_release(box, releases, exes)
     box.env.update(NO_START)

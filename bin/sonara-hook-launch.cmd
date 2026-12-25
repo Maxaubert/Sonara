@@ -33,7 +33,7 @@ set "B2=-1"
 set "B3=-1"
 if exist "%ROOT%" (
     for /d %%D in ("%ROOT%\*") do (
-        if exist "%%~fD\sonara-hook.exe" (
+        if exist "%%~fD\sonara-hook.exe" if exist "%%~fD\sonarad.exe" (
             call :parse_ver "%%~nxD" C1 C2 C3
             if defined C1 (
                 call :ge !C1! !C2! !C3! !W1! !W2! !W3! OK_W
