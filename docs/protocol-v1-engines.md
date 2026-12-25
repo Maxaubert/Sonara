@@ -56,8 +56,9 @@ back to the OS engine) and, once per episode, prepends a short cue:
 try again by itself (the breaker after two transient failures in a row: 30 s, doubling to 300 s,
 with no network wait meanwhile; `quota`: 10 minutes), `unavailable` while the user must change
 something (`no_key`, `auth`, `bad_voice` for that voice, `bad_config`, which another voice
-may still end, `format`). A sentence goes to
-the provider once (a 429 or 503 with a `Retry-After` of at most 1.5 s is tried once more); a longer
+may still end, `format`). The status is about the voice in use: choosing another voice ends a
+`bad_voice` status at once, and a refused preview of another voice does not change it. A sentence
+goes to the provider once (a 429 or 503 with a `Retry-After` of at most 1.5 s is tried once more); a longer
 wait the provider asks for (`Retry-After`, Gemini's `retryDelay`) is kept from the first failure on:
 nothing is sent before it ends (a rate limit up to 300 s; `quota` at least 10 minutes, up to 24
 hours) (since 0.19.0, #235). A `quota` failure is never tried again at once. For an engine with a

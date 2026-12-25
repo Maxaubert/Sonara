@@ -190,7 +190,7 @@ pub struct External {
     models: Mutex<Option<(Instant, Vec<ModelInfo>)>>,
     models_failed: Mutex<Option<Instant>>,
     /// The last chunk had no voice (none from the reader or the profile):
-    /// the status says "choose a voice" until one comes.
+    /// the status says "choose a voice" until one is picked.
     voice_missing: AtomicBool,
     clock: Clock,
     hold: Option<Arc<Hold>>,
@@ -1007,6 +1007,17 @@ impl Engine for External {
 
     fn begin(&self) {
         *self.begun.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.mark());
+    }
+
+    fn voice_in_use(&self, voice: &str) {
+        let voice = match (voice, &self.profile.voice) {
+            ("", Some(v)) => v.as_str(),
+            _ => voice,
+        };
+        if !voice.is_empty() {
+            self.voice_missing.store(false, Ordering::SeqCst);
+        }
+        self.health.voice_in_use(voice);
     }
 
     fn cancel(&self) {

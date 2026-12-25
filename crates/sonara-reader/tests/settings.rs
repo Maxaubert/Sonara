@@ -1,7 +1,7 @@
 //! `set`/`get`, `voices` and the config checks of `ReaderHandle::new`.
 mod common;
 
-use common::engines::OtherEngine;
+use common::engines::{OpenEngine, OtherEngine};
 use common::{len, play, Rig};
 use sonara_audio::{OutputCall, TestOutput};
 use sonara_engine::fake::FakeEngine;
@@ -75,6 +75,29 @@ fn a_voice_is_set_by_id_or_name_and_reaches_the_engine() {
     r.h.set(Key::Voice, Value::Text("tone".into())).unwrap();
     r.h.set(Key::Voice, Value::Null).unwrap();
     assert_eq!(r.h.get(Key::Voice).unwrap(), Value::Null);
+}
+
+#[test]
+fn the_engine_hears_which_voice_is_in_use_before_anything_is_read() {
+    let open = Arc::new(OpenEngine::new("open", 1));
+    let registry = Registry::default();
+    registry.register(open.clone()).unwrap();
+    registry.register(Arc::new(FakeEngine::new())).unwrap();
+    let mut c = Config::new(registry);
+    c.engine = Some("open".into());
+    c.voice = Some("nova".into());
+    let r = Rig::config(c);
+    r.h.set(Key::Voice, Value::Text("v2".into())).unwrap();
+    r.h.set(Key::Voice, Value::Null).unwrap();
+    r.h.set(Key::Engine, Value::Text("fake".into())).unwrap();
+    r.h.set(Key::Voice, Value::Text("tone".into())).unwrap();
+    r.h.set(Key::Engine, Value::Text("open".into())).unwrap();
+    assert_eq!(
+        *open.voices_picked.lock().unwrap(),
+        // `open` does not list `tone`: back to its default.
+        ["nova", "v2", "", ""]
+    );
+    assert!(open.voices_seen.lock().unwrap().is_empty());
 }
 
 #[test]

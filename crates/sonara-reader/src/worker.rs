@@ -266,6 +266,7 @@ struct Loop {
 impl Loop {
     fn init(&mut self, voice: Option<String>, rate: u32, volume: u8) {
         let fx = self.reader.set_voice(voice);
+        self.tell_voice();
         self.run(fx);
         let fx = self.reader.set_rate(rate);
         self.run(fx);
@@ -278,6 +279,12 @@ impl Loop {
         let fx = self.set_chunking();
         self.run(fx);
         self.synth.warm(self.engine.clone());
+    }
+
+    /// Tell the engine which voice is in use: its status is about that one.
+    fn tell_voice(&self) {
+        let voice = self.reader.state().voice.unwrap_or_default();
+        self.engine.voice_in_use(&voice);
     }
 
     /// Cut items as the current engine asks (#235), and tell the handle.
@@ -596,6 +603,9 @@ impl Loop {
                 fx
             }
         };
+        if matches!(key, Key::Voice | Key::Engine) {
+            self.tell_voice();
+        }
         self.run(fx);
         Ok(())
     }

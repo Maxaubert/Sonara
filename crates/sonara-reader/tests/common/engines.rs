@@ -399,6 +399,8 @@ pub struct OpenEngine {
     /// `Engine::input_limit` in characters.
     pub limit: usize,
     pub voices_seen: Mutex<Vec<String>>,
+    /// Every `Engine::voice_in_use`.
+    pub voices_picked: Mutex<Vec<String>>,
 }
 
 impl OpenEngine {
@@ -410,6 +412,7 @@ impl OpenEngine {
             send_mode: SendMode::Sentence,
             limit: 4096,
             voices_seen: Mutex::new(Vec::new()),
+            voices_picked: Mutex::new(Vec::new()),
         }
     }
 }
@@ -454,6 +457,10 @@ impl Engine for OpenEngine {
 
     fn accepts_unlisted_voices(&self) -> bool {
         true
+    }
+
+    fn voice_in_use(&self, voice: &str) {
+        self.voices_picked.lock().unwrap().push(voice.to_string());
     }
 }
 

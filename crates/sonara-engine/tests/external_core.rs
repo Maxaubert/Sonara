@@ -381,6 +381,50 @@ fn a_test_or_preview_of_another_voice_keeps_the_block_of_the_voice_in_use() {
 }
 
 #[test]
+fn a_refused_preview_of_another_voice_keeps_the_block_of_the_voice_in_use() {
+    let r = rig();
+    r.server.on(
+        SPEECH,
+        Route::json(
+            400,
+            r#"{"error": {"message": "bad voice", "param": "voice"}}"#,
+        ),
+    );
+    samples(&r.engine, "Hello.").unwrap();
+    hold::explicit(|| r.engine.synthesize("Hi.", "v2", 200).unwrap().count());
+    assert_eq!(r.server.count(SPEECH), 2, "the preview was sent");
+    assert_eq!(r.engine.status().reason, Some(Reason::BadVoice));
+}
+
+#[test]
+fn picking_a_working_voice_ends_the_unavailable_status_before_the_next_reading() {
+    let r = rig();
+    r.server.on(
+        SPEECH,
+        Route::json(
+            400,
+            r#"{"error": {"message": "bad voice", "param": "voice"}}"#,
+        ),
+    );
+    samples(&r.engine, "Hello.").unwrap();
+    assert_eq!(r.engine.status().readiness, Readiness::Unavailable);
+    r.engine.voice_in_use("v2");
+    assert_eq!(r.engine.status().readiness, Readiness::Ready);
+    // Back to the default, which is still refused.
+    r.engine.voice_in_use("");
+    assert_eq!(r.engine.status().reason, Some(Reason::BadVoice));
+}
+
+#[test]
+fn picking_a_voice_ends_the_choose_a_voice_status() {
+    let r = rig_with(json!({"voice": null}), true);
+    samples(&r.engine, "Hello.").unwrap();
+    assert_eq!(r.engine.status().reason, Some(Reason::BadConfig));
+    r.engine.voice_in_use("v2");
+    assert_eq!(r.engine.status().readiness, Readiness::Ready);
+}
+
+#[test]
 fn a_refused_preview_before_any_reading_shows_in_the_status() {
     let r = rig();
     r.server.on(
