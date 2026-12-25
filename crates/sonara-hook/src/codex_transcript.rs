@@ -153,16 +153,64 @@ fn agent_text(item: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
+/// Whether `script`, the JavaScript the `exec` tool runs, calls a question
+/// tool: outside its strings and comments, where the name may be what the
+/// agent searches for.
+fn asks(script: &str) -> bool {
+    let mut code = String::new();
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('"' | '\'' | '`', _) => {
+                while let Some(d) = chars.next().filter(|d| *d != c) {
+                    if d == '\\' {
+                        chars.next();
+                    }
+                }
+                code.push(c);
+            }
+            ('/', Some('/')) => {
+                chars.by_ref().find(|d| *d == '\n');
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                while let Some(d) = chars.next() {
+                    if d == '*' && chars.next_if_eq(&'/').is_some() {
+                        break;
+                    }
+                }
+            }
+            _ if c.is_whitespace() => {}
+            _ => code.push(c),
+        }
+    }
+    ["", "_async"]
+        .iter()
+        .any(|end| code.contains(&format!("tools.request_user_input{end}(")))
+}
+
+/// Whether the output `p` says that its call or script failed. A script that
+/// still runs did not: it may wait for the user's answer.
+fn failed(p: &Value) -> bool {
+    let start = match p.get("output") {
+        Some(Value::Array(parts)) => parts.first().map_or("", |c| text(c, "text")),
+        _ => text(p, "output"),
+    };
+    start.starts_with("Script failed") || start.starts_with("unsupported call")
+}
+
 /// The messages of turn `turn` since its last tool result, and `TurnText`.
 fn read_turn(tail: &str, turn: &str) -> (Vec<String>, TurnText) {
     let mut said: Vec<String> = Vec::new();
     let mut out = TurnText::default();
-    let mut asked = false;
-    for row in rows(tail) {
+    // The calls that ask a question and have no output yet.
+    let mut asking: Vec<&str> = Vec::new();
+    let rows: Vec<Value> = rows(tail).collect();
+    for row in &rows {
         let Some(p) = row.get("payload") else {
             continue;
         };
-        if let Some(p) = event(&row, "item_completed") {
+        if let Some(p) = event(row, "item_completed") {
             if text(p, "turn_id") != turn {
                 continue;
             }
@@ -170,7 +218,9 @@ fn read_turn(tail: &str, turn: &str) -> (Vec<String>, TurnText) {
                 continue;
             };
             match text(item, "type") {
-                "UserMessage" => {
+                // `HookPrompt`: another `Stop` hook sent the agent on, and
+                // the `Stop` before it read all of this.
+                "UserMessage" | "HookPrompt" => {
                     said.clear();
                     out = TurnText::default();
                 }
@@ -183,17 +233,32 @@ fn read_turn(tail: &str, turn: &str) -> (Vec<String>, TurnText) {
                 }
                 _ => {}
             }
-        } else if text(&row, "type") == "response_item" {
+        } else if text(row, "type") == "response_item" {
+            let id = text(p, "call_id");
             match text(p, "type") {
-                // `exec`'s input is a script that calls the tools.
-                "function_call" => asked = text(p, "name").starts_with("request_user_input"),
-                "custom_tool_call" => asked = text(p, "input").contains("request_user_input"),
+                "function_call" if text(p, "name").starts_with("request_user_input") => {
+                    asking.push(id);
+                }
+                "custom_tool_call" if asks(text(p, "input")) => asking.push(id),
                 "function_call_output" | "custom_tool_call_output" => {
-                    if !said.is_empty() || asked {
-                        let before = std::mem::take(&mut said).join("\n\n");
-                        out.before_reply = (!asked && !before.is_empty()).then_some(before);
+                    let question = asking.iter().position(|a| *a == id);
+                    if let Some(i) = question {
+                        asking.remove(i);
                     }
-                    asked = false;
+                    let text = (!said.is_empty()).then(|| said.join("\n\n"));
+                    match question {
+                        // Never asked, so its text was not read: the agent
+                        // may ask again, with that text before it.
+                        Some(_) if failed(p) => out.before_reply = text.or(out.before_reply),
+                        Some(_) => {
+                            said.clear();
+                            out.before_reply = None;
+                        }
+                        None => {
+                            said.clear();
+                            out.before_reply = text.or(out.before_reply);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -336,6 +401,146 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(turn_text_from(&asked, "t1").before_reply, None);
+    }
+
+    #[test]
+    fn a_turn_a_stop_hook_continued_keeps_nothing_from_before_the_continuation() {
+        // Another plugin's Stop hook sent the agent on in the same turn: the
+        // first Stop read all of this.
+        let first = [
+            said("t1", "The report."),
+            call("exec_command"),
+            output(),
+            item("t1", json!({"type": "Plan", "text": "1. Boil."})),
+            said("t1", "Done."),
+            item(
+                "t1",
+                json!({"type": "HookPrompt", "fragments": [{"text": "Run the tests."}]}),
+            ),
+        ]
+        .join("\n");
+        let next = [first.clone(), said("t1", "Fixed.")].join("\n");
+        assert_eq!(turn_text_from(&next, "t1"), TurnText::default());
+        // A tool first: the first reply is not the text before the new one.
+        let next = [first.clone(), call("exec_command"), output()].join("\n");
+        let next = [next, said("t1", "Fixed.")].join("\n");
+        assert_eq!(turn_text_from(&next, "t1"), TurnText::default());
+        // Nor the lead-in of a question.
+        let next = [first.clone(), call("request_user_input")].join("\n");
+        assert_eq!(lead_in_from(&next, "t1"), None);
+        // What the agent writes after it counts.
+        let next = [
+            first,
+            said("t1", "Two tests failed."),
+            call("exec_command"),
+            output(),
+            said("t1", "Fixed."),
+        ]
+        .join("\n");
+        let got = turn_text_from(&next, "t1").before_reply;
+        assert_eq!(got.as_deref(), Some("Two tests failed."));
+    }
+
+    fn row(p: Value) -> String {
+        json!({"type": "response_item", "payload": p}).to_string()
+    }
+    /// The text before the reply of a turn that says "Soup is warm.", then
+    /// runs `script` with the `exec` tool, which gives `out`.
+    fn before_reply_of_script(script: &str, out: Value) -> Option<String> {
+        let tail = [
+            said("t1", "Soup is warm."),
+            row(
+                json!({"type": "custom_tool_call", "name": "exec", "call_id": "c1",
+                "input": script}),
+            ),
+            row(json!({"type": "custom_tool_call_output", "call_id": "c1", "output": out})),
+            said("t1", "Done."),
+        ]
+        .join("\n");
+        turn_text_from(&tail, "t1").before_reply
+    }
+    fn script_output(state: &str) -> Value {
+        json!([{"type": "input_text", "text": format!("{state}\nWall time 0.1 seconds\nOutput:\n")},
+            {"type": "input_text", "text": "x"}])
+    }
+
+    #[test]
+    fn a_script_that_only_mentions_the_question_tool_keeps_the_text_before_it() {
+        for script in [
+            r#"text(await tools.exec_command({cmd: "rg request_user_input"}))"#,
+            r#"text(await tools.exec_command({cmd: "rg 'tools.request_user_input(' \"src\""}))"#,
+            "// tools.request_user_input({}) isn't here\ntext(1)",
+            "/* 2 * 2, tools.request_user_input({}) **/ text(1)",
+            "text(typeof tools.request_user_input)",
+        ] {
+            let got = before_reply_of_script(script, script_output("Script completed"));
+            assert_eq!(got.as_deref(), Some("Soup is warm."), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_question_that_failed_keeps_the_text_before_it() {
+        let ask = "text(await tools.request_user_input({questions: []}))";
+        let got = before_reply_of_script(ask, script_output("Script failed"));
+        assert_eq!(got.as_deref(), Some("Soup is warm."));
+        // The model called a tool that this session does not have, alone or
+        // beside another one.
+        let question = row(
+            json!({"type": "function_call", "name": "request_user_input",
+            "call_id": "q"}),
+        );
+        let refused = row(json!({"type": "function_call_output", "call_id": "q",
+            "output": "unsupported call: request_user_input"}));
+        let tool = row(json!({"type": "function_call", "name": "exec_command", "call_id": "x"}));
+        let ran = row(json!({"type": "function_call_output", "call_id": "x", "output": "ok"}));
+        for calls in [
+            vec![&question, &refused],
+            vec![&tool, &question, &ran, &refused],
+            vec![&question, &tool, &refused, &ran],
+        ] {
+            let mut tail = said("t1", "Soup is warm.");
+            for c in calls {
+                tail = [tail.as_str(), c].join("\n");
+            }
+            let got = turn_text_from(&tail, "t1").before_reply;
+            assert_eq!(got.as_deref(), Some("Soup is warm."), "{tail}");
+        }
+    }
+
+    #[test]
+    fn a_question_asked_again_after_it_failed_has_the_text_before_the_first() {
+        let ask = |id: &str| {
+            row(json!({"type": "custom_tool_call", "call_id": id,
+                "input": "await tools.request_user_input({})"}))
+        };
+        let out = |id: &str, state: &str| {
+            row(json!({"type": "custom_tool_call_output", "call_id": id,
+                "output": script_output(state)}))
+        };
+        let tail = [
+            said("t1", "Soup is warm."),
+            ask("a"),
+            out("a", "Script failed"),
+            ask("b"),
+        ]
+        .join("\n");
+        assert_eq!(lead_in_from(&tail, "t1").as_deref(), Some("Soup is warm."));
+        let tail = [tail, out("b", "Script completed"), said("t1", "Done.")].join("\n");
+        assert_eq!(turn_text_from(&tail, "t1").before_reply, None);
+    }
+
+    #[test]
+    fn a_question_a_script_asked_does_not_repeat_the_text_before_it() {
+        for script in [
+            "text(await tools.request_user_input({questions: []}))",
+            "const t = \"it's\";\nawait tools\n  .request_user_input_async({questions: []})",
+        ] {
+            // `running`: the script still waits for the user.
+            for state in ["Script completed", "Script running with cell ID 1"] {
+                let got = before_reply_of_script(script, script_output(state));
+                assert_eq!(got, None, "{script} {state}");
+            }
+        }
     }
 
     #[test]

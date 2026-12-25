@@ -245,7 +245,9 @@ form, to try a branch build in the same version folder (never during someone's s
 - Re-check on a Codex upgrade: `crates/sonara-hook/src/codex_transcript.rs` reads Codex's session
   file, whose format Codex does not call stable (recorded with 0.180.0). Look at a new file in
   `~/.codex/sessions/` for `session_meta` `source` and `originator`, `task_started` `turn_trigger`,
-  `approvals_reviewer` and `item_completed` with an `AgentMessage` or a `Plan`. When one is gone,
+  `approvals_reviewer` and `item_completed` with an `AgentMessage`, a `Plan` or a `HookPrompt` (another
+  `Stop` hook sent the agent on). An `exec` script that failed has an output that starts with
+  `Script failed`, a tool the session does not have gives `unsupported call`. When one is gone,
   replies, questions and approvals are still read; the text before a question, plans and the
   silence of `codex exec` and the desktop app depend on them.
 - Re-check on a Claude Code upgrade (#283): the hook reads a question's thinking from the
