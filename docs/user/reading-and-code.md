@@ -41,6 +41,7 @@ Sonara rewrites text into the words people say before the voice reads it. Dates 
 | `1/2`, `3/4` | one half, three quarters |
 | `$5.99`, `250 kr`, `100 USD` | five dollars and ninety nine cents, two hundred and fifty kroner, one hundred U S dollars |
 | `$1-2 million` | one to two million dollars |
+| `NOK 2.75 to 3.25 billion` | NOK two point seven five to three point two five billion |
 | `5 km`, `100 km/h`, `200ms`, `5 GB` | five kilometres, one hundred kilometres per hour, two hundred milliseconds, five gigabytes |
 | `v1.20`, `Python 3.12` | version one point twenty, Python three point twelve |
 | `12/12 tests`, `Step 1/3` | twelve of twelve tests, Step one of three |
