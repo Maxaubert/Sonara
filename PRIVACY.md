@@ -73,7 +73,8 @@ from it:
   session is one you use in the terminal and whether you or Codex's automatic reviewer answers
   approvals (for that setting the hook may look through the whole file); when the agent asks you a
   question, the text before it; at the end of a reply, the text before it and a proposed plan.
-  Codex's thinking is never read aloud.
+  Codex's thinking is never read aloud. When Codex asks you to approve
+  a command, the hook sends the reason Codex gives or the start of that command, to be read aloud.
 
 The hook stores none of this. With the troubleshooting log on, the texts it found appear in
 `hook.log` and `sonarad.log` like other text Sonara reads. In summary mode, or with a cloud voice,
