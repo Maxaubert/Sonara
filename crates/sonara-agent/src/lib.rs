@@ -987,7 +987,7 @@ impl Agent {
 
     /// Whether `shown`, a question as the terminal shows it, is one of the
     /// channel's question set.
-    pub fn asks(&self, channel: &str, shown: &str) -> bool {
+    pub fn asks(&self, channel: &str, shown: Shown) -> bool {
         self.lock().asks(channel, shown)
     }
 

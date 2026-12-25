@@ -372,6 +372,7 @@ describe("extension namespaces", () => {
     await c.agent.nextQuestion();
     await c.agent.previousQuestion();
     await c.agent.questionShown("tab-1", "Red?");
+    await c.agent.questionShown("tab-1", "", { set_index: 1, set_size: 2 });
     await c.agent.questionShown("tab-1", { review: true });
     await c.agent.setMuteLevel(2);
     await c.agent.setSummaries({ enabled: true });
@@ -397,6 +398,7 @@ describe("extension namespaces", () => {
       { type: "control", action: "next_question" },
       { type: "control", action: "previous_question" },
       { type: "question_shown", channel: "tab-1", text: "Red?" },
+      { type: "question_shown", channel: "tab-1", text: "", set_index: 1, set_size: 2 },
       { type: "question_shown", channel: "tab-1", review: true },
       { type: "set", key: "mute_level", value: 2 },
       { type: "set", key: "summaries", value: { enabled: true } },

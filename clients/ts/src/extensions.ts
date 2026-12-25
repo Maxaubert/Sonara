@@ -163,6 +163,9 @@ export class AgentApi {
    * `question_shown` (protocol 1.12, #323): the terminal shows `text`, a
    * question of the session's set as on screen, or with `{ review: true }`
    * the review of the answers. Reply: `moved`, `question`, `of`.
+   * `extra.set_index` (0-based) and `extra.set_size` (protocol 1.17, runtime
+   * 0.40.0) find the question by its number; `text` may then be a part of
+   * it or `""`.
    */
   questionShown(channel: string, text: string | { review: true }, extra: Extra = {}): Promise<Reply> {
     const shown = typeof text === "string" ? { text } : { review: true };

@@ -130,7 +130,10 @@ class Agent:
                        **extra: Any) -> dict:
         """``question_shown`` (protocol 1.12, #323): the terminal shows ``text``, a
         question of the session's set as on screen, or with ``review=True`` the
-        review of the answers. Reply: ``moved``, ``question``, ``of``."""
+        review of the answers. Reply: ``moved``, ``question``, ``of``.
+        ``set_index`` (0-based) and ``set_size`` (protocol 1.17, runtime
+        0.40.0) find the question by its number; ``text`` may then be a part
+        of it or ``""``."""
         shown = {"review": True} if review else {"text": text}
         return self._send("question_shown", _defined({**extra, "channel": channel, **shown}))
 

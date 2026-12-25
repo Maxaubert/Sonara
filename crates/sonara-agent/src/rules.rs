@@ -544,10 +544,17 @@ struct ReadSet {
 }
 
 /// What the terminal shows of a question set (#323): a question's text,
-/// or the review screen after the last question.
+/// its place in the set too, or the review screen after the last question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shown<'a> {
     Text(&'a str),
+    /// Question `index` (0-based) of `size`: in a set of that size the
+    /// number tells the question, not `text` (a part of it, or nothing).
+    Numbered {
+        index: usize,
+        size: usize,
+        text: &'a str,
+    },
     Review,
 }
 
@@ -804,6 +811,17 @@ fn match_text(texts: &[Option<String>], shown: &str) -> Option<usize> {
                     .position(|t| t.as_deref().is_some_and(|t| t.starts_with(&s)))
             })?
         })
+}
+
+/// Which question of the set `texts` the screen shows.
+fn find_shown(texts: &[Option<String>], shown: Shown) -> Option<usize> {
+    match shown {
+        Shown::Numbered { index, size, .. } if size == texts.len() => {
+            texts.get(index)?.as_ref().map(|_| index)
+        }
+        Shown::Numbered { text, .. } | Shown::Text(text) => match_text(texts, text),
+        Shown::Review => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2729,8 +2747,8 @@ impl Rules {
                     q.reviewed = true;
                     ShownMove::Review
                 }),
-                Shown::Text(s) => {
-                    let k = match_text(&q.texts, s)?;
+                _ => {
+                    let k = find_shown(&q.texts, shown)?;
                     if k == q.current || q.entry.is_none() {
                         return None;
                     }
@@ -2749,8 +2767,8 @@ impl Rules {
                     ShownMove::Review
                 })
             }
-            Shown::Text(s) => {
-                let k = match_text(&r.texts, s)?;
+            _ => {
+                let k = find_shown(&r.texts, shown)?;
                 let entry = r.entries[k]?;
                 // The first report starts following the screen; the
                 // question already current is not a move.
@@ -2801,12 +2819,12 @@ impl Rules {
     }
 
     /// Whether `shown` is a question of the channel's set.
-    pub fn asks(&self, channel: &str, shown: &str) -> bool {
+    pub fn asks(&self, channel: &str, shown: Shown) -> bool {
         self.turns.get(channel).is_some_and(|c| {
             let texts = c.questions.as_ref().map(|q| &q.texts);
             texts
                 .or(c.read_set.as_ref().map(|r| &r.texts))
-                .is_some_and(|t| match_text(t, shown).is_some())
+                .is_some_and(|t| find_shown(t, shown).is_some())
         })
     }
 

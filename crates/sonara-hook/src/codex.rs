@@ -11,7 +11,8 @@
 //! - `PermissionRequest` also runs when the automatic reviewer decides;
 //! - sessions share a background server and their hooks get **its**
 //!   environment, so the tab id there may be another tab's: `host_tab` is
-//!   never sent (`question_shown` finds the session by the question's text);
+//!   never sent (`question_shown` finds the session by the question's text or
+//!   its number);
 //! - `codex exec`, the desktop app and subagents run the same hooks. Only
 //!   the session in the terminal speaks (and a subagent's approval, which
 //!   the user must give).

@@ -949,3 +949,54 @@ def test_a_set_an_ended_session_left_open_does_not_hide_the_one_on_screen(rt):
                "options": ["Yes"], "set_index": i, "set_size": 2})
     r = ok(c, {"type": "question_shown", "host_tab": "tab-1", "text": "Which bowl?"})
     assert (r["moved"], r["channel"], r["question"]) == (True, "codex", 2)
+
+
+def test_question_shown_finds_the_question_by_its_number(rt):
+    # Protocol 1.17: a terminal that shows a part of a question, or words that
+    # cannot be told from its options, still knows which one it is.
+    c = agent_client(rt)
+    ask_set(c, "a", 3)
+    assert heard(c, 1)[0][0] == "Question 1 of 3."
+
+    def shown(**m):
+        return ok(c, {"type": "question_shown", "channel": "a", **m})
+
+    r = shown(text="", set_index=2, set_size=3)
+    assert (r["moved"], r["question"], r["of"]) == (True, 3, 3)
+    assert heard(c, 1)[0][0] == "Question 3 of 3."
+    r = shown(text="Not its words", set_index=1, set_size=3)
+    assert (r["moved"], r["question"]) == (True, 2)
+    assert shown(text="", set_index=1, set_size=3)["moved"] is False, "the current one"
+    # A set of another size: the text decides, and an empty one is no question's.
+    assert shown(text="", set_index=0, set_size=2)["moved"] is False
+    r = shown(text="Pick 3?", set_index=0, set_size=2)
+    assert (r["moved"], r["question"]) == (True, 3)
+    assert shown(text="")["moved"] is False, "no number"
+    for bad in ({"set_index": 0}, {"set_size": 3}, {"set_index": 3, "set_size": 3},
+                {"set_index": -1, "set_size": 3}, {"set_index": 0, "set_size": 101}):
+        r = c.request({"type": "question_shown", "channel": "a", "text": "Pick 1?", **bad})
+        assert r["error"]["code"] == "E_BAD_REQUEST", bad
+    r = c.request({"type": "question_shown", "channel": "a", "set_index": 0, "set_size": 3})
+    assert r["error"]["code"] == "E_BAD_REQUEST", "the text is empty, not left out"
+
+
+def test_question_shown_with_a_number_only_takes_the_one_session_it_fits(rt):
+    c = agent_client(rt)
+
+    def shown(text, i, n):
+        return ok(c, {"type": "question_shown", "host_tab": "tab-1", "text": text,
+                      "set_index": i, "set_size": n})
+
+    ok(c, {"type": "channel_open", "channel": "codex"})
+    ask_set(c, "codex", 3)
+    r = shown("", 1, 3)
+    assert (r["moved"], r["channel"], r["question"]) == (True, "codex", 2)
+    assert shown("", 0, 2)["moved"] is False, "no set of that size"
+    # A set an ended session left open in the tab: only words tell them apart.
+    ok(c, {"type": "channel_open", "channel": "ended", "host_tab": "tab-1"})
+    for i in range(3):
+        ok(c, {"type": "ask", "channel": "ended", "kind": "question", "text": f"Old {i + 1}?",
+               "options": ["Yes"], "set_index": i, "set_size": 3})
+    assert shown("", 2, 3)["moved"] is False, "two sessions fit"
+    r = shown("Pick 3?", 2, 3)
+    assert (r["moved"], r["channel"], r["question"]) == (True, "codex", 3)
