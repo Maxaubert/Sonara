@@ -247,12 +247,28 @@ fn the_command_of_a_tool_is_never_in_the_log_even_when_it_is_read_aloud() {
     c.request(tool.clone());
     c.request(json!({"type": "turn_start", "channel": "c1"}));
     c.request(json!({"type": "set", "key": "mute_level", "value": 1}));
-    c.request(tool);
-    let log = wait_log(&rt, "the dropped and the stored tool", |t| {
+    c.request(tool.clone());
+    wait_log(&rt, "the dropped and the stored tool", |t| {
         has_line(t, |l| l.starts_with("drop ") && l.contains("kind=tool"))
             && has_line(t, |l| {
                 l.starts_with("agent tool") && l.contains("store kind=tool")
             })
+    });
+    // The stored one read by Up, and one of a muted session that closes.
+    let reads = |t: &str| t.matches("read text item=").count();
+    let before = reads(&log_text(&rt.home));
+    c.request(json!({"type": "set", "key": "mute_level", "value": 0}));
+    c.request(json!({"type": "control", "action": "restart", "channel": "c1"}));
+    wait_log(&rt, "the stored tool read", |t| reads(t) > before);
+    c.request(
+        json!({"type": "set", "key": "channel_prefs", "value": {"channel": "c1", "muted": true}}),
+    );
+    c.request(tool);
+    c.request(json!({"type": "channel_close", "channel": "c1"}));
+    let log = wait_log(&rt, "the tool of the closed session", |t| {
+        has_line(t, |l| {
+            l.starts_with("drop ") && l.contains("kind=tool") && l.contains("reason=closed")
+        })
     });
     assert!(has_line(&log, |l| l.starts_with("in {")
         && l.contains(r#""type":"tool""#)));
