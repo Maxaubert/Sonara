@@ -57,7 +57,7 @@ def find_runtime() -> Optional[Path]:
     env = os.environ.get("SONARAD")
     if env:
         return Path(env) if Path(env).is_file() else None
-    exe = REPO / "target" / "release" / f"sonarad{EXE}"
+    exe = REPO / (os.environ.get("CARGO_TARGET_DIR") or "target") / "release" / f"sonarad{EXE}"
     return exe if exe.is_file() else None
 
 
