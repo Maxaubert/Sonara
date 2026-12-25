@@ -33,14 +33,8 @@ impl Server {
             // The channels the user muted stay muted (#196).
             channels_ext::apply_mutes(&ch, &self.store);
             if let Some(log) = self.log.clone() {
-                let origins = self.origins.clone();
                 ch.on_drop(Some(Arc::new(move |d: &sonara_channels::Dropped| {
-                    let origin = origins.get(d.entry);
-                    log(&trace_log::drop_line(
-                        d,
-                        origin.as_ref(),
-                        trace_log::debug(),
-                    ));
+                    log(&trace_log::drop_line(d, trace_log::debug()));
                 })));
             }
             let _ = self.channels.set(ch);
@@ -68,15 +62,7 @@ impl Server {
                 Err(e) => return Err(engine(e.to_string())),
             };
             if let Some(log) = self.log.clone() {
-                let origins = self.origins.clone();
                 agent.on_trace(Some(Arc::new(move |t: &sonara_agent::Trace| {
-                    match &t.what {
-                        sonara_agent::Traced::Spoken { kind, entry, .. }
-                        | sonara_agent::Traced::Stored { kind, entry, .. } => {
-                            origins.record(*entry, kind, &t.source);
-                        }
-                        _ => {}
-                    }
                     log(&trace_log::agent_line(t, trace_log::debug()));
                 })));
             }

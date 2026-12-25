@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import os
 import re
 import sys
 import tarfile
@@ -237,7 +238,8 @@ def main(argv=None) -> int:
         print(merge_sums(args.merge, args.out))
         return 0
     platform = args.platform or host_platform()
-    exe = args.exe or REPO / "target" / "release" / PLATFORMS[platform].exes[0]
+    target = REPO / (os.environ.get("CARGO_TARGET_DIR") or "target")
+    exe = args.exe or target / "release" / PLATFORMS[platform].exes[0]
     path = build_archive(exe, args.out, workspace_version(), platform)
     write_sums([path], args.out)
     print(path)

@@ -80,7 +80,7 @@
 //! only locks below `state` (its earcon schedule and player, the reader).
 pub mod router;
 
-pub use router::{Channel, Entry, Feed, Policy, Resolved, Router};
+pub use router::{Channel, Entry, Feed, Origin, Policy, Resolved, Router};
 pub use sonara_reader::{Control, ItemId, ItemVoice, QueueMode, ReaderHandle};
 
 use sonara_reader::{Event, ItemPhase};
@@ -161,6 +161,8 @@ pub struct Dropped {
     pub reason: String,
     /// The reader item cut while it was being read, if the entry was.
     pub item: Option<ItemId>,
+    /// What it is; `None` for a host's own text.
+    pub origin: Option<Origin>,
 }
 
 /// The hook of `Channels::on_drop`.
@@ -175,6 +177,8 @@ pub struct Tag {
     pub announcement: bool,
     /// The channel entry it reads (`None` for an announcement).
     pub entry: Option<u64>,
+    /// What that entry is; `None` for a host's own text.
+    pub origin: Option<Origin>,
 }
 
 /// The item this driver fed and is waiting for.
@@ -187,6 +191,8 @@ struct InFlight {
     /// Its text (for `on_drop`: a replace can drop the entry from the
     /// batch while it is read).
     text: String,
+    /// What it is (`Entry::origin`).
+    origin: Option<Origin>,
 }
 
 struct State {
@@ -345,8 +351,9 @@ pub struct Spoken {
 }
 
 /// How L3's text is pushed (`add_with`, `store`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Agent {
+    origin: Origin,
     decision: bool,
     heard: bool,
 }
@@ -487,17 +494,28 @@ impl Channels {
     }
 
     /// Append `text` to `channel` (opened with the defaults if needed)
-    /// under the gates: L3's prose and decisions. A channel the focus-only
+    /// under the gates, as L3's prose. A channel the focus-only
     /// gate holds back keeps it until it is focused or authorized. The
     /// text joins the channel's agent batch (router docs, #243).
     pub fn add(&self, channel: &str, text: &str) -> Result<Spoken> {
-        self.add_with(channel, text, false)
+        let origin = Origin {
+            kind: "prose",
+            source: "add".into(),
+        };
+        self.add_with(channel, text, origin, false)
     }
 
-    /// `add`, with `decision` marking the entry as a decision (it leaves
-    /// the batch with `drop_decisions`).
-    pub fn add_with(&self, channel: &str, text: &str, decision: bool) -> Result<Spoken> {
+    /// `add` for text of any `origin`, with `decision` marking the entry as
+    /// a decision (it leaves the batch with `drop_decisions`).
+    pub fn add_with(
+        &self,
+        channel: &str,
+        text: &str,
+        origin: Origin,
+        decision: bool,
+    ) -> Result<Spoken> {
         let agent = Agent {
+            origin,
             decision,
             heard: false,
         };
@@ -516,8 +534,15 @@ impl Channels {
     /// and nothing is synthesized, now or on unmute; `next_channel` or a
     /// restart reads the batch with it. When the channel has unread
     /// entries (a replay in progress) it is appended unread instead.
-    pub fn store(&self, channel: &str, text: &str, decision: bool) -> Result<Spoken> {
+    pub fn store(
+        &self,
+        channel: &str,
+        text: &str,
+        origin: Origin,
+        decision: bool,
+    ) -> Result<Spoken> {
         let agent = Agent {
+            origin,
             decision,
             heard: true,
         };
@@ -581,13 +606,16 @@ impl Channels {
             };
             report(&st, channel, unread(&st, channel), why, None);
         }
-        let entry = match agent {
+        let entry = match &agent {
             Some(a) => st.router.append(channel, text, a.decision, a.heard),
             None => st
                 .router
                 .push_with(channel, text, label, replace, interrupt),
         }
         .ok_or_else(|| Error::UnknownChannel(channel.to_string()))?;
+        if let Some(a) = agent {
+            st.router.set_origin(channel, entry, a.origin);
+        }
         if authorize {
             st.router.authorize(channel);
         }
@@ -1172,6 +1200,7 @@ fn cut_entry(st: &State, channel: &str) -> Option<(ItemId, Entry)> {
         id: f.entry?,
         text: f.text.clone(),
         label: None,
+        origin: f.origin.clone(),
     };
     Some((f.id, e))
 }
@@ -1190,6 +1219,7 @@ fn report(st: &State, channel: &str, entries: Vec<Entry>, reason: &str, item: Op
             text: e.text,
             reason: reason.to_string(),
             item,
+            origin: e.origin,
         });
     }
 }
@@ -1270,7 +1300,7 @@ impl Inner {
             let Some(feed) = st.router.next_feed() else {
                 return Ok(None);
             };
-            let (channel, entry, text, label, voice) = match feed {
+            let (channel, entry, origin, text, label, voice) = match feed {
                 Feed::Announce {
                     channel,
                     label,
@@ -1301,14 +1331,21 @@ impl Inner {
                         });
                     }
                     let voice = st.config.announce_voice.clone();
-                    (channel, None, text, label, voice)
+                    (channel, None, None, text, label, voice)
                 }
                 Feed::Entry { channel, entry } => {
                     let label = entry
                         .label
                         .clone()
                         .or_else(|| st.router.channel(&channel).and_then(|c| c.label.clone()));
-                    (channel, Some(entry.id), entry.text, label, None)
+                    (
+                        channel,
+                        Some(entry.id),
+                        entry.origin,
+                        entry.text,
+                        label,
+                        None,
+                    )
                 }
             };
             let host_tab = st.router.channel(&channel).and_then(|c| c.host_tab.clone());
@@ -1334,6 +1371,7 @@ impl Inner {
                     host_tab,
                     announcement: entry.is_none(),
                     entry,
+                    origin: origin.clone(),
                 },
             ));
             let f = InFlight {
@@ -1341,6 +1379,7 @@ impl Inner {
                 channel,
                 entry,
                 text,
+                origin,
             };
             st.in_flight = Some(f.clone());
             return Ok(Some(f));

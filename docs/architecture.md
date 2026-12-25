@@ -186,7 +186,7 @@ Host locks in `sonarad` are taken at the start of handling a request, before any
 - `enabling`: one extension enabled at a time.
 - `SystemExt::transition` then `holds`: arming and disarming the `system` extension.
 - Leaf locks, taken last and held briefly: the `Store` (`config.json` writes), `engines/`
-  registries and entries, the engine name, `Origins`, the cue queue, the log folder's OS lock.
+  registries and entries, the engine name, the cue queue, the log folder's OS lock.
 
 ## External engines
 

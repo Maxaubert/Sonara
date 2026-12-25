@@ -97,7 +97,9 @@ tar.gz into a temp `HOME` (so under a path with a space); macOS-only cases check
 signature, an ad-hoc (not Developer ID) signature, a missing macOS asset (404) and a `file://`
 mirror behave. The plugin harness sets `SONARA_CODESIGN_REQUIREMENT=-` (integrity only), since the
 test builds carry the linker's ad-hoc signature. A lone stale
-`target/release/sonarad.exe` can shadow the debug build: `trash` it first.
+`target/release/sonarad.exe` can shadow the debug build: `trash` it first. With `CARGO_TARGET_DIR`
+set, the gate script, the suites and the packaging scripts look there instead of in `target/`; give
+`runtime_dlls.py stage` that folder by hand.
 
 ### macOS: the release archive end to end (local, headless)
 

@@ -36,18 +36,24 @@ impl Server {
             } else {
                 engines.default_engine()
             };
-            let mut set = Map::new();
-            set.insert("key".into(), json!("engine"));
-            set.insert("value".into(), json!(value));
-            self.set(&set)?;
+            self.switch_engine(value)?;
         }
         let mut f = engines.list(&self.current_engine());
         f.insert("problems".into(), json!(done.problems));
         Ok((f, After::Nothing))
     }
 
+    /// `set engine`, saved like any `set`.
+    fn switch_engine(&self, id: &str) -> Result<(), Failure> {
+        let mut set = Map::new();
+        set.insert("key".into(), json!("engine"));
+        set.insert("value".into(), json!(id));
+        self.set(&set).map(|_| ())
+    }
+
     /// `engine_remove` `{engine, forget_key?}`: a current engine is switched
-    /// to the default choice first (saved like any `set`).
+    /// to the default choice once the removal is saved, so a failed save
+    /// changes neither the engine nor the voice.
     pub(super) fn engine_remove(
         &self,
         engines: &Engines,
@@ -61,15 +67,17 @@ impl Server {
         if !engines.contains(id) {
             return Err(Failure::new(Code::NotFound, format!("no engine '{id}'")));
         }
-        // Refused before the switch, not after it.
-        engines.check_file()?;
-        if current == id {
-            let mut set = Map::new();
-            set.insert("key".into(), json!("engine"));
-            set.insert("value".into(), json!(engines.default_engine()));
-            self.set(&set)?;
+        let move_off = || match current == id {
+            true => self.switch_engine(engines.default_engine()),
+            false => Ok(()),
+        };
+        if let Err(e) = engines.remove_with(id, forget_key, move_off) {
+            // The user took it out of the file: it is gone all the same.
+            if engines.get(id).is_none() {
+                move_off()?;
+            }
+            return Err(e);
         }
-        engines.remove(id, forget_key)?;
         let mut f = Map::new();
         f.insert("removed".into(), json!(id));
         f.insert("engine".into(), json!(self.current_engine()));

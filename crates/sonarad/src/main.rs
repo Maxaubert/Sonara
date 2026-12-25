@@ -493,7 +493,6 @@ async fn run(
             tags.upgrade()
                 .and_then(|s| s.channels().and_then(|c| c.tag(id)))
         }),
-        server.origins(),
     );
     if let Some(s) = server.system() {
         support_log::watch_cues(home, s.cues());

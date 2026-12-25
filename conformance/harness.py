@@ -87,11 +87,16 @@ def quiet(c, seconds=0.6, take=_state_only):
             assert e["now_playing"] is None, e
 
 
+def target_dir() -> Path:
+    """Where cargo builds: ``$CARGO_TARGET_DIR``, else ``target``."""
+    return REPO / (os.environ.get("CARGO_TARGET_DIR") or "target")
+
+
 def find_sonarad() -> Path | None:
     env = os.environ.get("SONARAD")
     if env:
         return Path(env)
-    found = [REPO / "target" / p / f"sonarad{EXE}" for p in ("release", "debug")]
+    found = [target_dir() / p / f"sonarad{EXE}" for p in ("release", "debug")]
     found = [p for p in found if p.is_file()]
     if not found:
         return None
@@ -103,7 +108,7 @@ def find_hook() -> Path | None:
     env = os.environ.get("SONARA_HOOK")
     if env:
         return Path(env)
-    found = [REPO / "target" / p / f"sonara-hook{EXE}" for p in ("release", "debug")]
+    found = [target_dir() / p / f"sonara-hook{EXE}" for p in ("release", "debug")]
     found = [p for p in found if p.is_file()]
     if not found:
         return None

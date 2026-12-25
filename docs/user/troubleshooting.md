@@ -133,7 +133,7 @@ All logs are in `%LOCALAPPDATA%\Sonara\logs\` (on macOS `~/Library/Application S
 
 Older parts are kept as `sonarad.1.log`, `sonarad.2.log` and so on. A file rolls over at about 1 MB. All logs together stay under 10 MB, and the oldest go first.
 
-**The Troubleshooting log setting.** The System page has a switch for the extra detail (key `debug_log`; it is on by default for now). With it on, `sonarad.log` also shows what came in, what Sonara decided and why, and the exact text read. That text comes from your sessions. Turn it off to keep text out of the logs. What each file holds: [PRIVACY.md](../../PRIVACY.md).
+**The Troubleshooting log setting.** The System page has a switch for the extra detail (key `debug_log`; it is on by default for now). With it on, `sonarad.log` also shows what came in, what Sonara decided and why, and the exact text read (a tool that is announced is named without its command). That text comes from your sessions. Turn it off to keep text out of the logs. What each file holds: [PRIVACY.md](../../PRIVACY.md).
 
 **How to read `sonarad.log`.** Each line starts with a UTC time. Useful lines:
 
