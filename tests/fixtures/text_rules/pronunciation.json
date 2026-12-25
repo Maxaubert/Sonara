@@ -1644,6 +1644,54 @@
       "fn": "pronounce",
       "input": "due 12/31 of this year",
       "output": "due the thirty first of December of this year"
+    },
+    {
+      "name": "a_krone_amount_before_a_scale_word_keeps_its_decimals",
+      "fn": "pronounce",
+      "input": "The deal is worth NOK 2.75 billion, or NOK 2,75 billion, kr 3.50 million, NOK 2 billion and NOK 2.5 million.",
+      "output": "The deal is worth NOK two point seven five billion, or NOK two point seven five billion, kr three point five zero million, NOK two billion and NOK two point five million."
+    },
+    {
+      "name": "a_krone_amount_before_another_word_has_ore",
+      "fn": "pronounce",
+      "input": "NOK 2.75 each and kr 1 299 000 a year",
+      "output": "two kroner seventy five each and one million two hundred and ninety nine thousand kroner a year"
+    },
+    {
+      "name": "a_spaced_percent_after_a_name_at_the_start_is_no_range",
+      "fn": "pronounce",
+      "input": "Windows 10 - 20% faster.",
+      "output": "Windows 10 - twenty percent faster."
+    },
+    {
+      "name": "a_spaced_percent_after_a_lowercase_name_is_no_range",
+      "fn": "pronounce",
+      "input": "on iPhone 15 - 20% off",
+      "output": "on iPhone 15 - twenty percent off"
+    },
+    {
+      "name": "a_spaced_percent_range_after_a_range_word_says_to",
+      "fn": "pronounce",
+      "input": "About 10 - 20% more, from 10 - 20%, and it is 10 – 20% faster.",
+      "output": "About ten to twenty percent more, from ten to twenty percent, and it is ten to twenty percent faster."
+    },
+    {
+      "name": "a_count_of_any_plural_after_on_is_not_a_month_first_date",
+      "fn": "pronounce",
+      "input": "It failed on 3/20 prompts, on 4/18 hosts and on 5/24 PRs.",
+      "output": "It failed on three of twenty prompts, on four of eighteen hosts and on five of twenty four P R's."
+    },
+    {
+      "name": "a_month_first_date_may_be_followed_by_a_word_in_s",
+      "fn": "pronounce",
+      "input": "The call on 3/20 was short, and it is due 12/31 unless it rains.",
+      "output": "The call on the twentieth of March was short, and it is due the thirty first of December unless it rains."
+    },
+    {
+      "name": "numbers_in_bengali_thai_and_tamil_digits_are_said_in_a_percent_or_measure",
+      "fn": "pronounce",
+      "input": "৫০%, ๕๐ GB and ௫௦%",
+      "output": "fifty percent, fifty gigabytes and fifty percent"
     }
   ]
 }
