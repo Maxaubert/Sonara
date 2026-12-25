@@ -29,7 +29,7 @@
 //! - `read drop item=<id> ... unread`: an item the reader dropped from its
 //!   queue without reading it (replaced, stopped, nothing speakable).
 use crate::home::Home;
-use crate::trace_log::{text_field, Origins};
+use crate::trace_log::{entry_text, Origins};
 use sonara_channels::Tag;
 use sonara_engine::{EngineStatus, Readiness};
 use sonara_reader::{Event, ItemId, ItemPhase, ReaderHandle};
@@ -179,7 +179,7 @@ pub fn read_text_line(
         value(session),
         value(from),
         chunks.len(),
-        text_field(&chunks.join(" "), debug)
+        entry_text(kind, &chunks.join(" "), debug)
     )
 }
 

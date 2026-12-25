@@ -70,7 +70,8 @@
 //! `<home>\logs\hook.log` (`sonara_log`: the folder's 10 MB budget, oldest
 //! first out): the event, the outcome (`sent`, `started`, `dropped`,
 //! `nothing to send`), the time it took, the messages sent and the raw
-//! payload (a string field over `FIELD_MAX` clipped). With `debug_log`
+//! payload (a string field over `FIELD_MAX` clipped), never a tool's
+//! command (`slim_tool_input`, `slim_background`). With `debug_log`
 //! off in `config.json` the payload and the messages' text are left out.
 //! The log never holds up or fails the hook: the lock is waited for
 //! `LOG_WAIT` at most and every error is ignored.
@@ -696,6 +697,29 @@ pub fn slim_tool_input(payload: &mut Value) {
     }
 }
 
+/// `Stop` lists what still runs in the background, with whole shell
+/// commands and prompts: every text but these fields is omitted.
+fn slim_background(payload: &mut Value) {
+    const KEPT: &[&str] = &["id", "type", "status", "schedule"];
+    for key in ["background_tasks", "session_crons"] {
+        let Some(Value::Array(items)) = payload.get_mut(key) else {
+            continue;
+        };
+        for item in items {
+            let Value::Object(o) = item else {
+                *item = json!("[omitted]");
+                continue;
+            };
+            for (k, v) in o.iter_mut() {
+                let plain = v.is_null() || v.is_boolean() || v.is_number();
+                if !plain && !KEPT.contains(&k.as_str()) {
+                    *v = json!("[omitted]");
+                }
+            }
+        }
+    }
+}
+
 /// The log line of one invocation (module docs). `raw` is stdin as read;
 /// `outcome` what became of the messages.
 pub fn log_line(
@@ -741,20 +765,23 @@ pub fn log_line(
     }
     if debug {
         let mut sent = Value::Array(msgs.to_vec());
+        for m in sent.as_array_mut().into_iter().flatten() {
+            if let (true, Some(o)) = (m["type"] == "tool", m.as_object_mut()) {
+                o.remove("summary"); // it may be a shell command
+            }
+        }
         scrub(&mut sent);
         line.push_str(&format!(" sent={sent}"));
         match payload {
             Some(mut p) => {
                 slim_tool_input(&mut p);
+                slim_background(&mut p);
                 scrub(&mut p);
                 line.push_str(&format!(" payload={p}"));
             }
             None if raw.is_empty() => line.push_str(" payload=none"),
-            None => {
-                let text = String::from_utf8_lossy(raw);
-                let text = sonara_log::clip(&text, FIELD_MAX).into_owned();
-                line.push_str(&format!(" raw={}", Value::String(text)));
-            }
+            // Not JSON: nothing tells a command in it from other text.
+            None => line.push_str(&format!(" raw_bytes={}", raw.len())),
         }
     } else {
         let types: Vec<&str> = msgs
@@ -1117,6 +1144,53 @@ mod tests {
             "{line}"
         );
         assert!(line.contains(r#""api_key":"[redacted]""#), "{line}");
+    }
+
+    #[test]
+    fn the_log_keeps_no_command_of_the_tool_message_it_sent() {
+        let claude = json!({"session_id": "s1", "tool_name": "Bash",
+            "tool_input": {"command": "deploy --to private-host"}});
+        let agy = json!({"conversationId": "s1", "toolCall": {"name": "run_command",
+            "args": {"CommandLine": "deploy --to private-host"}}});
+        for (payload, msgs) in [
+            (&claude, map_event("ToolNotice", &claude, &|_| None)),
+            (&agy, agy::map_event("PreToolUse", &agy, &|_| None)),
+        ] {
+            let tool = msgs.iter().find(|m| m["type"] == "tool").expect("a tool");
+            assert_eq!(
+                tool["summary"], "deploy --to private-host",
+                "sent as before"
+            );
+            let raw = payload.to_string();
+            let line = log_line("E", raw.as_bytes(), &msgs, "sent", Duration::ZERO, true);
+            assert!(!line.contains("private-host"), "{line}");
+            assert!(line.contains(r#""type":"tool""#), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_log_keeps_no_command_of_a_background_task() {
+        let raw = json!({
+            "session_id": "s1",
+            "last_assistant_message": "It runs.",
+            "background_tasks": [{"id": "b1", "type": "shell", "status": "running",
+                "description": "Deploy to private-host", "command": "deploy --to private-host"}],
+            "session_crons": [{"id": "c1", "schedule": "0 9 * * *", "prompt": "check private-host"}],
+        })
+        .to_string();
+        let line = log_line("Stop", raw.as_bytes(), &[], "sent", Duration::ZERO, true);
+        assert!(!line.contains("private-host"), "{line}");
+        for kept in ["It runs.", "b1", "shell", "running", "0 9 * * *"] {
+            assert!(line.contains(kept), "{kept}: {line}");
+        }
+    }
+
+    #[test]
+    fn the_log_keeps_no_command_of_a_payload_that_is_cut_short() {
+        let raw = br#"{"tool_name": "Bash", "tool_input": {"command": "deploy --to priv"#;
+        let line = log_line("ToolNotice", raw, &[], "sent", Duration::ZERO, true);
+        assert!(!line.contains("deploy"), "{line}");
+        assert!(line.contains(&format!("raw_bytes={}", raw.len())), "{line}");
     }
 
     #[test]

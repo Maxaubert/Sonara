@@ -26,6 +26,7 @@
 //! **Privacy.** With the setting `debug_log` off (`set_debug(false)`) no
 //! text, payload or option label is written: the lines keep their fixed
 //! fields only. It is on by default for now (the user's choice, #219).
+//! The text of a tool announcement is never written (`entry_text`).
 use serde_json::{json, Map, Value};
 use sonara_agent::{Trace, Traced};
 use sonara_channels::Dropped;
@@ -66,6 +67,13 @@ pub fn text_field(text: &str, debug: bool) -> String {
         .filter(|c| !('\u{E000}'..='\u{E002}').contains(c))
         .collect();
     format!(" text={}", Value::String(mask(&text).into_owned()))
+}
+
+/// `text_field` of a channel entry's text. A `tool` announcement may be a
+/// shell command, which is never kept, also when it is read aloud
+/// (PRIVACY.md).
+pub fn entry_text(kind: &str, text: &str, debug: bool) -> String {
+    text_field(text, debug && kind != "tool")
 }
 
 /// What produced a channel entry: its kind (`prose`, `question`, ...)
@@ -132,7 +140,7 @@ pub fn agent_line(t: &Trace, debug: bool) -> String {
             waits
                 .map(|w| format!(" waits={}", value(w)))
                 .unwrap_or_default(),
-            text_field(text, debug)
+            entry_text(kind, text, debug)
         ),
         Traced::Stored {
             kind,
@@ -143,7 +151,7 @@ pub fn agent_line(t: &Trace, debug: bool) -> String {
         } => format!(
             "{head} store kind={kind} entry={entry}{} muted={level}{}",
             if *decision { " decision" } else { "" },
-            text_field(text, debug)
+            entry_text(kind, text, debug)
         ),
         Traced::Note(n) => format!(
             "{head} {}: {}{}",
@@ -151,7 +159,7 @@ pub fn agent_line(t: &Trace, debug: bool) -> String {
             n.what,
             n.text
                 .as_deref()
-                .map(|t| text_field(t, debug))
+                .map(|t| entry_text(n.kind, t, debug))
                 .unwrap_or_default()
         ),
         Traced::Late => format!(
@@ -179,7 +187,7 @@ pub fn drop_line(d: &Dropped, origin: Option<&Origin>, debug: bool) -> String {
             .map(|o| format!(" kind={} from={}", o.kind, value(&o.source)))
             .unwrap_or_default(),
         value(&d.reason),
-        text_field(&d.text, debug)
+        entry_text(origin.map_or("", |o| &o.kind), &d.text, debug)
     )
 }
 
@@ -229,7 +237,12 @@ fn plain(m: &Map<String, Value>, v: &Value) -> bool {
 /// A message as logged (module docs), or `None` for one not logged.
 pub fn input_json(m: &Map<String, Value>, debug: bool) -> Value {
     let mut out = Map::new();
+    let tool = m.get("type").and_then(Value::as_str) == Some("tool");
     for (k, v) in m {
+        // A tool's summary may be a shell command (`entry_text`).
+        if tool && k == "summary" {
+            continue;
+        }
         // The token, and the key of `engine_add`/`engine_key`: dropped,
         // not masked (spec 6.3).
         if k == "token" || k == "secret" {
@@ -486,6 +499,27 @@ mod tests {
             assert!(!line.contains("abc123"), "{line}");
             assert!(line.contains("API_KEY=[redacted] now."), "{line}");
         }
+    }
+
+    #[test]
+    fn a_tool_that_is_not_announced_is_noted_without_its_command() {
+        let line = agent_line(
+            &Trace {
+                source: "tool".into(),
+                channel: Some("c1".into()),
+                what: Traced::Note(Note {
+                    channel: Some("c1".into()),
+                    kind: "tool",
+                    what: "not announced: flushed reply".into(),
+                    text: Some("deploy --to private-host".into()),
+                }),
+            },
+            true,
+        );
+        assert_eq!(
+            line,
+            "agent tool channel=c1 tool: not announced: flushed reply"
+        );
     }
 
     #[test]

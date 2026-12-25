@@ -225,6 +225,41 @@ fn what_came_in_what_was_decided_read_and_dropped_is_in_the_log() {
 }
 
 #[test]
+fn the_command_of_a_tool_is_never_in_the_log_even_when_it_is_read_aloud() {
+    let rt = start("tool");
+    let mut c = Client::connect(&rt);
+    c.request(json!({"type": "set", "key": "verbosity", "value": "everything"}));
+    let tool = json!({"type": "tool", "channel": "c1", "name": "Bash", "summary": "deploy --to private-host"});
+    for m in [
+        json!({"type": "channel_open", "channel": "c1", "label": "proj"}),
+        json!({"type": "focus", "channel": "c1"}),
+        json!({"type": "turn_start", "channel": "c1"}),
+        tool.clone(),
+    ] {
+        c.request(m);
+    }
+    wait_log(&rt, "the tool read", |t| {
+        has_line(t, |l| l.starts_with("read text") && l.contains("kind=tool"))
+    });
+    // Dropped while waiting, stored while muted, and of a flushed reply.
+    c.request(json!({"type": "control", "action": "pause"}));
+    c.request(tool.clone());
+    c.request(tool.clone());
+    c.request(json!({"type": "turn_start", "channel": "c1"}));
+    c.request(json!({"type": "set", "key": "mute_level", "value": 1}));
+    c.request(tool);
+    let log = wait_log(&rt, "the dropped and the stored tool", |t| {
+        has_line(t, |l| l.starts_with("drop ") && l.contains("kind=tool"))
+            && has_line(t, |l| {
+                l.starts_with("agent tool") && l.contains("store kind=tool")
+            })
+    });
+    assert!(has_line(&log, |l| l.starts_with("in {")
+        && l.contains(r#""type":"tool""#)));
+    assert!(!log.contains("private-host"), "{log}");
+}
+
+#[test]
 fn with_debug_log_off_no_text_is_written_and_the_choice_is_saved() {
     let rt = start("off");
     let mut c = Client::connect(&rt);
