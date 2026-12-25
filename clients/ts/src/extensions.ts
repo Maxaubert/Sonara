@@ -112,7 +112,10 @@ export class AgentApi {
     return this.send("stream", defined({ ...msg }));
   }
 
-  /** `turn_start`. */
+  /**
+   * `turn_start`. `extra.woken` (protocol 1.18, runtime 0.40.1): `true` for a
+   * turn the user did not start; it is read after the last reply.
+   */
   turnStart(channel: string, turn: string | number, extra: Extra = {}): Promise<Reply> {
     return this.send("turn_start", defined({ ...extra, channel, turn }));
   }

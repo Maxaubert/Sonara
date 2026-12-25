@@ -10,6 +10,8 @@ import time
 import pytest
 
 import harness
+from harness import heard
+from test_agent import LONG, agent_client, chunks_heard, starts_long
 
 SESSION = "11111111-2222-3333-4444-555555555555"
 
@@ -245,3 +247,41 @@ def test_a_question_without_text_is_read_after_its_thinking_and_alone_in_its_set
     r = c.request({"type": "control", "action": "next_question"})
     assert (r["channel"], r["question"], r["of"]) == (SESSION, 2, 2)
     started(c, "Question 2 of 2.")
+
+
+NOTIFICATION = ("<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n"
+                "</task-notification>")
+
+
+def said(hook_exe, rt, text):
+    hook(hook_exe, rt, "MessageDisplay",
+         {"session_id": SESSION, "delta": text, "index": 0, "final": True})
+
+
+def test_a_background_event_does_not_cut_the_reply_being_read(hook_exe, rt):
+    # Claude Code sends a UserPromptSubmit of its own when a background task
+    # ends: the reply is read to its end, then the woken one.
+    c = agent_client(rt)
+    hook(hook_exe, rt, "UserPromptSubmit",
+         {"session_id": SESSION, "cwd": "/w/proj", "prompt": "Go on"})
+    said(hook_exe, rt, f"{LONG} The last words.")
+    hook(hook_exe, rt, "Stop", {"session_id": SESSION})
+    assert starts_long(heard(c, 1)[0], SESSION)
+    hook(hook_exe, rt, "UserPromptSubmit",
+         {"session_id": SESSION, "cwd": "/w/proj", "prompt": NOTIFICATION})
+    said(hook_exe, rt, "The task is done.")
+    hook(hook_exe, rt, "Stop", {"session_id": SESSION})
+    assert chunks_heard(c, 2) == ["The last words.", "The task is done."]
+
+
+def test_a_background_event_leaves_the_session_being_read_in_focus(hook_exe, rt):
+    c = agent_client(rt)
+    other = "99999999-2222-3333-4444-555555555555"
+    hook(hook_exe, rt, "UserPromptSubmit", {"session_id": SESSION, "cwd": "/w/a", "prompt": "Hi"})
+    hook(hook_exe, rt, "UserPromptSubmit",
+         {"session_id": other, "cwd": "/w/b", "prompt": NOTIFICATION})
+    # Only the focused session is read (background_policy earcon_only).
+    hook(hook_exe, rt, "MessageDisplay",
+         {"session_id": other, "delta": "Other.", "index": 0, "final": True})
+    said(hook_exe, rt, "Mine.")
+    assert heard(c, 1) == [("Mine.", SESSION)]
