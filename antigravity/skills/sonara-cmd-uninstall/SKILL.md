@@ -14,4 +14,4 @@ Then run the Sonara uninstall command from the plugin root (three directories ab
 - On Windows (PowerShell/cmd): `& "<plugin_root>\bin\sonara.cmd" uninstall --keep <items>`
 - On macOS/Linux: `PLUGIN_ROOT="<plugin_root>" "<plugin_root>/bin/sonara" uninstall --keep <items>`
 
-Print the command's output to the user verbatim. Then tell the user the plugin itself can be removed with `agy plugin uninstall sonara`.
+Print the command's output to the user verbatim. Then tell the user the plugin itself can be removed with `agy plugin uninstall sonara` (Antigravity CLI) or `codex plugin remove sonara@sonara` (Codex CLI).

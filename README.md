@@ -114,6 +114,16 @@ agy plugin install ./Sonara
 Then restart `agy`. Details:
 [Getting started](docs/user/getting-started.md#antigravity-cli).
 
+**Codex CLI.** Sonara also has a plugin for the Codex CLI (`codex`):
+
+```
+codex plugin marketplace add Maxaubert/Sonara
+codex plugin add sonara@sonara
+```
+
+Then start `codex` and trust Sonara's hooks when it asks. Details:
+[Getting started](docs/user/getting-started.md#codex-cli).
+
 **Defaults**
 
 | Setting | Default |

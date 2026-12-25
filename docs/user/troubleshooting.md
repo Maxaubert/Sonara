@@ -45,6 +45,7 @@ Rows appear in this order. Rows from `engine` to `mute level` appear only while 
 | `hooks` | OK | The plugin's hook file is found and matches the runtime | Nothing |
 | `hooks` | WARN | The hook file does not call `bin/sonara-hook-launch`, or the plugin needs a newer runtime than the one running | Start a new Claude Code session so the new runtime installs. Check that the `sonara` plugin is enabled in `/plugin` |
 | `hooks` | WARN | Antigravity CLI: the hook file "was converted from the Claude Code plugin" | Sonara stays silent there. Remove the plugin (`agy plugin uninstall sonara`) and install it for Antigravity (`agy plugin install <folder of the Sonara repository>`) |
+| `hooks` | OK, but Codex CLI stays silent | Codex runs a plugin's hooks only after you trusted them, and asks again after an update changed them | Start `codex` and trust Sonara's hooks |
 | `hooks` | INFO | "run /sonara:doctor in Claude Code to check the plugin's hooks" | You ran `sonara doctor` outside the plugin. Run the slash command instead |
 | `python sonara` | WARN | The old Python Sonara is still set up in `~\.sonara`. Shown only then | See [the Python plugin](#upgrading-from-the-python-plugin-010-and-older) |
 

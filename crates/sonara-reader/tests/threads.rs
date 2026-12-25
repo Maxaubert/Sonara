@@ -57,11 +57,22 @@ fn every_subscriber_gets_every_event_and_a_dropped_one_is_forgotten() {
     speak(&r.h, "Hello there.");
     r.calls(1);
     r.out.finish();
+    // The reader sends to one subscriber after the other: the last event may
+    // reach `main` first.
+    let all_of = |rx: &std::sync::mpsc::Receiver<_>| {
+        let mut got: Vec<String> = Vec::new();
+        while got.last().is_none_or(|e| e != "state idle") {
+            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(e) => got.push(fmt(&e)),
+                Err(_) => break,
+            }
+        }
+        got.extend(rx.try_iter().map(|e| fmt(&e)));
+        got
+    };
     let main = r.events_until("state idle");
-    let other: Vec<_> = a.try_iter().map(|e| fmt(&e)).collect();
-    assert_eq!(other, main);
-    let other: Vec<_> = b.try_iter().map(|e| fmt(&e)).collect();
-    assert_eq!(other, main);
+    assert_eq!(all_of(&a), main);
+    assert_eq!(all_of(&b), main);
     // A subscriber added later sees only what follows.
     let late = r.h.subscribe().unwrap();
     r.h.control(Control::Mute).unwrap();

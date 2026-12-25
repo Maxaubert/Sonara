@@ -84,6 +84,8 @@ use std::time::Duration;
 
 pub mod agy;
 pub mod agy_transcript;
+pub mod codex;
+pub mod codex_transcript;
 mod project;
 pub mod transcript;
 pub use project::{basename, project_label};
@@ -94,9 +96,21 @@ pub use transcript::Lead;
 pub enum Host {
     Claude,
     Agy,
+    Codex,
 }
 
-/// Parse CLI arguments after argv[0]: optional `--host <claude|agy>` plus `<Event>`.
+impl Host {
+    /// The host `--host` names; any other name is Claude Code.
+    fn named(name: &str) -> Host {
+        match name.to_ascii_lowercase().as_str() {
+            "agy" => Host::Agy,
+            "codex" => Host::Codex,
+            _ => Host::Claude,
+        }
+    }
+}
+
+/// Parse CLI arguments after argv[0]: optional `--host <claude|agy|codex>` plus `<Event>`.
 pub fn parse_args<I, S>(args: I) -> (Host, String)
 where
     I: IntoIterator<Item = S>,
@@ -109,14 +123,10 @@ where
         let s = arg.as_ref();
         if s == "--host" {
             if let Some(val) = it.next() {
-                if val.as_ref().eq_ignore_ascii_case("agy") {
-                    host = Host::Agy;
-                }
+                host = Host::named(val.as_ref());
             }
         } else if let Some(val) = s.strip_prefix("--host=") {
-            if val.eq_ignore_ascii_case("agy") {
-                host = Host::Agy;
-            }
+            host = Host::named(val);
         } else if event.is_empty() {
             event = s.to_string();
         }
@@ -135,7 +145,7 @@ pub fn host_of(given: Host, payload: &Value) -> Host {
     }
 }
 
-/// What the hook writes to stdout: nothing for Claude Code. Antigravity
+/// What the hook writes to stdout: nothing for Claude Code and Codex. Antigravity
 /// parses it as strict protojson: `PreToolUse` needs an explicit decision
 /// (an empty object is treated as a denial), the other events an empty
 /// object. Its own hooks run `PreToolUse` for `ask_question` only; the
@@ -181,7 +191,27 @@ pub const SELECT_HINT: &str = "Press the option's number to choose, or Escape to
 pub const SELECT_ONCE: &str = "Selecting is immediate.";
 const MULTI_NOTE: &str =
     "Select multiple: press each number, or Space on the highlighted item, then Enter to confirm.";
-const MANY_NOTE: &str = "More than nine options; use arrow keys for ten and up.";
+pub(crate) const MANY_NOTE: &str = "More than nine options; use arrow keys for ten and up.";
+
+/// How a host's question form is answered; an empty note is left out.
+pub(crate) struct Hints {
+    /// Spoken after the question at verbosity `everything`.
+    pub select: &'static str,
+    /// Spoken once per session after it.
+    pub once: Option<&'static str>,
+    /// Read when a question takes more than one answer.
+    pub multi: &'static str,
+    /// Read when a question has more than nine options.
+    pub many: &'static str,
+}
+
+/// Claude Code's form.
+pub(crate) const CLAUDE_HINTS: Hints = Hints {
+    select: SELECT_HINT,
+    once: Some(SELECT_ONCE),
+    multi: MULTI_NOTE,
+    many: MANY_NOTE,
+};
 
 /// The hook's stream in the log folder (`hook.log`).
 pub const LOG_STREAM: &str = "hook";
@@ -293,7 +323,7 @@ fn with_hints(mut m: Map<String, Value>) -> Map<String, Value> {
     m
 }
 
-pub(crate) fn questions(channel: &str, input: &Value) -> Vec<Value> {
+pub(crate) fn questions(channel: &str, input: &Value, hints: &Hints) -> Vec<Value> {
     let qs: Vec<Value> = input
         .get("questions")
         .and_then(Value::as_array)
@@ -303,10 +333,10 @@ pub(crate) fn questions(channel: &str, input: &Value) -> Vec<Value> {
     let options = |q: &Value| q.get("options").and_then(Value::as_array).cloned();
     let mut notes = Vec::new();
     if qs.iter().any(multi) {
-        notes.push(MULTI_NOTE);
+        notes.push(hints.multi);
     }
     if qs.iter().any(|q| options(q).is_some_and(|o| o.len() > 9)) {
-        notes.push(MANY_NOTE);
+        notes.push(hints.many);
     }
     let mut out: Vec<Map<String, Value>> = qs
         .iter()
@@ -352,8 +382,12 @@ pub(crate) fn questions(channel: &str, input: &Value) -> Vec<Value> {
         out.push(m);
     }
     // The hints ride on the first question, the one read (#283).
-    let first = out.remove(0);
-    let mut first = with_hints(first);
+    let mut first = out.remove(0);
+    first.insert("hint".into(), json!(hints.select));
+    if let Some(once) = hints.once {
+        first.insert("hint_once".into(), json!(once));
+    }
+    notes.retain(|n| !n.is_empty());
     if !notes.is_empty() {
         first.insert("notes".into(), json!(notes.join(" ")));
     }
@@ -534,7 +568,7 @@ fn map_unlabelled(
                     if let Lead::Text(t) = &lead {
                         out.push(Value::Object(lead_in_stream(channel, t)));
                     }
-                    let mut asks = questions(channel, input);
+                    let mut asks = questions(channel, input, &CLAUDE_HINTS);
                     let id = text(payload, "tool_use_id");
                     if !id.is_empty() {
                         // The runtime drops the same question again (a
@@ -664,7 +698,7 @@ pub fn slim_tool_input(payload: &mut Value) {
                 .and_then(Value::as_str)
         })
         .unwrap_or("");
-    if READ_TOOLS.contains(&tool) {
+    if READ_TOOLS.contains(&tool) || codex::READ_TOOLS.contains(&tool) {
         return;
     }
     if let Some(input) = payload.get_mut("tool_input") {

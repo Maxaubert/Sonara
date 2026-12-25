@@ -175,7 +175,7 @@ pub fn ask(a: &Agent, m: &Map<String, Value>) -> Handled {
     let kind = opt_str(m, "kind")?.ok_or_else(|| bad("missing 'kind'"))?;
     let kind = AskKind::parse(kind).ok_or_else(|| {
         bad(format!(
-            "unknown ask kind '{kind}' (question, permission or plan)"
+            "unknown ask kind '{kind}' (question, permission, plan or message)"
         ))
     })?;
     let owned = |f: &str| opt_str(m, f).map(|o| o.map(str::to_string));
@@ -192,6 +192,8 @@ pub fn ask(a: &Agent, m: &Map<String, Value>) -> Handled {
     // The same question of the same tool use again is dropped (additive,
     // no protocol minor).
     ask.tool_use_id = owned("tool_use_id")?;
+    // Not the prompt of a waiting question (protocol 1.17).
+    ask.standalone = opt_bool(m, "standalone", false)?;
     ask.t = opt_t(m)?;
     a.ask(ch, &ask).map_err(failure)?;
     ok(Map::new())
@@ -280,11 +282,39 @@ pub fn tool(a: &Agent, m: &Map<String, Value>) -> Handled {
     stale(applied)
 }
 
+/// The sessions without a `host_tab` that ask `shown`: their hook cannot tell
+/// the tab (Codex runs the hooks of all its tabs in one server, with that
+/// server's environment).
+fn untabbed(a: &Agent, shown: Shown) -> Vec<String> {
+    let ch = a.channels();
+    ch.channel_ids()
+        .into_iter()
+        .filter(|id| ch.channel(id).is_some_and(|c| c.host_tab.is_none()) && a.asks(id, shown))
+        .collect()
+}
+
+/// The only one of `sessions`. `None` with two of them: which one is on
+/// screen is not known.
+fn only(mut sessions: Vec<String>) -> Option<String> {
+    sessions.pop().filter(|_| sessions.is_empty())
+}
+
 /// `question_shown` (#323, protocol 1.12): the terminal shows `text` (a
-/// question of the session's set, as on screen) or, `review: true`, the
-/// review of the answers. Reply: `moved` (false: nothing to move to), and
+/// question of the session's set, as on screen; protocol 1.17: with
+/// `set_index` and `set_size` the number tells the question) or, `review:
+/// true`, the review of the answers. Reply: `moved` (false: nothing to move to), and
 /// when it moved to a question its `question` (1-based) and `of`.
 pub fn question_shown(a: &Agent, m: &Map<String, Value>) -> Handled {
+    let shown = match (opt_str(m, "text")?, opt_bool(m, "review", false)?, set(m)?) {
+        (Some(text), false, Some((index, size))) => Shown::Numbered { index, size, text },
+        (Some(t), false, None) => Shown::Text(t),
+        (None, true, _) => Shown::Review,
+        _ => {
+            return Err(bad(
+                "question_shown needs 'text' or 'review': true, not both",
+            ))
+        }
+    };
     // The session by its id, or by the terminal tab it runs in (`host_tab`,
     // the tab id its hook reported; Flare knows only its tab): the
     // newest session of that tab with a question set, and only that one (an
@@ -299,24 +329,25 @@ pub fn question_shown(a: &Agent, m: &Map<String, Value>) -> Handled {
                 .rev()
                 .filter(|id| ch.channel(id).and_then(|c| c.host_tab).as_deref() == Some(tab))
                 .collect();
-            tabbed
-                .iter()
-                .find(|id| a.has_question_set(id))
-                .or(tabbed.first())
-                .cloned()
+            let newest = tabbed.iter().find(|id| a.has_question_set(id));
+            // An ended session may have left its set open (Antigravity tells
+            // no end): a session that asks the text goes first.
+            let by = match shown {
+                Shown::Numbered { text, .. } if !text.is_empty() => Shown::Text(text),
+                _ => shown,
+            };
+            let own = newest.filter(|id| a.asks(id, by)).cloned();
+            let mut others = untabbed(a, by);
+            if let Shown::Numbered { .. } = by {
+                // Only a number: the one session it fits.
+                others.extend(own);
+                only(others)
+            } else {
+                own.or_else(|| only(others))
+                    .or_else(|| newest.or(tabbed.first()).cloned())
+            }
         }
         _ => return Err(bad("question_shown needs 'channel' or 'host_tab'")),
-    };
-    let text = opt_str(m, "text")?;
-    let review = opt_bool(m, "review", false)?;
-    let shown = match (text, review) {
-        (Some(t), false) => Shown::Text(t),
-        (None, true) => Shown::Review,
-        _ => {
-            return Err(bad(
-                "question_shown needs 'text' or 'review': true, not both",
-            ))
-        }
     };
     let mut f = Map::new();
     let mut moved = None;

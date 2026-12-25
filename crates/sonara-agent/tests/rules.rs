@@ -2016,6 +2016,23 @@ fn with_question_step_off_every_question_of_a_set_is_read_in_order() {
     assert_eq!(r.question_set("fg"), None, "no stepping set");
 }
 
+#[test]
+fn a_question_of_another_tool_use_plays_its_chime_while_one_waits() {
+    // An agent that works on while its question waits (Codex) asks again.
+    let mut r = rules();
+    let mut ask = |id: &str| {
+        let set = question_set(2).into_iter().map(|mut q| {
+            q.tool_use_id = Some(id.into());
+            q
+        });
+        let a: Vec<Action> = set.flat_map(|q| r.ask("fg", &q)).collect();
+        earcons(&a)
+    };
+    assert_eq!(ask("q1"), [Earcon::Choice], "one chime for the set");
+    assert_eq!(ask("q2"), [Earcon::Choice], "a new set waits too");
+    assert_eq!(ask("q2"), [], "the same set again");
+}
+
 /// A set of `n` questions as the hook sends it: `set` on each, the hints
 /// and notes on the first.
 fn question_set(n: usize) -> Vec<Ask> {
@@ -3746,4 +3763,40 @@ fn read_mode_final_a_flushed_reply_lets_no_piece_of_the_next_one_out() {
     let mut said = spoken(&prose(&mut r, "a", "Started. ", 0, false));
     said.extend(spoken(&prose(&mut r, "a", "And over. ", 1, true)));
     assert!(said.is_empty(), "{said:?}");
+}
+
+#[test]
+fn a_question_shown_with_its_number_is_found_by_it() {
+    let part = |index, size, text| Shown::Numbered { index, size, text };
+    let mut r = stepping();
+    ask_set(&mut r, "fg", 3);
+    r.bind_question("fg", 7, false);
+    let Some(ShownMove::Land(nav)) = r.question_shown("fg", part(2, 3, "")) else {
+        panic!("landed");
+    };
+    assert_eq!((nav.index, nav.size), (2, 3));
+    assert_eq!(r.question_shown("fg", part(2, 3, "Q1?")), None, "there");
+    // Another size: the text decides.
+    assert_eq!(r.question_shown("fg", part(0, 2, "")), None);
+    let Some(ShownMove::Land(nav)) = r.question_shown("fg", part(0, 2, "Q2?")) else {
+        panic!("landed");
+    };
+    assert_eq!(nav.index, 1);
+
+    // A set read in order: another size does not start following the screen.
+    let mut r = rules();
+    ask_set(&mut r, "fg", 3);
+    for e in 1..=3 {
+        r.bind_question("fg", e, false);
+    }
+    assert_eq!(r.question_shown("fg", part(1, 2, "")), None);
+    assert!(r.read_set_aside("fg").is_empty());
+    assert_eq!(
+        r.question_shown("fg", part(1, 3, "")),
+        Some(ShownMove::Entry {
+            entry: 2,
+            index: 1,
+            size: 3
+        })
+    );
 }

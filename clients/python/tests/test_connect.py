@@ -287,6 +287,7 @@ def test_extension_namespaces_send_their_message_types(home, fake):
         c.agent.next_question()
         c.agent.previous_question()
         c.agent.question_shown("tab-1", "Red?")
+        c.agent.question_shown("tab-1", "", set_index=1, set_size=2)
         c.agent.question_shown("tab-1", review=True)
         c.agent.set_mute_level(2)
         c.agent.set_summaries({"enabled": True})
@@ -312,6 +313,7 @@ def test_extension_namespaces_send_their_message_types(home, fake):
         {"type": "control", "action": "next_question"},
         {"type": "control", "action": "previous_question"},
         {"type": "question_shown", "channel": "tab-1", "text": "Red?"},
+        {"type": "question_shown", "channel": "tab-1", "text": "", "set_index": 1, "set_size": 2},
         {"type": "question_shown", "channel": "tab-1", "review": True},
         {"type": "set", "key": "mute_level", "value": 2},
         {"type": "set", "key": "summaries", "value": {"enabled": True}},

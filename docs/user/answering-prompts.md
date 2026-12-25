@@ -14,7 +14,7 @@ A decision is read with priority: once the message being read ends, that session
 
 | Decision | Sound | What is read |
 |---|---|---|
-| Question | `choice` (once while a question waits for an answer) | The question, then "Option 1: label. description. Option 2: ..." |
+| Question | `choice` (once for a set of questions) | The question, then "Option 1: label. description. Option 2: ..." |
 | Permission prompt | `permission` | The pending action: the command, the file name, or the tool name. "Permission needed." if there is nothing to say |
 | Plan | None | "Plan ready." and then the plan, or "A plan is ready for your review." |
 
@@ -34,6 +34,14 @@ Notes:
 | Pick option 10 or later | The arrow keys, then `Enter` |
 
 Sonara always says the multi-select and the more-than-nine-options notes when they apply. The short hint "Press the option's number to choose, or Escape to cancel." (then, once per session, "Selecting is immediate.") is spoken only when **Detail** is **Everything**.
+
+In the Codex CLI and the Antigravity CLI you answer in their own way, and the hint says how:
+
+| | Codex CLI | Antigravity CLI |
+|---|---|---|
+| Question | Its number, or the arrow keys and `Enter`; `Esc` interrupts the turn. A question the agent asks while it works on shows no form: type your answer and press `Enter` | The arrow keys and `Enter`; `Esc` skips it |
+| Approval | `Y` to approve, `Esc` to say no. For an MCP tool, `1` to allow, `Esc` to cancel | Not read |
+| Plan | The arrow keys and `Enter` | Not read |
 
 ## Several questions at once
 

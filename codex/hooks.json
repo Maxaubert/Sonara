@@ -1,0 +1,114 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/sonara-hook-launch\" --host codex SessionStart",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/sonara-hook-launch.cmd\" --host codex SessionStart",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/sonara-hook-launch\" --host codex UserPromptSubmit",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/sonara-hook-launch.cmd\" --host codex UserPromptSubmit",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(request_user_input|request_user_input_async|send_message_to_user_async)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/sonara-hook-launch\" --host codex PreToolUse",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/sonara-hook-launch.cmd\" --host codex PreToolUse",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/sonara-hook-launch\" --host codex ToolNotice",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/sonara-hook-launch.cmd\" --host codex ToolNotice",
+            "async": true,
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^request_user_input$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/sonara-hook-launch\" --host codex PostToolUse",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/sonara-hook-launch.cmd\" --host codex PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/sonara-hook-launch\" --host codex PermissionRequest",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/sonara-hook-launch.cmd\" --host codex PermissionRequest",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/sonara-hook-launch\" --host codex Stop",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/sonara-hook-launch.cmd\" --host codex Stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/sonara-hook-launch\" --host codex Interrupt",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/sonara-hook-launch.cmd\" --host codex Interrupt",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/sonara-hook-launch\" --host codex SessionEnd",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/sonara-hook-launch.cmd\" --host codex SessionEnd",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

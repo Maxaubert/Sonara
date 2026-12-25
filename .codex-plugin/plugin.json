@@ -1,0 +1,13 @@
+{
+  "name": "sonara",
+  "version": "0.40.0",
+  "description": "Text-to-speech for Codex CLI on Windows and macOS.",
+  "author": {
+    "name": "Max Aubert"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/Maxaubert/Sonara",
+  "repository": "https://github.com/Maxaubert/Sonara",
+  "skills": "./antigravity/skills",
+  "hooks": "./codex/hooks.json"
+}

@@ -7,9 +7,10 @@
 use serde_json::Value;
 use sonara_client::{deliver, home, runtime_args, runtime_exe, spawn_detached, Delivery};
 use sonara_hook::{
-    agy, agy_reply, agy_transcript, debug_log, follow_job, follow_message, host_of, log, log_line,
-    map_event_full, outcome, parse_args, stamp, transcript, Host, FOLLOW_ARG, FOLLOW_FOR, HELLO,
-    START_BUDGET, TOOL_NOTICE,
+    agy, agy_reply, agy_transcript, codex,
+    codex_transcript::{self, Driver},
+    debug_log, follow_job, follow_message, host_of, log, log_line, map_event_full, outcome,
+    parse_args, stamp, transcript, Host, FOLLOW_ARG, FOLLOW_FOR, HELLO, START_BUDGET, TOOL_NOTICE,
 };
 use std::io::{Read, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -73,6 +74,35 @@ fn run(given: Host, event: &str, t0: f64, started: Instant) -> Value {
                 event
             };
             agy::map_event_full(event, &payload, &env, &lead_in, &stop_text)
+        }
+        Host::Codex => {
+            let path = payload
+                .get("transcript_path")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+                .map(std::path::Path::new);
+            let turn = payload.get("turn_id").and_then(Value::as_str).unwrap_or("");
+            codex::map_event(
+                event,
+                &payload,
+                &env,
+                &codex::Session {
+                    // No file: a session that is not kept, which the
+                    // terminal does not start.
+                    driver: &|| match path {
+                        Some(p) => codex_transcript::driver(p).unwrap_or(Driver::Terminal),
+                        None => Driver::Program,
+                    },
+                    reviewed_automatically: &|| {
+                        path.is_some_and(codex_transcript::reviewed_automatically)
+                    },
+                    lead_in: &|| codex_transcript::lead_in(path?, turn),
+                    turn_text: &|| {
+                        path.map(|p| codex_transcript::turn_text(p, turn))
+                            .unwrap_or_default()
+                    },
+                },
+            )
         }
     };
     stamp(&mut msgs, t0);

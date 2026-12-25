@@ -985,6 +985,12 @@ impl Agent {
         self.lock().has_question_set(channel)
     }
 
+    /// Whether `shown`, a question as the terminal shows it, is one of the
+    /// channel's question set.
+    pub fn asks(&self, channel: &str, shown: Shown) -> bool {
+        self.lock().asks(channel, shown)
+    }
+
     /// Up (`control restart` without a channel, #283): when the session Up
     /// aims at (L2's target: the engaged one, else the focused one, else
     /// the one written last) has a question set, its message is read again

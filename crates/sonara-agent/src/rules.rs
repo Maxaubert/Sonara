@@ -65,7 +65,8 @@
 //!   decision is read with priority, ahead of other sessions.
 //! - **Decisions** (`ask`) are spoken with priority: the driver puts the
 //!   channel ahead of the others once the message being read ends (#305). A question plays
-//!   `choice` (once while one is unanswered) and marks the channel as
+//!   `choice` (once while one is unanswered, but again for the question of
+//!   another `tool_use_id`) and marks the channel as
 //!   awaiting an answer; the permission prompt that the same question also
 //!   fires is then dropped, earcon and text, and consumes the mark (#11).
 //!   A permission otherwise plays `permission`; a plan has no earcon (the
@@ -452,6 +453,9 @@ pub struct Ask {
     /// The tool use that asked it (the hook: `AskUserQuestion`'s id): the
     /// same question of the same tool use again in the turn is dropped.
     pub tool_use_id: Option<String>,
+    /// A permission that is not the prompt of the question that waits (#11):
+    /// it is read, and the question goes on waiting.
+    pub standalone: bool,
     /// The sender's start time: a tool that started before it is not its
     /// answer (`Rules::late_tool`).
     pub t: Option<f64>,
@@ -471,6 +475,7 @@ impl Ask {
             lead_in_pending: false,
             lead_in_id: None,
             tool_use_id: None,
+            standalone: false,
             t: None,
         }
     }
@@ -539,10 +544,17 @@ struct ReadSet {
 }
 
 /// What the terminal shows of a question set (#323): a question's text,
-/// or the review screen after the last question.
+/// its place in the set too, or the review screen after the last question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shown<'a> {
     Text(&'a str),
+    /// Question `index` (0-based) of `size`: in a set of that size the
+    /// number tells the question, not `text` (a part of it, or nothing).
+    Numbered {
+        index: usize,
+        size: usize,
+        text: &'a str,
+    },
     Review,
 }
 
@@ -799,6 +811,17 @@ fn match_text(texts: &[Option<String>], shown: &str) -> Option<usize> {
                     .position(|t| t.as_deref().is_some_and(|t| t.starts_with(&s)))
             })?
         })
+}
+
+/// Which question of the set `texts` the screen shows.
+fn find_shown(texts: &[Option<String>], shown: Shown) -> Option<usize> {
+    match shown {
+        Shown::Numbered { index, size, .. } if size == texts.len() => {
+            texts.get(index)?.as_ref().map(|_| index)
+        }
+        Shown::Numbered { text, .. } | Shown::Text(text) => match_text(texts, text),
+        Shown::Review => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2174,6 +2197,8 @@ impl Rules {
 
     /// A decision blocks the agent.
     pub fn ask(&mut self, channel: &str, ask: &Ask) -> Vec<Action> {
+        // Of a tool use that asked nothing yet this turn.
+        let mut new_use = false;
         if let Some(key) = ask.key() {
             let c = self.turn(channel);
             if c.asked.contains(&key) {
@@ -2187,6 +2212,7 @@ impl Rules {
                 );
                 return Vec::new();
             }
+            new_use = c.asked.iter().all(|(id, _)| *id != key.0);
             c.asked.push(key);
         }
         self.turn(channel).settle(ask.t);
@@ -2238,7 +2264,9 @@ impl Rules {
         }
         let (text, kind) = match ask.kind {
             AskKind::Question => {
-                if !awaiting {
+                // An agent that works on while a question waits can ask
+                // another: that one gets its own chime.
+                if !awaiting || new_use {
                     self.earcon(&mut out, Earcon::Choice);
                 }
                 let c = self.turn(channel);
@@ -2299,7 +2327,7 @@ impl Rules {
                 (text, "question")
             }
             AskKind::Permission => {
-                if awaiting {
+                if awaiting && !ask.standalone {
                     // The permission prompt the unanswered question also
                     // fires: drop it and consume the mark.
                     self.turn(channel).awaiting = false;
@@ -2317,6 +2345,7 @@ impl Rules {
                 (decision::permission_text(&ask.text), "permission")
             }
             AskKind::Plan => (decision::plan_text(&ask.text), "plan"),
+            AskKind::Message => (ask.text.trim().to_string(), "message"),
         };
         let c = self.turn(channel);
         let lead_in = kind == "question" && std::mem::take(&mut c.lead_in_taken);
@@ -2387,7 +2416,9 @@ impl Rules {
                 ),
                 Some(text),
             );
-        } else if kind == "permission" && self.settings.read_mode == ReadMode::Final {
+        } else if matches!(kind, "permission" | "message")
+            && self.settings.read_mode == ReadMode::Final
+        {
             // Read on its own: the held text waits for the turn end.
             let c = self.turn(channel);
             let held = std::mem::take(&mut c.held_prose);
@@ -2716,8 +2747,8 @@ impl Rules {
                     q.reviewed = true;
                     ShownMove::Review
                 }),
-                Shown::Text(s) => {
-                    let k = match_text(&q.texts, s)?;
+                _ => {
+                    let k = find_shown(&q.texts, shown)?;
                     if k == q.current || q.entry.is_none() {
                         return None;
                     }
@@ -2736,8 +2767,8 @@ impl Rules {
                     ShownMove::Review
                 })
             }
-            Shown::Text(s) => {
-                let k = match_text(&r.texts, s)?;
+            _ => {
+                let k = find_shown(&r.texts, shown)?;
                 let entry = r.entries[k]?;
                 // The first report starts following the screen; the
                 // question already current is not a move.
@@ -2785,6 +2816,16 @@ impl Rules {
             .as_ref()
             .filter(|r| r.following)?;
         r.entries.get(r.current).copied().flatten()
+    }
+
+    /// Whether `shown` is a question of the channel's set.
+    pub fn asks(&self, channel: &str, shown: Shown) -> bool {
+        self.turns.get(channel).is_some_and(|c| {
+            let texts = c.questions.as_ref().map(|q| &q.texts);
+            texts
+                .or(c.read_set.as_ref().map(|r| &r.texts))
+                .is_some_and(|t| find_shown(t, shown).is_some())
+        })
     }
 
     /// Whether `channel` has a question set the screen can show (#323):
@@ -3028,7 +3069,9 @@ impl Rules {
                 // waits for the turn end.
                 let keep = c.keep;
                 let alone = self.settings.read_mode == ReadMode::Final
-                    && items.iter().all(|d| d.kind == "permission");
+                    && items
+                        .iter()
+                        .all(|d| matches!(d.kind, "permission" | "message"));
                 if items.is_empty() {
                     self.maybe_summarize(&mut out, channel, false, None, focused);
                 } else {

@@ -81,7 +81,7 @@ export class ChannelsApi {
   }
 }
 
-export type AskKind = "question" | "permission" | "plan";
+export type AskKind = "question" | "permission" | "plan" | "message";
 
 export interface StreamMessage {
   channel: string;
@@ -134,6 +134,9 @@ export class AgentApi {
    * is read and the others wait for `nextQuestion`. `extra.lead_in_pending`
    * (protocol 1.16, runtime 0.37.0) with `extra.lead_in_id`: the question
    * waits up to 2 s for a `stream` with `lead_in` and that id sent after it.
+   * Protocol 1.17 (runtime 0.40.0): the kind `message`, words to the user
+   * while the agent works on, and `extra.standalone` on a permission that is
+   * not the prompt of the question that waits.
    */
   ask(channel: string, kind: AskKind, text: string, options?: unknown[], extra: Extra = {}): Promise<Reply> {
     return this.send("ask", defined({ ...extra, channel, kind, text, options }));
@@ -160,6 +163,9 @@ export class AgentApi {
    * `question_shown` (protocol 1.12, #323): the terminal shows `text`, a
    * question of the session's set as on screen, or with `{ review: true }`
    * the review of the answers. Reply: `moved`, `question`, `of`.
+   * `extra.set_index` (0-based) and `extra.set_size` (protocol 1.17, runtime
+   * 0.40.0) find the question by its number; `text` may then be a part of
+   * it or `""`.
    */
   questionShown(channel: string, text: string | { review: true }, extra: Extra = {}): Promise<Reply> {
     const shown = typeof text === "string" ? { text } : { review: true };

@@ -107,7 +107,10 @@ class Agent:
         only question 1 is read and the others wait for ``next_question``.
         ``lead_in_pending=True`` with ``lead_in_id`` (protocol 1.16, runtime
         0.37.0): the question waits up to 2 s for a ``stream`` with ``lead_in``
-        and that id sent after it.
+        and that id sent after it. Protocol 1.17 (runtime 0.40.0): the kind
+        ``message``, words to the user while the agent works on, and
+        ``standalone=True`` on a permission that is not the prompt of the
+        question that waits.
         """
         return self._send("ask", _defined({**extra, "channel": channel, "kind": kind, "text": text,
                                            "options": list(options) if options is not None else None}))
@@ -127,7 +130,10 @@ class Agent:
                        **extra: Any) -> dict:
         """``question_shown`` (protocol 1.12, #323): the terminal shows ``text``, a
         question of the session's set as on screen, or with ``review=True`` the
-        review of the answers. Reply: ``moved``, ``question``, ``of``."""
+        review of the answers. Reply: ``moved``, ``question``, ``of``.
+        ``set_index`` (0-based) and ``set_size`` (protocol 1.17, runtime
+        0.40.0) find the question by its number; ``text`` may then be a part
+        of it or ``""``."""
         shown = {"review": True} if review else {"text": text}
         return self._send("question_shown", _defined({**extra, "channel": channel, **shown}))
 

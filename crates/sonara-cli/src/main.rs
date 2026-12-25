@@ -340,10 +340,22 @@ fn hooks_row() -> Row {
 /// `hooks_row` of the plugin in `root`: its `hooks/hooks.json` (Claude
 /// Code), or with `prefer_root_hooks` its root `hooks.json` (Antigravity).
 fn hooks_row_of(root: &Path, prefer_root_hooks: bool) -> Row {
+    // Codex copies the plugin into `<its home>/plugins/cache/<marketplace>/
+    // <plugin>/<version>`.
+    let codex_hooks = root.join("codex").join("hooks.json");
+    let codex = prefer_root_hooks
+        && codex_hooks.is_file()
+        && root
+            .ancestors()
+            .nth(3)
+            .is_some_and(|c| c.ends_with(Path::new("plugins").join("cache")));
     let root_hooks = root.join("hooks.json");
     let claude_hooks = root.join("hooks").join("hooks.json");
-    let antigravity = root_hooks.is_file() && (prefer_root_hooks || !claude_hooks.is_file());
-    let hooks = if antigravity {
+    let antigravity =
+        !codex && root_hooks.is_file() && (prefer_root_hooks || !claude_hooks.is_file());
+    let hooks = if codex {
+        codex_hooks
+    } else if antigravity {
         root_hooks
     } else {
         claude_hooks
@@ -619,6 +631,23 @@ mod tests {
         let d = plugin("native", ours, claude);
         assert_eq!(hooks_row_of(&d, true).status, Status::Ok);
         assert_eq!(hooks_row_of(&d, false).status, Status::Ok);
+    }
+
+    #[test]
+    fn the_doctor_checks_the_codex_hooks_of_a_plugin_codex_installed() {
+        let ours = include_str!("../../../hooks.json");
+        let d = plugin("codex", ours, include_str!("../../../hooks/hooks.json"))
+            .join("plugins/cache/sonara/sonara/0.40.0");
+        std::fs::create_dir_all(d.join("codex")).unwrap();
+        std::fs::write(d.join("hooks.json"), ours).unwrap();
+        let file = d.join("codex").join("hooks.json");
+        std::fs::write(&file, include_str!("../../../codex/hooks.json")).unwrap();
+        let row = hooks_row_of(&d, true);
+        assert_eq!(row.status, Status::Ok, "{row}");
+        assert!(
+            row.to_string().contains(&file.display().to_string()),
+            "{row}"
+        );
     }
 
     #[test]
