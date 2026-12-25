@@ -14,10 +14,13 @@
 //! (which only has app ids) ignores a record older than that.
 //!
 //! An app reports its new state with a delay. A session that still reads
-//! as playing right after its pause is not taken as started by the user:
-//! it stays pending until `SETTLE` has passed. A session just resumed that
-//! still reads as paused when the next pause comes is looked at again for
-//! `RESUME_LAG` (`pause_late`).
+//! as playing right after its pause is not taken as started by the user,
+//! unless it has read as paused in between (`pause_late` looks): it stays
+//! pending until `SETTLE` has passed, looked at often (`resume_late`).
+//! The first look after that is the last one: paused is resumed (the worker
+//! may have been held up by a slow app), playing was started by the user.
+//! A session just resumed that still reads as paused when the next pause
+//! comes is looked at again for `RESUME_LAG` (`pause_late`).
 use crate::log::{self as activity, LogFn};
 use crate::platform::{self, MediaSession, MediaSessions};
 use crate::state_file;
@@ -76,6 +79,15 @@ struct Held {
     session: Box<dyn MediaSession>,
     app: String,
     told: Instant,
+    /// It has read as paused since it was told to pause.
+    seen: bool,
+}
+
+impl Held {
+    /// Its pause may still be reported.
+    fn unseen(&self) -> bool {
+        !self.seen && self.told.elapsed() < SETTLE
+    }
 }
 
 /// A resume still owed: the session itself when known (a failed play), or
@@ -213,6 +225,7 @@ impl MediaPauser {
                 session,
                 app,
                 told: Instant::now(),
+                seen: false,
             }));
         apps
     }
@@ -239,6 +252,8 @@ impl MediaPauser {
         }
     }
 
+    /// Forget what is pending for too long (a resume that keeps failing).
+    /// A pause not reported within `SETTLE` ends in `play`, never unread.
     fn drop_expired(&mut self) {
         let now = (self.clock)();
         self.pending.retain(|p| !expired(p.at, now));
@@ -278,6 +293,7 @@ impl MediaPauser {
                     session,
                     app: p.app,
                     told,
+                    seen: false,
                 });
             }
         }
@@ -311,20 +327,31 @@ impl MediaPauser {
             session: s,
             app,
             told: Instant::now(),
+            seen: false,
         });
     }
 
-    /// Whether a session resumed just before this pause may still start
-    /// (`pause_late` looks at it again).
+    /// Whether an app may still report what it was told: while paused, a
+    /// session resumed just before may still start, or one told to pause
+    /// has not read as paused (`pause_late` looks again); else a session
+    /// to resume has not read as paused yet (`resume_late`).
     pub fn awaits_late(&self) -> bool {
-        self.paused && !self.recent.is_empty()
+        if self.paused {
+            !self.recent.is_empty() || self.saved.iter().any(Held::unseen)
+        } else {
+            self.pending.iter().any(|p| p.unseen.is_some())
+        }
     }
 
     /// Pause the sessions resumed just before this pause that read as
-    /// paused then and play now; returns their apps.
+    /// paused then and play now; returns their apps. Notes which of the
+    /// paused ones read as paused by now.
     pub fn pause_late(&mut self) -> Vec<String> {
         if !self.paused {
             return Vec::new();
+        }
+        for h in self.saved.iter_mut().filter(|h| h.unseen()) {
+            h.seen = h.session.reads_paused();
         }
         let mut apps = Vec::new();
         for h in std::mem::take(&mut self.recent) {
@@ -364,13 +391,14 @@ impl MediaPauser {
     pub fn resume(&mut self) -> Vec<String> {
         let now = (self.clock)();
         self.paused = false;
+        self.drop_expired();
         let mut todo: Vec<Pending> = std::mem::take(&mut self.saved)
             .into_iter()
             .map(|h| Pending {
                 session: Some(h.session),
                 app: h.app,
                 at: now,
-                unseen: Some(h.told),
+                unseen: (!h.seen).then_some(h.told),
             })
             .collect();
         todo.append(&mut self.pending);
@@ -395,8 +423,22 @@ impl MediaPauser {
         if self.paused || self.pending.is_empty() {
             return Vec::new();
         }
+        self.drop_expired();
         let todo = std::mem::take(&mut self.pending);
         self.play(todo, false).0
+    }
+
+    /// `retry` for the sessions that had not reported their pause yet only.
+    pub fn resume_late(&mut self) -> Vec<String> {
+        if self.paused {
+            return Vec::new();
+        }
+        self.drop_expired();
+        let (late, rest) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| p.unseen.is_some());
+        self.pending = rest;
+        self.play(late, false).0
     }
 
     /// Before the runtime exits: wait up to `limit` for sessions that have
@@ -404,16 +446,9 @@ impl MediaPauser {
     pub fn settle(&mut self, limit: Duration) -> Vec<String> {
         let end = Instant::now() + limit;
         let mut resumed = Vec::new();
-        while !self.paused
-            && self.pending.iter().any(|p| p.unseen.is_some())
-            && Instant::now() < end
-        {
+        while !self.paused && self.awaits_late() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
-            let (late, rest) = std::mem::take(&mut self.pending)
-                .into_iter()
-                .partition(|p| p.unseen.is_some());
-            self.pending = rest;
-            resumed.extend(self.play(late, false).0);
+            resumed.extend(self.resume_late());
         }
         unique(resumed)
     }

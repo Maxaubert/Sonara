@@ -135,8 +135,8 @@ pub use settings::{
     BackgroundPolicy, FlushScope, ReadMode, Settings, Style, SummaryCommand, SummarySettings,
     Verbosity,
 };
-use sonara_channels::Resolved;
 pub use sonara_channels::{Back, Channels, Control, FlushReport, Flushed, Forward, QueueMode};
+use sonara_channels::{Origin, Resolved};
 
 /// Where a tap on Left or Right went (#307).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1561,6 +1561,10 @@ impl Inner {
 
     fn carry_out(self: &Arc<Self>, rules: &mut Rules, source: &str, a: Action) -> Result<()> {
         let ch = &self.channels;
+        let origin = |kind| Origin {
+            kind,
+            source: source.to_string(),
+        };
         match a {
             Action::Speak {
                 channel,
@@ -1569,7 +1573,7 @@ impl Inner {
                 release,
                 kind,
             } => {
-                let spoken = ch.add_with(&channel, &text, decision)?;
+                let spoken = ch.add_with(&channel, &text, origin(kind), decision)?;
                 if kind == "question" {
                     // The entry that shows a question set (#283).
                     rules.bind_question(&channel, spoken.entry, false);
@@ -1600,7 +1604,7 @@ impl Inner {
                 decision,
                 kind,
             } => {
-                let stored = ch.store(&channel, &text, decision)?;
+                let stored = ch.store(&channel, &text, origin(kind), decision)?;
                 if kind == "question" {
                     rules.bind_question(&channel, stored.entry, true);
                     self.follow_screen(rules, &channel);

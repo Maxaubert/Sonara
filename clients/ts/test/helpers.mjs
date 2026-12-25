@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -78,8 +78,9 @@ export async function startFake(home, opts = {}) {
 export function findSonarad() {
   if (process.env.SONARAD) return process.env.SONARAD;
   const exe = process.platform === "win32" ? "sonarad.exe" : "sonarad";
+  const target = resolve(REPO, process.env.CARGO_TARGET_DIR || "target");
   const found = ["release", "debug"]
-    .map((p) => join(REPO, "target", p, exe))
+    .map((p) => join(target, p, exe))
     .filter((p) => existsSync(p));
   if (!found.length) return null;
   return found.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];

@@ -149,9 +149,10 @@ def build_python(out: Path, version: str) -> List[Path]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    target = REPO_ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target")
     ap = argparse.ArgumentParser(description="Build and check the packages release.yml publishes (#279).")
     ap.add_argument("--out", default=str(REPO_ROOT / "target" / "packages"), help="output folder (emptied first)")
-    ap.add_argument("--exe", default=str(REPO_ROOT / "target" / "release" / "sonarad.exe"),
+    ap.add_argument("--exe", default=str(target / "release" / "sonarad.exe"),
                     help="the release sonarad.exe, with runtime_dlls.py's files next to it")
     ap.add_argument("--publish-dry-run", action="store_true", help="also run npm publish --dry-run on the tarballs")
     args = ap.parse_args(argv)

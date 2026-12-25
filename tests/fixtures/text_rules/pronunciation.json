@@ -1644,6 +1644,132 @@
       "fn": "pronounce",
       "input": "due 12/31 of this year",
       "output": "due the thirty first of December of this year"
+    },
+    {
+      "name": "a_krone_amount_before_a_scale_word_keeps_its_decimals",
+      "fn": "pronounce",
+      "input": "The deal is worth NOK 2.75 billion, or NOK 2,75 billion, kr 3.50 million, NOK 2 billion and NOK 2.5 million.",
+      "output": "The deal is worth NOK two point seven five billion, or NOK two point seven five billion, kr three point five zero million, NOK two billion and NOK two point five million."
+    },
+    {
+      "name": "a_krone_amount_before_another_word_has_ore",
+      "fn": "pronounce",
+      "input": "NOK 2.75 each and kr 1 299 000 a year",
+      "output": "two kroner seventy five each and one million two hundred and ninety nine thousand kroner a year"
+    },
+    {
+      "name": "a_spaced_percent_after_a_name_at_the_start_is_no_range",
+      "fn": "pronounce",
+      "input": "Windows 10 - 20% faster.",
+      "output": "Windows 10 - twenty percent faster."
+    },
+    {
+      "name": "a_spaced_percent_after_a_lowercase_name_is_no_range",
+      "fn": "pronounce",
+      "input": "on iPhone 15 - 20% off",
+      "output": "on iPhone 15 - twenty percent off"
+    },
+    {
+      "name": "a_spaced_percent_range_after_a_range_word_says_to",
+      "fn": "pronounce",
+      "input": "About 10 - 20% more, from 10 - 20%, and it is 10 – 20% faster.",
+      "output": "About ten to twenty percent more, from ten to twenty percent, and it is ten to twenty percent faster."
+    },
+    {
+      "name": "a_count_of_any_plural_after_on_is_not_a_month_first_date",
+      "fn": "pronounce",
+      "input": "It failed on 3/20 prompts, on 4/18 hosts and on 5/24 PRs.",
+      "output": "It failed on three of twenty prompts, on four of eighteen hosts and on five of twenty four P R's."
+    },
+    {
+      "name": "a_month_first_date_may_be_followed_by_a_word_in_s",
+      "fn": "pronounce",
+      "input": "The call on 3/20 was short, and it is due 12/31 unless it rains.",
+      "output": "The call on the twentieth of March was short, and it is due the thirty first of December unless it rains."
+    },
+    {
+      "name": "numbers_in_bengali_thai_and_tamil_digits_are_said_in_a_percent_or_measure",
+      "fn": "pronounce",
+      "input": "৫০%, ๕๐ GB and ௫௦%",
+      "output": "fifty percent, fifty gigabytes and fifty percent"
+    },
+    {
+      "name": "krone_amounts_that_share_a_scale_keep_their_decimals",
+      "fn": "pronounce",
+      "input": "NOK 2.75 to 3.25 billion, between NOK 2.75 and 3.25 billion, NOK 2,75–3,25 billion, NOK 2.75-3.25 billion and kr 2 to 3 million.",
+      "output": "NOK two point seven five to three point two five billion, between NOK two point seven five and three point two five billion, NOK two point seven five to three point two five billion, NOK two point seven five to three point two five billion and kr two to three million."
+    },
+    {
+      "name": "a_krone_amount_with_a_hyphen_before_the_scale_keeps_its_decimals",
+      "fn": "pronounce",
+      "input": "A NOK 2.75-billion deal, NOK 2.75bn and NOK 2.75\nbillion",
+      "output": "A NOK two point seven five billion deal, NOK two point seven five billion and NOK two point seven five billion"
+    },
+    {
+      "name": "a_krone_amount_with_groups_and_a_scale_is_read_whole",
+      "fn": "pronounce",
+      "input": "NOK 1.250,50 million, NOK 1,250.50 million, NOK 1 250,50 million and NOK 1.250.000,50 million",
+      "output": "NOK one thousand two hundred and fifty point five zero million, NOK one thousand two hundred and fifty point five zero million, NOK one thousand two hundred and fifty point five zero million and NOK one million two hundred and fifty thousand point five zero million"
+    },
+    {
+      "name": "a_krone_range_without_a_scale_keeps_its_ore",
+      "fn": "pronounce",
+      "input": "NOK 2.75 to 3 each",
+      "output": "two kroner seventy five to 3 each"
+    },
+    {
+      "name": "a_spaced_percent_range_after_a_common_verb_or_adverb_says_to",
+      "fn": "pronounce",
+      "input": "Revenue rose 10 - 20%. It saves 10 – 20%. You get 10 – 20% more. Reduced 10 - 20%, typically 10 - 20%, still another 10 - 20%.",
+      "output": "Revenue rose ten to twenty percent. It saves ten to twenty percent. You get ten to twenty percent more. Reduced ten to twenty percent, typically ten to twenty percent, still another ten to twenty percent."
+    },
+    {
+      "name": "a_month_first_date_before_a_name_or_after_due_and_until_is_no_count",
+      "fn": "pronounce",
+      "input": "It is due 3/15 Paris time, open until 3/15 sales end, due 12/31 besides, and on 3/15 James left; on 3/15 sometimes.",
+      "output": "It is due the fifteenth of March Paris time, open until the fifteenth of March sales end, due the thirty first of December besides, and on the fifteenth of March James left; on the fifteenth of March sometimes."
+    },
+    {
+      "name": "a_count_of_an_all_capitals_plural_after_on_is_no_date",
+      "fn": "pronounce",
+      "input": "It ran on 3/16 GPUs.",
+      "output": "It ran on three sixteenths G P U's."
+    },
+    {
+      "name": "a_krone_amount_with_two_dot_groups_is_no_version",
+      "fn": "pronounce",
+      "input": "NOK 1.250.000 million, NOK 1.250.000, kr. 1.250.000 each and 1.250.000 kr",
+      "output": "NOK one million two hundred and fifty thousand million, one million two hundred and fifty thousand kroner, one million two hundred and fifty thousand kroner each and one million two hundred and fifty thousand kroner"
+    },
+    {
+      "name": "a_krone_range_with_the_code_twice_shares_its_scale",
+      "fn": "pronounce",
+      "input": "NOK 2.75 to NOK 3.25 billion",
+      "output": "NOK two point seven five to three point two five billion"
+    },
+    {
+      "name": "two_krone_amounts_joined_by_and_stay_two",
+      "fn": "pronounce",
+      "input": "We paid NOK 300 and NOK 2 million. It costs NOK 500 and 3 million users pay it.",
+      "output": "We paid three hundred kroner and NOK two million. It costs five hundred kroner and 3 million users pay it."
+    },
+    {
+      "name": "a_krone_range_after_between_shares_its_scale",
+      "fn": "pronounce",
+      "input": "between NOK 500 and NOK 700 million",
+      "output": "between NOK five hundred and seven hundred million"
+    },
+    {
+      "name": "a_krone_range_with_a_scale_on_both_ends_has_no_ore",
+      "fn": "pronounce",
+      "input": "NOK 500 million-2 billion and NOK 2.75 million-3.25 million",
+      "output": "NOK 500 million-2 billion and NOK two point seven five million-3.25 million"
+    },
+    {
+      "name": "a_krone_range_with_spaced_groups_or_a_letter_scale_is_read_whole",
+      "fn": "pronounce",
+      "input": "NOK 1 000 to 2 000 million, NOK 500 to 1 000 million and NOK 2.75 to 3.25M",
+      "output": "NOK one thousand to two thousand million, NOK five hundred to one thousand million and NOK two point seven five to three point two five million"
     }
   ]
 }

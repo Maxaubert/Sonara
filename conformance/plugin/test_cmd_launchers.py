@@ -74,6 +74,27 @@ def test_the_hook_gives_the_event_to_the_newest_runtime(box, release, exes, tmp_
     assert release.hits == {}, "nothing downloaded"
 
 
+def test_the_hook_repairs_a_runtime_that_lost_sonarad(box, release, exes):
+    box.install(exes)
+    (box.dest / ph.SONARAD).unlink()
+    assert hook(box).stdout.strip() == "{}"
+    release.open_gate()
+    box.wait_for(lambda: (box.dest / ph.SONARAD).is_file(), what="the repair")
+    installs(box, release)
+
+
+def test_the_hook_uses_the_whole_runtime_when_a_newer_one_lost_sonarad(box, release, exes, tmp_path):
+    box.install(exes)
+    newer = box.install(exes, NEWER)
+    (newer / ph.SONARAD).unlink()
+    # Only the whole one can answer.
+    (newer / ph.HOOK).write_bytes(b"not a program")
+    capture = tmp_path / "capture"
+    hook(box, SONARA_CAPTURE=str(capture), SONARA_NO_START="1")
+    assert list(capture.glob("*.json")), "the whole runtime got the event"
+    assert release.hits == {}, "nothing downloaded"
+
+
 def test_an_older_runtime_does_not_serve_the_hook(box, release, exes):
     box.install(exes, "0.0.1")
     hook(box)

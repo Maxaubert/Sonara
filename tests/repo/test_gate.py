@@ -4,6 +4,10 @@ job names the branch protection requires."""
 from __future__ import annotations
 
 import importlib.util
+import os
+import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -187,3 +191,95 @@ def test_the_embed_gate_builds_the_release_zip_inputs_and_points_at_the_release_
     assert "--release" in build
     suite = next(s for s in steps if s[0] == "tests/embed")
     assert Path(suite[3]["SONARAD"]).parts[-2:] == ("release", "sonarad" + gate.EXE)
+
+
+def _load(rel):
+    spec = importlib.util.spec_from_file_location(Path(rel).stem + "_under_test", REPO / rel)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclasses look their module up
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _built(folder):
+    """Stand-ins for the three built programs in ``folder``."""
+    folder.mkdir(parents=True)
+    for name in ("sonarad", "sonara-hook", "sonara"):
+        (folder / (name + gate.EXE)).write_bytes(b"x")
+    return folder
+
+
+def test_every_step_uses_the_programs_cargo_built_into_its_target_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(gate, "_on_windows", lambda: True)
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path))
+    for name, build in (("conformance", "debug"), ("e2e", "debug"), ("sdk", "release"), ("embed", "release")):
+        used = 0
+        for label, argv, _cwd, env in gate.steps_for(name, None, False):
+            for value in [v for k, v in env.items() if k != "PYTHONPATH"] + argv:
+                assert not value.startswith("target/"), (name, label, value)
+                assert not Path(value).is_relative_to(REPO / "target"), (name, label, value)
+                used += Path(value).is_relative_to(tmp_path / build)
+        assert used, name
+
+
+def test_a_relative_target_folder_is_in_the_repository_as_for_cargo(monkeypatch):
+    monkeypatch.setenv("CARGO_TARGET_DIR", "out")
+    assert Path(gate._debug_env()["SONARAD"]).parent == REPO / "out" / "debug"
+    monkeypatch.delenv("CARGO_TARGET_DIR")
+    assert Path(gate._debug_env()["SONARAD"]).parent == REPO / "target" / "debug"
+
+
+def test_the_test_suites_find_the_programs_in_cargos_target_folder(monkeypatch, tmp_path):
+    for name in ("SONARAD", "SONARA_HOOK"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path))
+    harness = _load("conformance/harness.py")
+    client = _load("clients/python/tests/conftest.py")
+    embed = _load("tests/embed/support.py")
+    # Nothing built there yet: a build left in <repo>/target is not used.
+    assert (harness.find_sonarad(), harness.find_hook()) == (None, None)
+    assert (client.find_sonarad(), embed.find_runtime()) == (None, None)
+    exes = _built(tmp_path / "release")
+    sonarad = exes / ("sonarad" + gate.EXE)
+    assert harness.find_sonarad() == sonarad
+    assert harness.find_hook() == exes / ("sonara-hook" + gate.EXE)
+    assert client.find_sonarad() == sonarad
+    assert embed.find_runtime() == sonarad
+
+
+def test_the_node_tests_find_the_runtime_in_cargos_target_folder(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    sonarad = _built(tmp_path / "debug") / ("sonarad" + gate.EXE)
+    env = {k: v for k, v in os.environ.items() if k != "SONARAD"}
+    helpers = (REPO / "clients" / "ts" / "test" / "helpers.mjs").as_uri()
+    code = "import({0!r}).then((m) => console.log(m.findSonarad()))".format(helpers)
+    out = subprocess.run([node, "-e", code], env={**env, "CARGO_TARGET_DIR": str(tmp_path)},
+                         capture_output=True, text=True, check=True).stdout
+    assert Path(out.strip()) == sonarad
+
+
+def test_the_packaging_scripts_default_to_the_runtime_in_cargos_target_folder(monkeypatch, tmp_path):
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path))
+    where = re.escape(str(tmp_path / "release"))
+    with pytest.raises(SystemExit, match=where):
+        _load("packaging/build_packages.py").main(["--out", str(tmp_path / "out")])
+    release_zip = _load("packaging/release_zip.py")
+    used = []
+    monkeypatch.setattr(release_zip, "build_archive", lambda exe, *a: used.append(exe) or exe)
+    monkeypatch.setattr(release_zip, "write_sums", lambda *a: None)
+    release_zip.main(["--platform", "win-x64", "--out", str(tmp_path / "dist")])
+    assert used == [tmp_path / "release" / "sonarad.exe"]
+
+
+def test_the_npm_runtime_build_reads_cargos_target_folder(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = REPO / "packaging" / "npm-runtime" / "scripts" / "build.mjs"
+    # Nothing is built there, so it stops before it writes anything.
+    p = subprocess.run([node, str(script)], env={**os.environ, "CARGO_TARGET_DIR": str(tmp_path)},
+                       capture_output=True, text=True)
+    assert p.returncode == 1
+    assert str(tmp_path / "release" / "sonarad.exe") in p.stderr, p.stderr

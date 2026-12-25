@@ -12,6 +12,7 @@ use sonara_engine::fake::FakeEngine;
 use sonara_reader::{Config, Control, QueueMode, ReaderHandle, Registry};
 use sonara_system::audio::{Activity, AudioConfig, AudioControl, AudioMode, DUCK_STATE};
 use sonara_system::fake::Fake;
+use sonara_system::pausing::SETTLE;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -371,6 +372,62 @@ fn a_mute_just_as_reading_starts_never_leaves_media_paused() {
     c.set_activity(Activity::Held);
     c.sync();
     assert!(eventually(|| fake.media("spotify").unwrap().playing));
+}
+
+#[test]
+fn media_that_reports_its_pause_seconds_late_is_resumed() {
+    let (fake, c) = paused_rig(2000);
+    c.set_activity(Activity::Held);
+    c.sync();
+    assert!(eventually(|| fake.media("spotify").unwrap().playing));
+}
+
+#[test]
+fn media_that_reports_late_is_resumed_while_another_app_answers_slowly() {
+    // The slow app holds the worker until the late one's time is over, so
+    // nothing looked at it meanwhile.
+    let fake = Fake::new();
+    fake.add_media("spotify", true);
+    fake.add_media("slow", true);
+    fake.edit(|w| {
+        w.media[0].status_lag_ms = 2500;
+        w.media[1].hang_ms = 1900;
+    });
+    let (c, _) = control(&fake, Duration::ZERO);
+    c.set_mode(AudioMode::Pause);
+    c.arm(true);
+    c.set_activity(Activity::Speaking);
+    c.set_activity(Activity::Held);
+    c.sync();
+    assert!(eventually(|| fake.media("spotify").unwrap().playing));
+    assert!(fake.media("slow").unwrap().playing);
+}
+
+#[test]
+fn media_the_user_started_before_its_pause_was_seen_is_left_alone_after_a_while() {
+    let (fake, c) = paused_rig(0);
+    fake.edit(|w| w.media[0].playing = true);
+    c.set_activity(Activity::Idle);
+    c.sync();
+    // Past `SETTLE` and the look that follows it.
+    std::thread::sleep(SETTLE + Duration::from_millis(500));
+    fake.edit(|w| w.media[0].playing = false);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(fake.media("spotify").unwrap().plays, 0);
+}
+
+#[test]
+fn media_the_user_started_and_paused_again_after_a_message_stays_paused() {
+    // The pause was reported while Sonara read, so what plays at the end
+    // was started by the user.
+    let (fake, c) = paused_rig(0);
+    std::thread::sleep(Duration::from_millis(600));
+    fake.edit(|w| w.media[0].playing = true);
+    c.set_activity(Activity::Idle);
+    c.sync();
+    fake.edit(|w| w.media[0].playing = false);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(fake.media("spotify").unwrap().plays, 0);
 }
 
 #[test]

@@ -50,13 +50,15 @@ WAV or PCM), the runtime speaks that sentence with its built-in engine (Kokoro, 
 back to the OS engine) and, once per episode, prepends a short cue:
 `<label> cannot be reached. Reading with the built-in voice.` (`has no key`, `refused the key`,
 `is out of credit`, `is busy`, `has a server problem`, `does not know this voice`,
-`settings do not work`). An episode ends with a success or a change of the profile or key.
+`settings do not work`). The cue is spoken even when the built-in engine cannot read the text itself
+(Kokoro reads English only). An episode ends with a success or a change of the profile or key.
 `state.engine_status` of the engine shows the `reason` and the `fallback`: `waiting` while it will
 try again by itself (the breaker after two transient failures in a row: 30 s, doubling to 300 s,
 with no network wait meanwhile; `quota`: 10 minutes), `unavailable` while the user must change
 something (`no_key`, `auth`, `bad_voice` for that voice, `bad_config`, which another voice
-may still end, `format`). A sentence goes to
-the provider once (a 429 or 503 with a `Retry-After` of at most 1.5 s is tried once more); a longer
+may still end, `format`). The status is about the voice in use: choosing another voice ends a
+`bad_voice` status at once, and a refused preview of another voice does not change it. A sentence
+goes to the provider once (a 429 or 503 with a `Retry-After` of at most 1.5 s is tried once more); a longer
 wait the provider asks for (`Retry-After`, Gemini's `retryDelay`) is kept from the first failure on:
 nothing is sent before it ends (a rate limit up to 300 s; `quota` at least 10 minutes, up to 24
 hours) (since 0.19.0, #235). A `quota` failure is never tried again at once. For an engine with a
@@ -408,7 +410,7 @@ A request's `id` is its correlation id (echoed in the reply), so these messages 
 |---|---|---|
 | `engine_list` | none | `{engines: [view...], builtin: ["kokoro", "onecore"], kinds: ["openai-compatible", "elevenlabs", "azure", "google", "gemini", "cartesia", "deepgram", "command"], presets: [...]}`; on macOS `builtin` is `["kokoro", "macos"]` |
 | `engine_add` | `engine` (the profile), `secret?` (stored as its key, without the white space around it; sets `key_ref` to the OS key store, `credman` or `keychain`, when absent, `E_BAD_REQUEST` with `env:` or `none`), `replace?` (default `false`) | `{engine: view}`. Validates, saves `engines.json`, stores the key, registers the engine; it does not select it. Kind `command`, or an id that is a `command` profile, is `E_FORBIDDEN` (protocol 1.3; above). An existing id without `replace: true` is `E_BAD_REQUEST`; a replace keeps the stored key unless `secret` is given or the origin changes (then the key is deleted, see Keys), forgets the engine's failures and cached audio, and applies to the next sentence when it is the current engine |
-| `engine_remove` | `engine`, `forget_key?` (default `true`) | `{removed: "<id>", engine: "<engine now in force>"}`. The current engine is first switched to the default choice (Kokoro when installed, else the OS engine; saved like any `set`); then the engine is unregistered, removed from `engines.json` and its stored key deleted |
+| `engine_remove` | `engine`, `forget_key?` (default `true`) | `{removed: "<id>", engine: "<engine now in force>"}`. The engine is removed from `engines.json`; then, when it is the current one, Sonara switches to the default choice (Kokoro when installed, else the OS engine; saved like any `set`), the engine is unregistered and its stored key deleted. When the file cannot be saved (`E_ENGINE`), the engine, its key and the voice stay as they were |
 | `engine_key` | `engine`, `secret` (a string, stored without the white space around it, or `null` to delete) | `{engine, key_present}`; the key is bound to the profile's origin now; clears a `no_key` or `auth` block. `E_BAD_REQUEST` for a profile whose `key_ref` is `env:` or `none` |
 | `engine_reload` | none (protocol 1.3; any other field is ignored: it never takes a profile) | `engine_list`'s fields plus `problems` (the lines also logged). Reads `engines.json` again after the user or `sonara engines add --kind command` changed it: an unchanged profile keeps its engine, a changed one is replaced (applies to the next sentence when current), one that is gone or now unusable is unregistered, and a current engine that went away is switched to the default choice (saved like any `set`). A stored key whose address (or, for a `command`, program) is no longer its entry's is deleted (see Keys); other keys are untouched, also when the entry's address is not valid. A file that cannot be read or is not JSON is `E_BAD_REQUEST` and changes nothing. `engine_add` and `engine_remove` first read `engines.json` again when it changed on disk since the runtime last read or saved it, so a save never writes an older list over the user's edit (a file that cannot be read or is not JSON fails them the same way and is not overwritten) |
 | `engine_test` | `engine`, `text?` (default "Hello. This is how Sonara sounds with this voice.", at most 300 characters), `voice?`, `play?` (default `true`) | `{engine, voice, ms, sample_rate, duration_ms}`. One synthesis at the current rate with no fallback and no cache, with the voice of [the voice rule](#the-voice-rule), played as a clip over whatever is read (as `preview`) when `play`; it is sent even while Sonara is muted (the user asked for it). A success clears the engine's blocks and breaker; a failure is `E_ENGINE` with `reason` |

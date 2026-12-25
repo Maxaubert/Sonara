@@ -10,7 +10,6 @@ use sonara_reader::{Config, ReaderHandle, Registry};
 use sonarad::home::Home;
 use sonarad::null_output::NullOutput;
 use sonarad::support_log::watch_reading;
-use sonarad::trace_log::Origins;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,12 +47,7 @@ fn check(mode: SendMode) {
     )
     .unwrap();
     let tags = channels.clone();
-    watch_reading(
-        &home,
-        &reader,
-        Box::new(move |id| tags.tag(id)),
-        Origins::default(),
-    );
+    watch_reading(&home, &reader, Box::new(move |id| tags.tag(id)));
     for text in [
         "Hello there. This is **bold** text.",
         "Second item with `code` and a [link](https://example.com).",

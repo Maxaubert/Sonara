@@ -460,10 +460,13 @@ impl Rest {
                 Err(e) => return Some(Err(e)),
             }
         }
-        match fb.synthesize(&rest, &self.fallback_voice, self.rate) {
-            Ok(s) => self.tail = Some(Box::new(cue.into_iter().chain(s))),
-            Err(e) => return Some(Err(e)),
-        }
+        let rest: PcmStream = match fb.synthesize(&rest, &self.fallback_voice, self.rate) {
+            Ok(s) => s,
+            Err(Error::Cancelled) => return Some(Err(Error::Cancelled)),
+            // A text the fallback refuses still leaves the cue heard.
+            Err(e) => Box::new(std::iter::once(Err(e))),
+        };
+        self.tail = Some(Box::new(cue.into_iter().chain(rest)));
         self.next_of_tail()
     }
 

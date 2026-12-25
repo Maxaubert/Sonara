@@ -65,6 +65,10 @@ pub struct FakeMedia {
     /// The app reports a pause or play only this long after it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub status_lag_ms: u64,
+    /// A state query fails, which `is_playing` takes for "not playing" (as
+    /// on macOS).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub query_fails: bool,
     /// What it reported before the last change, and when that was (Unix
     /// milliseconds).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -502,7 +506,12 @@ impl MediaSession for FakeMediaSession {
     }
 
     fn is_playing(&self) -> PResult<bool> {
-        self.with(|m| Ok(m.reported()))
+        self.with(|m| Ok(m.reported() && !m.query_fails))
+    }
+
+    fn reads_paused(&self) -> bool {
+        self.with(|m| Ok(!m.query_fails && !m.reported()))
+            .unwrap_or(false)
     }
 
     fn pause(&self) -> PResult<()> {

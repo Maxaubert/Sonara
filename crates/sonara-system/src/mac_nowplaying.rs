@@ -319,6 +319,18 @@ impl MediaSession for NowPlayingSession {
         }
     }
 
+    /// Only an answer about this media counts; state 0 is "unknown".
+    fn reads_paused(&self) -> bool {
+        match self.inner.ask(Mode::Read, None) {
+            Ok(Answer {
+                ok: true,
+                now: Some(now),
+                ..
+            }) => now.same(&self.want) && !now.playing() && now.state != 0,
+            _ => false,
+        }
+    }
+
     /// Pause it if it is still the now-playing media and plays. Anything
     /// else is an error, so the pauser never resumes it later; a timeout
     /// passes through (it may have paused).
@@ -441,6 +453,24 @@ mod tests {
         assert!(media.sessions().is_empty());
         assert!(media.sessions().is_empty());
         assert!(media.sessions().is_empty());
+    }
+
+    #[test]
+    fn a_read_that_fails_is_not_a_reported_pause() {
+        let (run, _) = canned(vec![
+            Err(format!("{TIMED_OUT} after 2000 ms")),
+            Ok(r#"{"ok":false,"why":"MediaRemote did not load"}"#),
+            Ok(
+                r#"{"ok":true,"now":{"app":"com.google.Chrome","title":"A video","state":0,"isPlaying":false}}"#,
+            ),
+            Ok(CHROME_PLAYING),
+            Ok(CHROME_PAUSED),
+        ]);
+        let s = chrome(run);
+        for why in ["timeout", "unavailable", "unknown state", "playing"] {
+            assert!(!s.reads_paused(), "{why}");
+        }
+        assert!(s.reads_paused());
     }
 
     #[test]

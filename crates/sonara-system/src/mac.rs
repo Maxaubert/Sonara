@@ -1063,6 +1063,11 @@ fn playing_from(answer: PResult<String>) -> PResult<bool> {
     }
 }
 
+/// The same answer for `reads_paused`: a failed query tells nothing.
+fn paused_from(answer: PResult<String>) -> bool {
+    answer.is_ok_and(|state| state != "playing")
+}
+
 impl AppleScriptApp {
     fn ask(&self, what: &str) -> PResult<String> {
         // The bundle id is one of `MEDIA_APPS` (no quoting needed).
@@ -1089,6 +1094,10 @@ impl MediaSession for AppleScriptApp {
     /// a player the user quit: never leave an app paused.
     fn is_playing(&self) -> PResult<bool> {
         playing_from(self.ask("a.playerState()"))
+    }
+
+    fn reads_paused(&self) -> bool {
+        paused_from(self.ask("a.playerState()"))
     }
 
     fn pause(&self) -> PResult<()> {
@@ -1356,6 +1365,13 @@ mod tests {
         let timed_out = Err(format!("{TIMED_OUT} after 2000 ms"));
         assert_eq!(playing_from(timed_out), Ok(false));
         assert_eq!(playing_from(Err("osascript: -1743".into())), Ok(false));
+    }
+
+    #[test]
+    fn a_state_query_that_fails_is_not_a_reported_pause() {
+        assert!(!paused_from(Err(format!("{TIMED_OUT} after 2000 ms"))));
+        assert!(!paused_from(Ok("playing".into())));
+        assert!(paused_from(Ok("paused".into())));
     }
 
     fn chrome() -> PResult<Option<Snapshot>> {

@@ -40,6 +40,12 @@ pub trait AudioSessions {
 pub trait MediaSession {
     fn app_id(&self) -> PResult<String>;
     fn is_playing(&self) -> PResult<bool>;
+    /// Whether the app itself says it does not play. A platform whose
+    /// `is_playing` takes a failed query for "not playing" (macOS) tells
+    /// the two apart here.
+    fn reads_paused(&self) -> bool {
+        matches!(self.is_playing(), Ok(false))
+    }
     fn pause(&self) -> PResult<()>;
     fn play(&self) -> PResult<()>;
 }

@@ -24,7 +24,8 @@
 #      one way; with --no-start all stay, as their runtime may still run).
 # bin/sonara-hook-launch runs it in the background from a hook (with
 # --lock, the lock folder it took, removed here when done); bin/sonara runs
-# it in the foreground before a slash command. A failure is logged to
+# it in the foreground before a slash command. A failure (also a program
+# that is gone again after step 5) is logged to
 # <home>/logs/bootstrap.log and recorded in runtime/.bootstrap.failed, so
 # hooks retry only after a few minutes. A stop made while it runs from a
 # hook (<home>/stopped) ends it without installing or starting anything.
@@ -223,6 +224,13 @@ EOF
             started=""
         fi
     fi
+    # Antivirus may take a program away again as soon as it is installed or
+    # started: a failure like any other, or every hook would download again.
+    if ! stopped && ! installed "$dest"; then
+        err="a program is gone from $dest right after the install (antivirus?)"
+        ok=""
+        started=""
+    fi
     # Remove older releases once this one runs (a folder still in use stays
     # and the next `sonara start` removes it). Upgrades go one way: a newer
     # release's folder stays.
@@ -240,7 +248,8 @@ EOF
             fi
         done
     fi
-else
+fi
+if [ -z "$ok" ]; then
     code=1
     log "Sonara runtime $ver not installed: $err"
     # An uninstall meanwhile removed the folder: it is not made again.

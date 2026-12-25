@@ -235,6 +235,22 @@ fn a_restore_right_after_a_pause_resumes_an_app_that_reports_the_pause_late() {
 }
 
 #[test]
+fn a_state_query_that_fails_while_paused_is_not_a_reported_pause() {
+    // macOS: a failed query reads as "not playing".
+    let (fake, mut p, _) = setup("query-fails");
+    fake.add_media("spotify", true);
+    fake.edit(|w| w.media[0].status_lag_ms = 300);
+    p.pause();
+    fake.edit(|w| w.media[0].query_fails = true);
+    p.pause_late();
+    fake.edit(|w| w.media[0].query_fails = false);
+    p.resume();
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(p.resume_late(), vec!["spotify"]);
+    assert!(fake.media("spotify").unwrap().playing);
+}
+
+#[test]
 fn the_exit_waits_briefly_for_a_pause_that_is_reported_late() {
     // F25: nothing retries after the exit.
     let (fake, mut p, state) = setup("stale-exit");
@@ -260,6 +276,41 @@ fn a_session_the_user_started_during_speech_is_left_alone_in_the_end() {
     assert_eq!(fake.media("spotify").unwrap().plays, 0);
     assert!(!p.has_pending());
     assert!(!state.exists());
+}
+
+#[test]
+fn media_the_user_paused_long_after_the_pause_is_not_started_again() {
+    // The user pressed play while Sonara read and paused again later: a
+    // retry took that for Sonara's own pause, reported late.
+    let (fake, mut p, state) = setup("user-paused");
+    fake.add_media("spotify", true);
+    p.pause();
+    fake.edit(|w| w.media[0].playing = true);
+    p.resume();
+    std::thread::sleep(SETTLE);
+    // The worker looks all the time (`awaits_late`).
+    assert!(p.resume_late().is_empty());
+    fake.edit(|w| w.media[0].playing = false);
+    assert!(p.retry().is_empty());
+    assert_eq!(fake.media("spotify").unwrap().plays, 0);
+    assert!(!p.has_pending());
+    assert!(!state.exists());
+}
+
+#[test]
+fn media_the_user_paused_is_not_started_after_the_next_message() {
+    let (fake, mut p, _) = setup("user-paused-next");
+    fake.add_media("spotify", true);
+    p.pause();
+    fake.edit(|w| w.media[0].playing = true);
+    p.resume();
+    std::thread::sleep(SETTLE);
+    // The worker looks all the time (`awaits_late`).
+    assert!(p.resume_late().is_empty());
+    fake.edit(|w| w.media[0].playing = false);
+    p.pause();
+    assert!(p.resume().is_empty());
+    assert_eq!(fake.media("spotify").unwrap().plays, 0);
 }
 
 fn clocked(tag: &str) -> (Fake, MediaPauser, PathBuf, Rc<Cell<u64>>) {

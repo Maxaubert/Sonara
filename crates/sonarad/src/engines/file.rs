@@ -223,17 +223,6 @@ impl Engines {
         self.skipped.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Whether a change can be saved now: a file that cannot be read or is
-    /// not JSON refuses it (`take_in_file_changes`). It changes nothing, so
-    /// a caller can ask before it acts on the change.
-    pub fn check_file(&self) -> Result<(), Failure> {
-        let text = read_text(&self.file).map_err(refused)?;
-        if *self.seen() != text {
-            parse_file(text.as_deref()).map_err(refused)?;
-        }
-        Ok(())
-    }
-
     /// Before a save: take in what was written to the file since it was
     /// last read or saved (a lost update otherwise). A file that cannot be
     /// read or is not JSON is refused, never overwritten.

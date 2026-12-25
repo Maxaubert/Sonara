@@ -49,6 +49,8 @@ enum Cmd {
         gen: u64,
         /// More audio comes (`Append`) until `Finish`.
         open: bool,
+        /// When it was asked for (`Worker::late`).
+        sent: Instant,
     },
     Append {
         gen: u64,
@@ -64,6 +66,7 @@ enum Cmd {
     Clip {
         samples: Vec<i16>,
         sample_rate: u32,
+        sent: Instant,
     },
     /// The stream with this number reported an error (device unplugged...).
     DeviceLost {
@@ -345,6 +348,7 @@ impl Output for RodioOutput {
             chunk: chunk_index,
             gen,
             open: false,
+            sent: Instant::now(),
         });
     }
 
@@ -355,6 +359,7 @@ impl Output for RodioOutput {
             chunk: chunk_index,
             gen,
             open: true,
+            sent: Instant::now(),
         });
     }
 
@@ -386,6 +391,7 @@ impl Output for RodioOutput {
         self.send(Cmd::Clip {
             samples: samples.to_vec(),
             sample_rate,
+            sent: Instant::now(),
         });
     }
 }
@@ -481,7 +487,8 @@ impl Worker {
                     chunk,
                     gen,
                     open,
-                } => self.play(pcm, item, chunk, gen, open),
+                    sent,
+                } => self.play(pcm, item, chunk, gen, open, sent),
                 Cmd::Append { gen, pcm } => {
                     if let (Some(s), Some(g)) = (&self.sink, self.loaded) {
                         if g == gen {
@@ -531,7 +538,8 @@ impl Worker {
                 Cmd::Clip {
                     samples,
                     sample_rate,
-                } => self.clip(samples, sample_rate),
+                    sent,
+                } => self.clip(samples, sample_rate, sent),
                 Cmd::DeviceLost { stream, reason } => self.device_lost(stream, reason),
                 Cmd::Shutdown => break,
             }
@@ -551,15 +559,18 @@ impl Worker {
     /// stream that was opened for it. L3 times what follows a chime by the
     /// clock, from when it asked for the chime (#238), so it waits as long
     /// as the device took to open instead of sounding over the chime's end.
-    fn late(&mut self) -> Option<SamplesBuffer> {
+    /// What it already waited since it was `sent` (behind that very open)
+    /// counts.
+    fn late(&mut self, sent: Instant) -> Option<SamplesBuffer> {
         if self.clips.iter().all(Sink::empty) {
             // What comes now is on time again.
             self.lag = Duration::ZERO;
         }
-        if self.lag.is_zero() {
+        let wait = self.lag.saturating_sub(sent.elapsed());
+        if wait.is_zero() {
             return None;
         }
-        let n = self.lag.as_millis() as usize * 48;
+        let n = wait.as_millis() as usize * 48;
         Some(SamplesBuffer::new(1, 48_000, vec![0.0; n]))
     }
 
@@ -616,7 +627,15 @@ impl Worker {
             .ok_or_else(|| "no stream".to_string())
     }
 
-    fn play(&mut self, pcm: Vec<PcmChunk>, item: ItemId, chunk: usize, gen: u64, open: bool) {
+    fn play(
+        &mut self,
+        pcm: Vec<PcmChunk>,
+        item: ItemId,
+        chunk: usize,
+        gen: u64,
+        open: bool,
+        sent: Instant,
+    ) {
         if let Some(d) = &mut self.dump {
             d.play(item.0, chunk, &pcm);
         }
@@ -637,7 +656,7 @@ impl Worker {
             }
         };
         sink.set_volume(self.volume);
-        if let Some(silence) = self.late() {
+        if let Some(silence) = self.late(sent) {
             sink.append(silence);
         }
         let tx = self.events.clone();
@@ -659,7 +678,7 @@ impl Worker {
         self.awaiting_finish = open;
     }
 
-    fn clip(&mut self, samples: Vec<i16>, sample_rate: u32) {
+    fn clip(&mut self, samples: Vec<i16>, sample_rate: u32, sent: Instant) {
         if let Some(d) = &mut self.dump {
             d.clip(&samples, sample_rate);
         }
@@ -676,18 +695,15 @@ impl Worker {
         } else {
             self.opened_on.clone()
         };
-        let asked = self.stream.is_none().then(Instant::now);
+        let opens = self.stream.is_none();
         // A clip is a cue: with no device it is dropped, nothing to report.
         if let (Some(buffer), Ok(stream)) = (to_buffer(&pcm), self.ensure_stream(default)) {
             let sink = Sink::connect_new(stream.mixer());
             sink.set_volume(volume);
-            match asked {
-                Some(asked) => self.lag = asked.elapsed(),
-                None => {
-                    if let Some(silence) = self.late() {
-                        sink.append(silence);
-                    }
-                }
+            if opens {
+                self.lag = sent.elapsed();
+            } else if let Some(silence) = self.late(sent) {
+                sink.append(silence);
             }
             sink.append(buffer);
             self.clips.retain(|c| !c.empty());
@@ -1080,6 +1096,27 @@ mod tests {
         );
         let started = asked.elapsed();
         assert!(started >= Duration::from_millis(500), "{started:?}");
+    }
+
+    /// The speech may already wait in the queue while the device opens: that
+    /// wait counts, so the speech is not put off by the whole time twice.
+    #[test]
+    fn speech_queued_while_the_device_opens_adds_no_extra_silence() {
+        let mut f = fake_devices_with("A", true, IDLE_CHECK);
+        f.open_ms.store(1_000, Ordering::SeqCst);
+        let asked = Instant::now();
+        // 200 ms, so it ends at 1200 ms.
+        f.out.play_clip(&[0; 3_200], 16_000);
+        thread::sleep(Duration::from_millis(210));
+        f.out.play(pcm(160), ItemId(1), 0, 1);
+        assert_eq!(
+            f.events.recv_timeout(Duration::from_secs(5)),
+            Ok(AudioEvent::ChunkStarted { gen: 1 })
+        );
+        let started = asked.elapsed();
+        assert!(started >= Duration::from_millis(1_200), "{started:?}");
+        // The whole second again would be 2000 ms at the least.
+        assert!(started < Duration::from_millis(1_900), "{started:?}");
     }
 
     #[test]

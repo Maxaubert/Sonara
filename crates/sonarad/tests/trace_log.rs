@@ -225,6 +225,97 @@ fn what_came_in_what_was_decided_read_and_dropped_is_in_the_log() {
 }
 
 #[test]
+fn the_command_of_a_tool_is_never_in_the_log_even_when_it_is_read_aloud() {
+    let rt = start("tool");
+    let mut c = Client::connect(&rt);
+    c.request(json!({"type": "set", "key": "verbosity", "value": "everything"}));
+    let tool = json!({"type": "tool", "channel": "c1", "name": "Bash", "summary": "deploy --to private-host"});
+    for m in [
+        json!({"type": "channel_open", "channel": "c1", "label": "proj"}),
+        json!({"type": "focus", "channel": "c1"}),
+        json!({"type": "turn_start", "channel": "c1"}),
+        tool.clone(),
+    ] {
+        c.request(m);
+    }
+    wait_log(&rt, "the tool read", |t| {
+        has_line(t, |l| l.starts_with("read text") && l.contains("kind=tool"))
+    });
+    // Dropped while waiting, stored while muted, and of a flushed reply.
+    c.request(json!({"type": "control", "action": "pause"}));
+    c.request(tool.clone());
+    c.request(tool.clone());
+    c.request(json!({"type": "turn_start", "channel": "c1"}));
+    c.request(json!({"type": "set", "key": "mute_level", "value": 1}));
+    c.request(tool.clone());
+    wait_log(&rt, "the dropped and the stored tool", |t| {
+        has_line(t, |l| l.starts_with("drop ") && l.contains("kind=tool"))
+            && has_line(t, |l| {
+                l.starts_with("agent tool") && l.contains("store kind=tool")
+            })
+    });
+    // The stored one read by Up, and one of a muted session that closes.
+    let reads = |t: &str| t.matches("read text item=").count();
+    let before = reads(&log_text(&rt.home));
+    c.request(json!({"type": "set", "key": "mute_level", "value": 0}));
+    c.request(json!({"type": "control", "action": "restart", "channel": "c1"}));
+    wait_log(&rt, "the stored tool read", |t| reads(t) > before);
+    c.request(
+        json!({"type": "set", "key": "channel_prefs", "value": {"channel": "c1", "muted": true}}),
+    );
+    c.request(tool);
+    c.request(json!({"type": "channel_close", "channel": "c1"}));
+    let log = wait_log(&rt, "the tool of the closed session", |t| {
+        has_line(t, |l| {
+            l.starts_with("drop ") && l.contains("kind=tool") && l.contains("reason=closed")
+        })
+    });
+    assert!(has_line(&log, |l| l.starts_with("in {")
+        && l.contains(r#""type":"tool""#)));
+    assert!(!log.contains("private-host"), "{log}");
+}
+
+#[test]
+fn text_dropped_after_a_thousand_others_is_still_known_as_a_tool_or_not() {
+    let rt = start("many");
+    let mut c = Client::connect(&rt);
+    c.request(json!({"type": "set", "key": "verbosity", "value": "everything"}));
+    let tool = |channel: &str, summary: &str| json!({"type": "tool", "channel": channel, "name": "Bash", "summary": summary});
+    for m in [
+        json!({"type": "channel_open", "channel": "c1", "label": "proj"}),
+        json!({"type": "channel_open", "channel": "c2", "label": "other"}),
+        json!({"type": "turn_start", "channel": "c1"}),
+        json!({"type": "turn_start", "channel": "c2"}),
+        // Nothing is read: every text waits in its session.
+        json!({"type": "set", "key": "channel_prefs", "value": {"channel": "c1", "muted": true}}),
+        json!({"type": "set", "key": "channel_prefs", "value": {"channel": "c2", "muted": true}}),
+        json!({"type": "ask", "channel": "c1", "kind": "question", "text": "Which colour?"}),
+        tool("c1", "deploy --to private-host"),
+        json!({"type": "speak", "channel": "c1", "text": "A host's words.", "mode": "append"}),
+    ] {
+        c.request(m);
+    }
+    for i in 0..1100 {
+        c.request(tool("c2", &format!("step {i}")));
+    }
+    c.request(json!({"type": "channel_close", "channel": "c1"}));
+    let closed = |l: &str| l.starts_with("drop channel=c1") && l.contains("reason=closed");
+    let log = wait_log(&rt, "the host's text dropped", |t| {
+        has_line(t, |l| closed(l) && l.contains("A host's words."))
+    });
+    let added = log.matches("agent tool channel=c2 speak kind=tool").count();
+    assert_eq!(added, 1100, "each an entry of its own");
+    assert!(!log.contains("private-host"), "{log}");
+    assert!(has_line(&log, |l| closed(l) && l.contains("kind=tool from=tool")));
+    assert!(
+        has_line(&log, |l| closed(l)
+            && l.contains("kind=question from=")
+            && l.contains("Which colour?")),
+        "{log}"
+    );
+}
+
+#[test]
 fn with_debug_log_off_no_text_is_written_and_the_choice_is_saved() {
     let rt = start("off");
     let mut c = Client::connect(&rt);

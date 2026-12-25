@@ -106,12 +106,23 @@ impl Policy {
     }
 }
 
+/// What L3 pushed (`Channels::add_with`): the kind of text (`prose`,
+/// `question`, `tool`, ...) and the message it came from. Only carried
+/// along, so the log knows what every entry is (`sonarad::trace_log`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub kind: &'static str,
+    pub source: String,
+}
+
 /// One text pushed into a channel. `id` is unique within one router.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub id: u64,
     pub text: String,
     pub label: Option<String>,
+    /// `None` for a host's own text (`Channels::speak`).
+    pub origin: Option<Origin>,
 }
 
 /// Which decision entries `drop_decisions` takes out (module docs, #243).
@@ -625,6 +636,7 @@ impl Router {
                 id: next,
                 text: text.to_string(),
                 label,
+                origin: None,
             },
             replace,
             front,
@@ -1000,6 +1012,14 @@ impl Router {
             c.aside.remove(&entry);
         }
         true
+    }
+
+    /// Say what `id`'s batch entry `entry` is.
+    pub fn set_origin(&mut self, id: &str, entry: u64, origin: Origin) {
+        let c = self.channel_mut(id);
+        if let Some(e) = c.and_then(|c| c.entries.iter_mut().find(|e| e.id == entry)) {
+            e.origin = Some(origin);
+        }
     }
 
     /// Replace the text of `id`'s batch entry `entry` in place (#283: L3

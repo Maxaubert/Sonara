@@ -18,7 +18,8 @@
        go one way; with -NoStart all stay, as their runtime may still run).
   bin/sonara-hook-launch runs it in the background from a hook (with -Lock,
   the lock folder it took, removed here when done); bin/sonara runs it in
-  the foreground before a slash command. A failure is logged to
+  the foreground before a slash command. A failure (also a program that is
+  gone again after step 4) is logged to
   <home>\logs\bootstrap.log and recorded in runtime\.bootstrap.failed, so
   hooks retry only after a few minutes. A stop made while it runs from a
   hook (<home>\stopped) ends it without installing or starting anything.
@@ -193,6 +194,11 @@ try {
       Write-Log "sonara start exited with $LASTEXITCODE"
       $started = $false
     }
+  }
+  # Antivirus may take a program away again as soon as it is installed or
+  # started: a failure like any other, or every hook would download again.
+  if (-not (Test-Stopped) -and -not (Test-Installed $Dest)) {
+    throw "a program is gone from $Dest right after the install (antivirus?)"
   }
   # Remove older releases once this one runs (a folder still in use stays
   # and the next `sonara start` removes it). Upgrades go one way: a newer

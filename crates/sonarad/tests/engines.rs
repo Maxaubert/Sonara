@@ -478,6 +478,43 @@ fn engine_remove_of_the_current_engine_switches_first() {
     );
 }
 
+/// "local" is the current engine, with a voice only it has.
+fn select_local(r: &mut Rig) {
+    r.add("local");
+    for (key, value) in [("engine", "local"), ("voice", "am_echo")] {
+        let o = r.call(json!({"type": "set", "key": key, "value": value}));
+        assert_eq!(o["ok"], true, "{o}");
+    }
+}
+
+#[test]
+fn engine_remove_that_cannot_be_saved_keeps_the_engine_and_the_voice() {
+    let mut r = rig("remove-unsaved", true);
+    select_local(&mut r);
+    // A folder in the place of the temp file: the save fails.
+    std::fs::create_dir_all(r.home.join("engines.json.tmp")).unwrap();
+    let o = r.call(json!({"type": "engine_remove", "engine": "local"}));
+    assert_eq!(code(&o), "E_ENGINE", "{o}");
+    for (key, value) in [("engine", "local"), ("voice", "am_echo")] {
+        assert_eq!(r.call(json!({"type": "get", "key": key}))["value"], value);
+        assert_eq!(r.server.store().user(key), Some(json!(value)));
+    }
+    let l = r.call(json!({"type": "engine_list"}));
+    assert_eq!(l["engines"][0]["current"], true, "{l}");
+    assert!(r.keys.get("local").unwrap().is_some());
+}
+
+#[test]
+fn engine_remove_of_the_current_engine_the_user_took_out_of_the_file_switches() {
+    let mut r = rig("remove-gone", true);
+    select_local(&mut r);
+    write_engines_v2(&r, json!([]));
+    let o = r.call(json!({"type": "engine_remove", "engine": "local"}));
+    assert_eq!(code(&o), "E_NOT_FOUND", "{o}");
+    let o = r.call(json!({"type": "get", "key": "engine"}));
+    assert_eq!(o["value"], "fake", "never an engine that is gone");
+}
+
 #[test]
 fn speech_on_a_profile_reaches_the_provider_and_falls_back_with_a_reason() {
     let mut r = rig("speak", true);

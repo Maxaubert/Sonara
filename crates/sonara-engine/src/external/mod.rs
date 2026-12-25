@@ -190,7 +190,7 @@ pub struct External {
     models: Mutex<Option<(Instant, Vec<ModelInfo>)>>,
     models_failed: Mutex<Option<Instant>>,
     /// The last chunk had no voice (none from the reader or the profile):
-    /// the status says "choose a voice" until one comes.
+    /// the status says "choose a voice" until one is picked.
     voice_missing: AtomicBool,
     clock: Clock,
     hold: Option<Arc<Hold>>,
@@ -529,6 +529,11 @@ impl External {
     /// Speak `text` with the fallback, the cue first once per episode. The
     /// audio comes as the fallback makes it (a whole message plays from
     /// its first sentence, #235).
+    ///
+    /// A text the fallback refuses (Kokoro reads English only) never takes
+    /// the cue with it. A whole message plays the cue, then fails. Between
+    /// sentences the reader drops a chunk that fails, with its audio, so
+    /// there the cue is all of the chunk and the next one fails.
     fn fallback(&self, text: &str, rate: u32, e: ExtError) -> Result<PcmStream> {
         let Some(fb) = self.fallback.clone() else {
             return Err(e.into_engine_error());
@@ -541,7 +546,12 @@ impl External {
                     .collect::<Result<Vec<_>>>()?,
             );
         }
-        let rest = fb.synthesize(text, &self.fallback_voice, rate)?;
+        let rest: PcmStream = match fb.synthesize(text, &self.fallback_voice, rate) {
+            Ok(s) => s,
+            Err(e) if cue.is_empty() || matches!(e, Error::Cancelled) => return Err(e),
+            Err(e) if self.whole_messages() => Box::new(std::iter::once(Err(e))),
+            Err(_) => Box::new(std::iter::empty()),
+        };
         Ok(Box::new(cue.into_iter().map(Ok).chain(rest)))
     }
 
@@ -997,6 +1007,17 @@ impl Engine for External {
 
     fn begin(&self) {
         *self.begun.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.mark());
+    }
+
+    fn voice_in_use(&self, voice: &str) {
+        let voice = match (voice, &self.profile.voice) {
+            ("", Some(v)) => v.as_str(),
+            _ => voice,
+        };
+        if !voice.is_empty() {
+            self.voice_missing.store(false, Ordering::SeqCst);
+        }
+        self.health.voice_in_use(voice);
     }
 
     fn cancel(&self) {

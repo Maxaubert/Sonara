@@ -112,3 +112,9 @@ def test_a_second_render_in_the_same_process_gives_the_same_bytes(tmp_path, buil
     for kind in KINDS:
         first = (tmp_path / "first" / f"{kind}.wav").read_bytes()
         assert (tmp_path / "second" / f"{kind}.wav").read_bytes() == first, kind
+
+
+@pytest.mark.parametrize("notice", ["packaging/notices/models-and-data.md", "THIRD_PARTY_NOTICES.md"])
+def test_the_licence_notice_covers_every_sound_without_a_count(notice):
+    text = (REPO / notice).read_text(encoding="utf-8")
+    assert "The `crates/sonara-agent/sounds/<kind>.wav` files are synthesised" in text

@@ -371,9 +371,22 @@ impl Engines {
         Ok(Models::of(&ext, refresh || ext.models_stale()))
     }
 
-    /// `engine_remove` (after the caller moved off it when current). When
-    /// the save fails, the engine and its key stay.
+    /// `remove_with` for an engine nobody uses now.
+    #[cfg(test)]
     pub fn remove(&self, id: &str, forget_key: bool) -> Result<(), Failure> {
+        self.remove_with(id, forget_key, || Ok(()))
+    }
+
+    /// `engine_remove`. When the save fails, the engine and its key stay.
+    /// `move_off` runs once it is saved and before the engine is
+    /// unregistered: it switches the reader when `id` is current. Its
+    /// failure is returned after the removal is finished.
+    pub fn remove_with(
+        &self,
+        id: &str,
+        forget_key: bool,
+        move_off: impl FnOnce() -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         self.take_in_file_changes()?;
         let mut entries = self.lock();
         let at = entries
@@ -389,7 +402,9 @@ impl Engines {
         self.save(&next, &skipped)?;
         *self.skipped() = skipped;
         *entries = next;
+        // Not held while `move_off` takes the `set` lock.
         drop(entries);
+        let moved = move_off();
         if let State::Ready(x) = &removed.state {
             x.cancel();
             for r in self.registries() {
@@ -402,7 +417,7 @@ impl Engines {
             }
         }
         self.note(&format!("engine remove id={id}"));
-        Ok(())
+        moved
     }
 
     /// `engine_key`: store (or with `None` delete) a profile's key.
