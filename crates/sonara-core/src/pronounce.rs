@@ -757,6 +757,27 @@ fn plain_number(n: &str) -> String {
     }
 }
 
+/// A written amount without its group separators: with both kinds of
+/// separator the last one is the decimal point ("1.250,50" is "1250.50"),
+/// and one kind used twice only groups ("1,250,000"). A single one is left
+/// for `plain_number`.
+fn one_separator(n: &str) -> String {
+    let n = n.replace(' ', "");
+    let Some(last) = n.rfind(['.', ',']) else {
+        return n;
+    };
+    let (whole, frac) = (&n[..last], &n[last + 1..]);
+    if !whole.contains(['.', ',']) {
+        return n;
+    }
+    let point = if whole.contains(&n[last..=last]) {
+        ""
+    } else {
+        "."
+    };
+    format!("{}{point}{frac}", whole.replace(['.', ','], ""))
+}
+
 /// A number as words: digits with separators, a decimal, a sign.
 fn number_words(sign: &str, n: &str) -> String {
     let n = plain_number(n);
@@ -802,6 +823,7 @@ struct Rules {
     phone_plus: Regex,
     phone_cue: Regex,
     money: Regex,
+    nok_scale: Regex,
     nok_before: Regex,
     nok_after: Regex,
     iso_money_after: Regex,
@@ -887,6 +909,9 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         ),
         money: re(
             r"([$£€])(\d(?:[\d,]*\d)?(?:\.\d+)?)(?:\s?(bn|million|billion|thousand|trillion|k|K|m|M|b|B)\b)?(?:\s?[-–]\s?[$£€]?(\d(?:[\d,]*\d)?(?:\.\d+)?)(?:\s?(bn|million|billion|thousand|trillion|k|K|m|M|b|B)\b)?)?",
+        ),
+        nok_scale: re(
+            r"(NOK|kr\.?) ?(\d{1,3}(?:[ .,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?: ?(to|and|-|–) ?((?:NOK|kr\.?) ?)?(\d{1,3}(?:[ .,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?))?[\s-]?((?i:thousand|million|billion|trillion|mill|mrd|bn)|M)",
         ),
         nok_before: re(r"(?:NOK|kr\.?) ?(\d{1,3}(?:[ .,]\d{3})+|\d+)(?:[.,](\d{2}|-))?"),
         nok_after: re(r"(\d{1,3}(?:[ .,]\d{3})+|\d+)(?:[.,](\d{2}|-))? ?(?:kr|NOK)"),
@@ -1319,6 +1344,13 @@ fn versions(t: &str) -> String {
         if p.len() == 3 && p[2].len() == 4 && p[0].len() <= 2 && p[1].len() <= 2 {
             return None;
         }
+        // `NOK 1.250.000` and `1.250.000 kr` are amounts.
+        let before = cur[..s].trim_end().trim_end_matches('.');
+        if matches!(word_before(before, before.len()).as_str(), "nok" | "kr")
+            || matches!(next_word(&cur, e), "NOK" | "kr")
+        {
+            return None;
+        }
         // `section 3.2.1` numbers a part: no "version".
         let label = cur[..s]
             .trim_end()
@@ -1466,9 +1498,51 @@ fn money(t: &str) -> String {
             None => format!("{} {unit}", cardinal(n)),
         })
     };
+    // "NOK 2.75 billion" and "NOK 2.75 to 3.25 billion" have decimals, no ore.
+    let cur = t.clone();
+    let t = each(&cur, &r.nok_scale, |c, s, e| {
+        if !free(&cur, s, e) {
+            return None;
+        }
+        let words = |n: &str| number_words("", &one_separator(n));
+        let scale = match &c[6] {
+            "bn" => "billion",
+            "M" => "million",
+            word => word,
+        };
+        // "NOK 300 and NOK 2 million" are two amounts, each with its own size.
+        let decimals = |n: &str| n.contains(['.', ',']);
+        if c.get(3).is_some_and(|w| w.as_str() == "and")
+            && word_before(&cur, s) != "between"
+            && (c.get(4).is_some() || !decimals(&c[2]) || !decimals(&c[5]))
+        {
+            let (whole, ore) = match c[2].rsplit_once(['.', ',']) {
+                Some((w, o)) if o.len() == 2 => (w, Some(o)),
+                _ => (&c[2], None),
+            };
+            let first = kroner(whole, ore)?;
+            let second = match c.get(4) {
+                Some(code) => format!("{} {} {scale}", code.as_str().trim(), words(&c[5])),
+                None => cur[c.get(5)?.start()..e].to_string(),
+            };
+            return Some(format!("{first} and {second}"));
+        }
+        let second = c.get(5).map_or(String::new(), |n| {
+            let to = if &c[3] == "and" { "and" } else { "to" };
+            format!(" {to} {}", words(n.as_str()))
+        });
+        Some(format!("{} {}{second} {scale}", &c[1], words(&c[2])))
+    });
     let cur = t.clone();
     let t = each(&cur, &r.nok_before, |c, s, e| {
-        if !free(&cur, s, e) {
+        // An amount with a size that is not read above has no ore either.
+        let after = cur[e..].trim_start_matches([' ', '\n', '-']);
+        let word: String = after.chars().take_while(|c| c.is_alphabetic()).collect();
+        let sized = matches!(
+            word.to_ascii_lowercase().as_str(),
+            "thousand" | "million" | "billion" | "trillion" | "mill" | "mrd" | "bn"
+        );
+        if sized || !free(&cur, s, e) {
             return None;
         }
         kroner(&c[1], c.get(2).map(|m| m.as_str()))
@@ -1526,7 +1600,7 @@ fn measures(t: &str) -> String {
             plain_number(&c[4]).parse().ok()?,
         );
         // "150 - 20%" and "Phase 1 - 20% done" are no ranges.
-        if !free_left(t, s, e) || from >= to || (c[3].contains(' ') && named_number(t, s)) {
+        if !free_left(t, s, e) || from >= to || (c[3].contains(' ') && !range_may_start(t, s)) {
             return None;
         }
         let sign = if sign_ok(t, s) { &c[1] } else { "" };
@@ -1589,9 +1663,8 @@ fn measures(t: &str) -> String {
             return None;
         }
         // "Qwen 2.5-7B" is a version and a size, no range.
-        if c.get(2).is_some()
-            && matches!(unit, "k" | "K" | "M" | "bn" | "B")
-            && named_number(&cur, s)
+        if c.get(2)
+            .is_some_and(|a| size_is_a_name(&cur, s, a.as_str(), &c[3], unit))
         {
             return None;
         }
@@ -1723,16 +1796,19 @@ fn dates(t: &str) -> String {
         }
         let (a, b): (u64, u64) = (c[2].parse().ok()?, c[3].parse().ok()?);
         // Day first, unless only month first makes a date ("due 12/31")
-        // and it is no count ("on 3/15 tests", "on 3/15 of the runs").
+        // and it is no count ("on 3/15 prompts", "on 3/15 of the runs").
         let (d, m) = if b > 12 && a <= 12 {
             let after = word_after(&cur, e);
+            // Only the next word is looked at: "on 3/20 long prompts" is
+            // read as a date.
+            let plural = c[1].eq_ignore_ascii_case("on") && looks_plural(next_word(&cur, e));
             let share = cur[e..].starts_with(" of ")
                 && !matches!(
                     word_after(&cur, e + 4).as_str(),
                     w if w.starts_with(|ch: char| ch.is_ascii_digit())
                         || matches!(w, "this" | "last" | "next" | "each" | "every")
                 );
-            if share || COUNT_NOUNS.contains(&after.as_str()) {
+            if share || COUNT_NOUNS.contains(&after.as_str()) || plural {
                 return None;
             }
             (b, a)
@@ -1892,14 +1968,18 @@ const COUNT_NOUNS: &[&str] = &[
     "failing",
 ];
 
-/// The word right after `t[..e]`, lowercased ("" if none).
-fn word_after(t: &str, e: usize) -> String {
+/// The word right after `t[..e]`, as written ("" if none).
+fn next_word(t: &str, e: usize) -> &str {
     t[e..]
         .trim_start()
         .split(|ch: char| !ch.is_alphanumeric())
         .next()
         .unwrap_or("")
-        .to_ascii_lowercase()
+}
+
+/// The word right after `t[..e]`, lowercased ("" if none).
+fn word_after(t: &str, e: usize) -> String {
+    next_word(t, e).to_ascii_lowercase()
 }
 
 /// The word right before `t[s..]`, lowercased ("" if none).
@@ -1912,17 +1992,135 @@ fn word_before(t: &str, s: usize) -> String {
         .to_ascii_lowercase()
 }
 
+/// `w` has the form of a plural noun, in lowercase or of an acronym:
+/// "prompts", "GPUs". "James" and "Paris" are names.
+fn looks_plural(w: &str) -> bool {
+    let Some(stem) = w.strip_suffix('s') else {
+        return false;
+    };
+    stem.len() > 1
+        && !stem.ends_with('s')
+        && (stem == stem.to_lowercase() || stem == stem.to_uppercase())
+        && !matches!(
+            w,
+            "was"
+                | "has"
+                | "does"
+                | "this"
+                | "its"
+                | "plus"
+                | "thus"
+                | "always"
+                | "perhaps"
+                | "towards"
+                | "whereas"
+                | "besides"
+                | "sometimes"
+                | "yes"
+        )
+}
+
+/// Words that stand before a range: `from 3-8B`, `about 10 - 20%`.
+const RANGE_WORDS: &[&str] = &[
+    "a",
+    "about",
+    "above",
+    "added",
+    "adds",
+    "an",
+    "and",
+    "another",
+    "approximately",
+    "are",
+    "around",
+    "at",
+    "be",
+    "below",
+    "between",
+    "by",
+    "costs",
+    "cut",
+    "down",
+    "dropped",
+    "expect",
+    "fell",
+    "for",
+    "from",
+    "gained",
+    "generates",
+    "get",
+    "gets",
+    "grew",
+    "handles",
+    "has",
+    "have",
+    "in",
+    "is",
+    "just",
+    "nearly",
+    "now",
+    "of",
+    "only",
+    "or",
+    "over",
+    "processed",
+    "reduced",
+    "rose",
+    "roughly",
+    "save",
+    "saved",
+    "saves",
+    "some",
+    "still",
+    "supports",
+    "takes",
+    "than",
+    "the",
+    "to",
+    "typically",
+    "under",
+    "up",
+    "use",
+    "uses",
+    "usually",
+    "was",
+    "were",
+    "with",
+    "within",
+];
+
+/// The range `a`-`b` with the scale `unit` at `t[s..]` is a version and a
+/// size ("Qwen 2.5-7B", "gemma 3-270M"), not two amounts.
+fn size_is_a_name(t: &str, s: usize, a: &str, b: &str, unit: &str) -> bool {
+    let value = |n: &str| plain_number(n).parse::<f64>().unwrap_or(0.0);
+    let (from, to) = (value(a), value(b));
+    match unit {
+        // A version has one digit: "10-20K" is always a range.
+        "k" | "K" if from >= 10.0 && to >= 10.0 => false,
+        "K" | "B" => !range_may_start(t, s),
+        "M" if (from < 10.0 || a.contains('.')) && to > from * 50.0 => !range_may_start(t, s),
+        "k" | "M" | "bn" => named_number(t, s),
+        _ => false,
+    }
+}
+
+/// Nothing before the number at `t[s..]` can be a name it belongs to: no
+/// word, or one of `RANGE_WORDS`. A name may start a sentence or be in
+/// lowercase ("Llama 3-8B", "iPhone 15 - 20% off"), so any other word may
+/// be one, and what follows stays as written.
+fn range_may_start(t: &str, s: usize) -> bool {
+    let w = word_before(t, s);
+    w.is_empty() || RANGE_WORDS.contains(&w.as_str())
+}
+
 /// The number at `t[s..]` belongs to the word before it: a label ("Week 3"),
-/// a month, or a name, capitalised inside a sentence ("on Windows 10").
+/// a month, or a name with a capital ("Windows 10").
 fn named_number(t: &str, s: usize) -> bool {
     let w = word_before(t, s);
     let before = t[..s].trim_end();
-    let head = &before[..before.len() - w.len()];
-    let name = before[head.len()..].starts_with(|c: char| c.is_ascii_uppercase())
-        && head
-            .trim_end_matches(' ')
-            .ends_with(|c: char| !matches!(c, '.' | '!' | '?' | ':' | '\n'));
-    name || LABELS.contains(&w.as_str())
+    let capital = before[before.len() - w.len()..].starts_with(|c: char| c.is_ascii_uppercase());
+    capital && !RANGE_WORDS.contains(&w.as_str())
+        || LABELS.contains(&w.as_str())
         || NUMBER_LIST_WORDS.contains(&w.as_str())
         || month_of(&w).is_some()
 }

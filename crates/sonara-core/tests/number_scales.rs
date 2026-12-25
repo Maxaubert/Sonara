@@ -62,6 +62,88 @@ fn a_letter_that_names_something_after_a_whole_number_is_left_alone() {
 }
 
 #[test]
+fn a_model_name_before_a_version_and_a_size_is_no_range_wherever_it_stands() {
+    // At the start of a sentence, after a colon and in lowercase too.
+    for text in [
+        "Llama 3-8B runs locally.",
+        "Model: Llama 3-8B.",
+        "It works. Qwen 2.5-7B is fast.",
+        "run qwen 2.5-7B",
+        "Gemma 3-270M runs locally.",
+        "run gemma 3-270M",
+        "run smollm 2-360M locally",
+        "GPT 3.5-16K",
+    ] {
+        let said = pronounce(text);
+        for word in [" to ", "thousand", "million", "billion"] {
+            assert!(!said.contains(word), "{text}: {said}");
+        }
+    }
+}
+
+#[test]
+fn a_range_with_a_scale_after_a_range_word_says_to() {
+    for (text, said) in [
+        (
+            "Models from 3-8B parameters",
+            "Models from three to eight billion parameters",
+        ),
+        ("About 10-20K rows", "About ten to twenty thousand rows"),
+        ("Expect 10-20k rows", "Expect ten to twenty thousand rows"),
+        ("it gained 1-2M users", "it gained one to two million users"),
+        ("Rows: 3-8B", "Rows: three to eight billion"),
+        (
+            "handles 50-100K rows",
+            "handles fifty to one hundred thousand rows",
+        ),
+        (
+            "Processed 10-20k rows.",
+            "Processed ten to twenty thousand rows.",
+        ),
+        ("Added 1-2M rows.", "Added one to two million rows."),
+        (
+            "Generates 5-10k tokens per run",
+            "Generates five to ten thousand tokens per run",
+        ),
+        (
+            "supports 7-70B models",
+            "supports seven to seventy billion models",
+        ),
+        (
+            "from 3-270M rows",
+            "from three to two hundred and seventy million rows",
+        ),
+    ] {
+        assert_eq!(pronounce(text), said, "{text}");
+    }
+}
+
+#[test]
+fn a_scale_range_without_a_range_word_before_it_still_says_to() {
+    for (text, said) in [
+        // Two digits at both ends of a K range are no version.
+        (
+            "Streams 10-20K tokens",
+            "Streams ten to twenty thousand tokens",
+        ),
+        (
+            "we store 10-20k rows",
+            "we store ten to twenty thousand rows",
+        ),
+        // An M range is a name only with a much larger second number.
+        ("we store 1-2M rows", "we store one to two million rows"),
+        ("we store 1-10M rows", "we store one to ten million rows"),
+        ("we store 1-20M rows", "we store one to twenty million rows"),
+        (
+            "we store 50-900M rows",
+            "we store fifty to nine hundred million rows",
+        ),
+    ] {
+        assert_eq!(pronounce(text), said, "{text}");
+    }
+}
+
+#[test]
 fn css_units_are_read_after_their_number() {
     assert_eq!(pronounce("2.5rem"), "two point five rem");
     assert_eq!(pronounce("1.5em"), "one point five em");

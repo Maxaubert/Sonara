@@ -147,12 +147,31 @@ pub fn plural(words: &str) -> String {
     }
 }
 
-/// `s` with Arabic-Indic, Devanagari and full-width decimal digits as ASCII
-/// ones: `\d` matches them, but only ASCII digits have a value here.
+/// The zero of every set of decimal digits in Unicode besides ASCII; one to
+/// nine follow it.
+#[rustfmt::skip]
+const ZEROS: &[u32] = &[
+    0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66,
+    0x0BE6, 0x0C66, 0x0CE6, 0x0D66, 0x0DE6, 0x0E50, 0x0ED0, 0x0F20,
+    0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90,
+    0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0,
+    0xA9F0, 0xAA50, 0xABF0, 0xFF10, 0x104A0, 0x10D30, 0x10D40, 0x11066,
+    0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0, 0x11650, 0x116C0,
+    0x116D0, 0x116DA, 0x11730, 0x118E0, 0x11950, 0x11BF0, 0x11C50, 0x11D50,
+    0x11DA0, 0x11F50, 0x16130, 0x16A60, 0x16AC0, 0x16B50, 0x16D70, 0x1CCF0,
+    0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0,
+    0x1E5F1, 0x1E950, 0x1FBF0,
+];
+
+/// `s` with the decimal digits of every script as ASCII ones: `\d` matches
+/// them, but only ASCII digits have a value here.
 pub fn ascii_digits(s: &str) -> String {
     s.chars()
         .map(|c| {
-            [0x0660, 0x06F0, 0x0966, 0xFF10]
+            if c.is_ascii() {
+                return c;
+            }
+            ZEROS
                 .iter()
                 .find_map(|zero| char::from_digit((c as u32).checked_sub(*zero)?, 10))
                 .unwrap_or(c)
@@ -218,5 +237,17 @@ mod tests {
         );
         assert_eq!(decimal("3", "14"), "three point one four");
         assert_eq!(decimal("", "5"), "point five");
+    }
+
+    #[test]
+    fn every_decimal_digit_a_rule_can_match_has_a_value() {
+        let digit = regex::Regex::new(r"^\d$").unwrap();
+        let missing: Vec<char> = (char::MIN..=char::MAX)
+            .filter(|c| digit.is_match(c.encode_utf8(&mut [0; 4])))
+            .filter(|c| !ascii_digits(&c.to_string()).is_ascii())
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(cardinal_str("\u{09EB}\u{09E6}"), "fifty");
+        assert_eq!(spell_digits("\u{1D7D9}\u{1D7FF}"), "one nine");
     }
 }
