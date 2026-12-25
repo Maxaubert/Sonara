@@ -4,7 +4,7 @@
 use sonara_audio::OutputCall;
 use sonara_audio::TestOutput;
 use sonara_channels::{
-    Announced, Back, Channels, Config, Control, Flushed, Forward, Policy, QueueMode,
+    Announced, Back, Channels, Config, Control, Flushed, Forward, Origin, Policy, QueueMode,
 };
 use sonara_engine::fake::FakeEngine;
 use sonara_reader::{Config as ReaderConfig, ReaderHandle, Registry};
@@ -639,6 +639,46 @@ fn focus_only_holds_added_text_but_not_a_hosts_speak() {
     r.stays_idle();
 }
 
+fn origin(kind: &'static str) -> Origin {
+    Origin {
+        kind,
+        source: "test".into(),
+    }
+}
+
+#[test]
+fn an_entry_carries_its_origin_until_it_is_read_or_dropped() {
+    let r = Rig::two();
+    r.ch.set_announce(false);
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let sink = got.clone();
+    r.ch.on_drop(Some(Arc::new(move |d: &sonara_channels::Dropped| {
+        sink.lock().unwrap().push(d.clone());
+    })));
+    let read = r.ch.add_with("a", "One.", origin("tool"), false).unwrap();
+    let tag = r.ch.tag(read.item_id.expect("fed at once")).unwrap();
+    assert_eq!(tag.origin, Some(origin("tool")));
+    // Appended to what is being read, so it waits unread.
+    r.ch.store("a", "Two.", origin("prose"), false).unwrap();
+    r.ch.speak("a", "Three.", None, false, None).unwrap();
+    r.ch.close("a").unwrap();
+    let mut seen: Vec<_> = got
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|d| (d.text.clone(), d.origin.clone(), d.item.is_some()))
+        .collect();
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        seen,
+        vec![
+            ("One.".into(), Some(origin("tool")), true),
+            ("Three.".into(), None, false),
+            ("Two.".into(), Some(origin("prose")), false),
+        ]
+    );
+}
+
 /// One drop reported (#219): (channel, text, reason, cut while read).
 type Reported = (String, String, String, bool);
 
@@ -1007,7 +1047,8 @@ fn replaying_alpha() -> Rig {
 #[test]
 fn a_replay_is_not_taken_over_by_another_sessions_question() {
     let r = replaying_alpha();
-    r.ch.add_with("b", "A question.", true).unwrap();
+    r.ch.add_with("b", "A question.", origin("question"), true)
+        .unwrap();
     r.ch.prioritize("b").unwrap();
     r.read("One.");
     r.read("Two.");
@@ -1031,7 +1072,8 @@ fn a_replay_is_not_taken_over_by_another_sessions_message() {
 #[test]
 fn flush_during_a_replay_moves_on() {
     let r = replaying_alpha();
-    r.ch.add_with("b", "A question.", true).unwrap();
+    r.ch.add_with("b", "A question.", origin("question"), true)
+        .unwrap();
     r.ch.prioritize("b").unwrap();
     assert_eq!(
         r.ch.stop_reading("flush").unwrap(),
@@ -1055,7 +1097,8 @@ fn a_batch_read_by_next_channel_finishes_before_a_focused_question() {
     assert_eq!(r.ch.next_channel().unwrap().as_deref(), Some("a"));
     r.read("Alpha.");
     r.wait_for("One.");
-    r.ch.add_with("b", "A question.", true).unwrap();
+    r.ch.add_with("b", "A question.", origin("question"), true)
+        .unwrap();
     r.ch.prioritize("b").unwrap();
     r.read("One.");
     r.read("Two.");
@@ -1070,7 +1113,8 @@ fn a_question_in_another_session_waits_for_the_message_being_read() {
     r.speak("a", "One.");
     r.speak("a", "Two.");
     r.wait_for("One.");
-    r.ch.add_with("b", "A question.", true).unwrap();
+    r.ch.add_with("b", "A question.", origin("question"), true)
+        .unwrap();
     r.ch.prioritize("b").unwrap();
     r.read("One.");
     r.read("Two.");
@@ -1085,7 +1129,10 @@ fn a_question_in_another_session_waits_for_the_message_being_read() {
 fn read_from_while_reading_cuts_the_item_and_rewinds_another_channel() {
     let r = Rig::two();
     r.ch.add("a", "Alpha text.").unwrap();
-    let q = r.ch.add_with("a", "Alpha question.", true).unwrap().entry;
+    let q =
+        r.ch.add_with("a", "Alpha question.", origin("question"), true)
+            .unwrap()
+            .entry;
     r.speak("b", "Beta one.");
     // Alpha reads its text; the jump to its question cuts it.
     r.wait_for("Alpha text.");

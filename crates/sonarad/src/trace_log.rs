@@ -26,7 +26,8 @@
 //! **Privacy.** With the setting `debug_log` off (`set_debug(false)`) no
 //! text, payload or option label is written: the lines keep their fixed
 //! fields only. It is on by default for now (the user's choice, #219).
-//! The text of a tool announcement is never written (`entry_text`).
+//! The text of a tool announcement is never written (`entry_text`): each
+//! channel entry carries what it is (`sonara_channels::Origin`).
 use serde_json::{json, Map, Value};
 use sonara_agent::{Trace, Traced};
 use sonara_channels::Dropped;
@@ -34,12 +35,7 @@ use sonara_engine::external::profile::KeyRef;
 /// The log's masking and clipping, shared with the other writer.
 pub use sonara_log::{mask, scrub, FIELD_MAX};
 use sonara_system::log::value;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-
-/// Entries whose origin is remembered (`Origins`).
-const ORIGINS: usize = 1024;
 
 /// The setting (`config.json`, protocol `set`/`get`).
 pub const DEBUG_KEY: &str = "debug_log";
@@ -74,43 +70,6 @@ pub fn text_field(text: &str, debug: bool) -> String {
 /// (PRIVACY.md).
 pub fn entry_text(kind: &str, text: &str, debug: bool) -> String {
     text_field(text, debug && kind != "tool")
-}
-
-/// What produced a channel entry: its kind (`prose`, `question`, ...)
-/// and the message (`stream`, `ask permission`, ...).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Origin {
-    pub kind: String,
-    pub source: String,
-}
-
-/// The origin of recent channel entries, by entry id: the agent records
-/// what it adds, the reading log looks it up when the entry is read.
-#[derive(Debug, Clone, Default)]
-pub struct Origins(Arc<Mutex<VecDeque<(u64, Origin)>>>);
-
-impl Origins {
-    pub fn record(&self, entry: u64, kind: &str, source: &str) {
-        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if q.len() >= ORIGINS {
-            q.pop_front();
-        }
-        q.push_back((
-            entry,
-            Origin {
-                kind: kind.to_string(),
-                source: source.to_string(),
-            },
-        ));
-    }
-
-    pub fn get(&self, entry: u64) -> Option<Origin> {
-        let q = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        q.iter()
-            .rev()
-            .find(|(e, _)| *e == entry)
-            .map(|(_, o)| o.clone())
-    }
 }
 
 fn channel_field(channel: Option<&str>) -> String {
@@ -175,7 +134,8 @@ pub fn agent_line(t: &Trace, debug: bool) -> String {
 }
 
 /// The line of text dropped before it was heard.
-pub fn drop_line(d: &Dropped, origin: Option<&Origin>, debug: bool) -> String {
+pub fn drop_line(d: &Dropped, debug: bool) -> String {
+    let origin = d.origin.as_ref();
     format!(
         "drop channel={} entry={}{}{} reason={}{}",
         value(&d.channel),
@@ -187,7 +147,7 @@ pub fn drop_line(d: &Dropped, origin: Option<&Origin>, debug: bool) -> String {
             .map(|o| format!(" kind={} from={}", o.kind, value(&o.source)))
             .unwrap_or_default(),
         value(&d.reason),
-        entry_text(origin.map_or("", |o| &o.kind), &d.text, debug)
+        entry_text(origin.map_or("speak", |o| o.kind), &d.text, debug)
     )
 }
 
@@ -489,8 +449,8 @@ mod tests {
                     text: text.into(),
                     reason: "stop".into(),
                     item: None,
+                    origin: None,
                 },
-                None,
                 true,
             ),
             crate::support_log::read_text_line(1, "s", "prose", "stream", &[text], 1, true),
@@ -616,16 +576,16 @@ mod tests {
             text: "Secret prose".into(),
             reason: "turn_start".into(),
             item: Some(sonara_reader::ItemId(9)),
-        };
-        let o = Origin {
-            kind: "prose".into(),
-            source: "stream".into(),
+            origin: Some(sonara_channels::Origin {
+                kind: "prose",
+                source: "stream".into(),
+            }),
         };
         assert_eq!(
-            drop_line(&d, Some(&o), false),
+            drop_line(&d, false),
             "drop channel=c1 entry=3 item=9 (cut while read) kind=prose from=stream reason=turn_start"
         );
-        assert!(drop_line(&d, None, true).ends_with("text=\"Secret prose\""));
+        assert!(drop_line(&d, true).ends_with("text=\"Secret prose\""));
     }
 
     #[test]
@@ -685,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn huge_fields_are_clipped_and_origins_are_bounded() {
+    fn huge_fields_are_clipped() {
         let big = map(json!({"type": "speak", "text": "x".repeat(10_000)}));
         let line = input_line(&big, false, true).unwrap();
         assert!(
@@ -693,11 +653,5 @@ mod tests {
             "{}",
             line.len()
         );
-        let o = Origins::default();
-        for i in 0..(ORIGINS as u64 + 10) {
-            o.record(i, "prose", "stream");
-        }
-        assert!(o.get(0).is_none(), "the oldest went");
-        assert_eq!(o.get(ORIGINS as u64 + 9).unwrap().kind, "prose");
     }
 }

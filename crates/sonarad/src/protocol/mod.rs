@@ -14,7 +14,7 @@ use crate::events::{self, EngineName, EventSet, WireEvent};
 use crate::lifetime::{ExitReason, Lifetime};
 use crate::quiet::Quiet;
 use crate::system_ext::{self, HotkeyTarget, SystemExt, SystemHold, SystemHost};
-use crate::trace_log::{self, Origins};
+use crate::trace_log;
 use crate::wire::{self, Code, Failure};
 use serde_json::{json, Map, Value};
 use sonara_agent::Agent;
@@ -191,9 +191,6 @@ pub struct Server {
     setting: Arc<Mutex<()>>,
     /// The support log's activity lines (`with_log`; else stderr).
     log: Option<LogFn>,
-    /// What produced each channel entry the agent added (#219), for the
-    /// reading log's `read text` lines.
-    origins: Origins,
     /// External engine profiles, when this host allows them
     /// (`with_engines`; without, `engine_*` is `E_UNSUPPORTED`).
     engines: Option<Arc<Engines>>,
@@ -321,7 +318,6 @@ impl Server {
             store: Store::memory(),
             setting: Arc::new(Mutex::new(())),
             log: None,
-            origins: Origins::default(),
             engines: None,
             quiet,
             on_turn_start: None,
@@ -358,11 +354,6 @@ impl Server {
 
     fn current_engine(&self) -> String {
         events::engine_name(&self.engine)
-    }
-
-    /// The origins of channel entries (shared with the reading log).
-    pub fn origins(&self) -> Origins {
-        self.origins.clone()
     }
 
     /// A troubleshooting line (#219): to the log only, never stderr.

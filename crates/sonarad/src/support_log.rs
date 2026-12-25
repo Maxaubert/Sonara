@@ -29,7 +29,7 @@
 //! - `read drop item=<id> ... unread`: an item the reader dropped from its
 //!   queue without reading it (replaced, stopped, nothing speakable).
 use crate::home::Home;
-use crate::trace_log::{entry_text, Origins};
+use crate::trace_log::entry_text;
 use sonara_channels::Tag;
 use sonara_engine::{EngineStatus, Readiness};
 use sonara_reader::{Event, ItemId, ItemPhase, ReaderHandle};
@@ -126,8 +126,6 @@ pub type TagLookup = Box<dyn Fn(ItemId) -> Option<Tag> + Send>;
 /// An item being read: where it came from and the chunks heard so far.
 struct Reading {
     session: String,
-    /// Its kind and source are looked up when it ends: the agent records
-    /// an entry's origin only after the channel fed it to the reader.
     tag: Option<Tag>,
     total: usize,
     chunks: BTreeMap<usize, String>,
@@ -140,7 +138,6 @@ struct Reading {
 /// flips, whatever paused it (hotkey, CLI, settings page, SDK).
 pub struct ReadLog {
     tags: TagLookup,
-    origins: Origins,
     /// The pause flag of the last state seen.
     paused: bool,
     /// `Started` reported, not yet shown in a state.
@@ -150,16 +147,14 @@ pub struct ReadLog {
 }
 
 /// (kind, source) of an item from its tag: an announcement, a channel
-/// entry the agent added (`origins`), else text a client spoke.
-fn origin_of(tag: Option<&Tag>, origins: &Origins) -> (String, String) {
+/// entry the agent added, else text a client spoke.
+fn origin_of(tag: Option<&Tag>) -> (&str, &str) {
     match tag {
-        Some(t) if t.announcement => ("announce".into(), "switch".into()),
-        Some(t) => t
-            .entry
-            .and_then(|e| origins.get(e))
-            .map(|o| (o.kind, o.source))
-            .unwrap_or_else(|| ("speak".into(), "speak".into())),
-        None => ("speak".into(), "speak".into()),
+        Some(t) if t.announcement => ("announce", "switch"),
+        Some(Tag {
+            origin: Some(o), ..
+        }) => (o.kind, &o.source),
+        _ => ("speak", "speak"),
     }
 }
 
@@ -184,10 +179,9 @@ pub fn read_text_line(
 }
 
 impl ReadLog {
-    pub fn new(tags: TagLookup, origins: Origins) -> ReadLog {
+    pub fn new(tags: TagLookup) -> ReadLog {
         ReadLog {
             tags,
-            origins,
             paused: false,
             starting: HashSet::new(),
             reading: HashMap::new(),
@@ -260,21 +254,21 @@ impl ReadLog {
                             r.session = session_of(None, Some(tag));
                         }
                     }
-                    let (kind, from) = origin_of(r.tag.as_ref(), &self.origins);
+                    let (kind, from) = origin_of(r.tag.as_ref());
                     let chunks: Vec<&str> = r.chunks.values().map(String::as_str).collect();
                     out.push(read_text_line(
-                        id, &r.session, &kind, &from, &chunks, r.total, debug,
+                        id, &r.session, kind, from, &chunks, r.total, debug,
                     ));
                     out.extend(read_end_line(id, *phase));
                 } else if self.starting.remove(&id) {
                     out.extend(read_end_line(id, *phase));
                 } else {
                     let tag = (self.tags)(*item_id);
-                    let (kind, from) = origin_of(tag.as_ref(), &self.origins);
+                    let (kind, from) = origin_of(tag.as_ref());
                     out.push(format!(
                         "read drop item={id} session={} kind={kind} from={} unread",
                         value(&session_of(None, tag.as_ref())),
-                        value(&from)
+                        value(from)
                     ));
                 }
             }
@@ -299,7 +293,7 @@ pub fn watch_cues(home: &Home, cues: &crate::cues::Cues) {
 
 /// Log the reading lines from now on, on a thread that ends with the
 /// reader.
-pub fn watch_reading(home: &Home, reader: &ReaderHandle, tags: TagLookup, origins: Origins) {
+pub fn watch_reading(home: &Home, reader: &ReaderHandle, tags: TagLookup) {
     let Ok(events) = reader.subscribe() else {
         return;
     };
@@ -307,7 +301,7 @@ pub fn watch_reading(home: &Home, reader: &ReaderHandle, tags: TagLookup, origin
     let _ = std::thread::Builder::new()
         .name("sonarad-read-log".into())
         .spawn(move || {
-            let mut log = ReadLog::new(tags, origins);
+            let mut log = ReadLog::new(tags);
             while let Ok(e) = events.recv() {
                 for line in log.lines(&e, crate::trace_log::debug()) {
                     home.log(&line);
@@ -382,6 +376,7 @@ mod tests {
             host_tab: None,
             announcement: false,
             entry: None,
+            origin: None,
         };
         assert_eq!(session_of(Some("work"), Some(&tag)), "work");
         assert_eq!(session_of(Some(""), Some(&tag)), "c1");
@@ -428,12 +423,17 @@ mod tests {
                 host_tab: None,
                 announcement: true,
                 entry: None,
+                origin: None,
             }),
             4 | 5 => Some(Tag {
                 channel: "c1".into(),
                 host_tab: None,
                 announcement: false,
                 entry: Some(id.0 + 100),
+                origin: (id.0 == 4).then(|| sonara_channels::Origin {
+                    kind: "question",
+                    source: "ask question".into(),
+                }),
             }),
             _ => None,
         }
@@ -461,9 +461,7 @@ mod tests {
 
     #[test]
     fn one_start_text_and_end_per_item_and_no_text_with_debug_log_off() {
-        let origins = Origins::default();
-        origins.record(104, "question", "ask question");
-        let mut log = ReadLog::new(Box::new(tags), origins);
+        let mut log = ReadLog::new(Box::new(tags));
         let lines: Vec<String> = events().iter().flat_map(|e| log.lines(e, false)).collect();
         assert_eq!(
             lines,
@@ -485,33 +483,8 @@ mod tests {
     }
 
     #[test]
-    fn an_origin_recorded_after_the_first_state_still_names_the_text() {
-        // The channel feeds the reader before the agent records the
-        // entry's origin, so the first state of an idle reader can come
-        // first (#219 review).
-        let origins = Origins::default();
-        let mut log = ReadLog::new(Box::new(tags), origins.clone());
-        let mut lines = Vec::new();
-        lines.extend(log.lines(&item(4, ItemPhase::Started), false));
-        lines.extend(log.lines(&state_at(4, Some("work"), "Pick one.", 0, 1), false));
-        origins.record(104, "prose", "turn_end");
-        lines.extend(log.lines(&item(4, ItemPhase::Finished), false));
-        origins.record(105, "question", "ask question");
-        lines.extend(log.lines(&item(5, ItemPhase::Skipped), false));
-        assert_eq!(
-            lines,
-            vec![
-                "read start item=4 session=work chunks=1",
-                "read text item=4 session=work kind=prose from=turn_end chunks=1/1",
-                "read end item=4 finished",
-                "read drop item=5 session=c1 kind=question from=\"ask question\" unread",
-            ]
-        );
-    }
-
-    #[test]
     fn the_text_line_holds_the_chunks_read_once_each() {
-        let mut log = ReadLog::new(Box::new(tags), Origins::default());
+        let mut log = ReadLog::new(Box::new(tags));
         let mut evs = events();
         // A restart of chunk 0 is not read twice in the line.
         evs.insert(3, state_at(1, None, "Secret words.", 0, 2));
@@ -544,7 +517,7 @@ mod tests {
 
     #[test]
     fn a_reader_pause_and_resume_is_logged_whatever_its_source() {
-        let mut log = ReadLog::new(Box::new(|_| None), Origins::default());
+        let mut log = ReadLog::new(Box::new(|_| None));
         let lines: Vec<String> = [
             paused_state(None, false),
             // Paused before anything plays (a protocol `control`).
