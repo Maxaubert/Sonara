@@ -58,6 +58,8 @@ const TYPED: Hints = Hints {
     many: "",
 };
 const APPROVE_HINT: &str = "Press Y to approve, or Escape to say no.";
+/// An MCP tool's approval is a form with numbered choices.
+const APPROVE_MCP_HINT: &str = "Press 1 to allow, or Escape to cancel.";
 const PLAN_HINT: &str = "Use the arrow keys and Enter to choose, or Escape to go back.";
 
 /// The files an `apply_patch` changes, by name.
@@ -250,7 +252,12 @@ fn map_unlabelled(
         }
         "PostToolUse" => vec![Value::Object(msg("answered", channel))],
         "PermissionRequest" if !(session.reviewed_automatically)() => {
-            let mut ask = decision(channel, "permission", &approval(tool, input), APPROVE_HINT);
+            let hint = if tool.starts_with("mcp__") {
+                APPROVE_MCP_HINT
+            } else {
+                APPROVE_HINT
+            };
+            let mut ask = decision(channel, "permission", &approval(tool, input), hint);
             // Codex asks no approval for a question, so this one is never
             // the prompt of an async question that still waits.
             ask["standalone"] = json!(true);
@@ -441,6 +448,24 @@ mod tests {
         assert_eq!(
             got[0]["text"],
             "Codex wants to use create_issue of tracker."
+        );
+    }
+
+    #[test]
+    fn the_approval_hint_names_the_keys_of_the_form_codex_shows() {
+        let hint = |tool: &str| {
+            let p = payload(json!({"tool_name": tool, "tool_input": {}}));
+            terminal().map("PermissionRequest", &p)[0]["hint"].clone()
+        };
+        assert_eq!(hint("Bash"), "Press Y to approve, or Escape to say no.");
+        assert_eq!(
+            hint("apply_patch"),
+            "Press Y to approve, or Escape to say no."
+        );
+        // An MCP tool's form has numbered choices and ignores Y.
+        assert_eq!(
+            hint("mcp__tracker__create_issue"),
+            "Press 1 to allow, or Escape to cancel."
         );
     }
 

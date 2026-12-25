@@ -65,7 +65,8 @@
 //!   decision is read with priority, ahead of other sessions.
 //! - **Decisions** (`ask`) are spoken with priority: the driver puts the
 //!   channel ahead of the others once the message being read ends (#305). A question plays
-//!   `choice` (once while one is unanswered) and marks the channel as
+//!   `choice` (once while one is unanswered, but again for the question of
+//!   another `tool_use_id`) and marks the channel as
 //!   awaiting an answer; the permission prompt that the same question also
 //!   fires is then dropped, earcon and text, and consumes the mark (#11).
 //!   A permission otherwise plays `permission`; a plan has no earcon (the
@@ -2178,6 +2179,8 @@ impl Rules {
 
     /// A decision blocks the agent.
     pub fn ask(&mut self, channel: &str, ask: &Ask) -> Vec<Action> {
+        // Of a tool use that asked nothing yet this turn.
+        let mut new_use = false;
         if let Some(key) = ask.key() {
             let c = self.turn(channel);
             if c.asked.contains(&key) {
@@ -2191,6 +2194,7 @@ impl Rules {
                 );
                 return Vec::new();
             }
+            new_use = c.asked.iter().all(|(id, _)| *id != key.0);
             c.asked.push(key);
         }
         self.turn(channel).settle(ask.t);
@@ -2242,7 +2246,9 @@ impl Rules {
         }
         let (text, kind) = match ask.kind {
             AskKind::Question => {
-                if !awaiting {
+                // An agent that works on while a question waits can ask
+                // another: that one gets its own chime.
+                if !awaiting || new_use {
                     self.earcon(&mut out, Earcon::Choice);
                 }
                 let c = self.turn(channel);

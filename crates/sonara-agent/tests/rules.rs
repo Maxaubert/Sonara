@@ -2016,6 +2016,23 @@ fn with_question_step_off_every_question_of_a_set_is_read_in_order() {
     assert_eq!(r.question_set("fg"), None, "no stepping set");
 }
 
+#[test]
+fn a_question_of_another_tool_use_plays_its_chime_while_one_waits() {
+    // An agent that works on while its question waits (Codex) asks again.
+    let mut r = rules();
+    let mut ask = |id: &str| {
+        let set = question_set(2).into_iter().map(|mut q| {
+            q.tool_use_id = Some(id.into());
+            q
+        });
+        let a: Vec<Action> = set.flat_map(|q| r.ask("fg", &q)).collect();
+        earcons(&a)
+    };
+    assert_eq!(ask("q1"), [Earcon::Choice], "one chime for the set");
+    assert_eq!(ask("q2"), [Earcon::Choice], "a new set waits too");
+    assert_eq!(ask("q2"), [], "the same set again");
+}
+
 /// A set of `n` questions as the hook sends it: `set` on each, the hints
 /// and notes on the first.
 fn question_set(n: usize) -> Vec<Ask> {
