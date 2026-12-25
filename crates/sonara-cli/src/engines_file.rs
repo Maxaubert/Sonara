@@ -139,7 +139,8 @@ pub fn write(home: &Path, profile: &Value, replace: bool) -> Result<Written, Str
     };
     let mut doc: Map<String, Value> = match &before {
         None => Map::new(),
-        Some(text) => match serde_json::from_str::<Value>(text) {
+        // Windows PowerShell 5 writes a byte order mark (sonarad allows it).
+        Some(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
             Ok(Value::Object(m)) => m,
             _ => {
                 return Err(format!(
@@ -149,11 +150,17 @@ pub fn write(home: &Path, profile: &Value, replace: bool) -> Result<Written, Str
             }
         },
     };
-    let mut engines = doc
-        .get("engines")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut engines = match doc.get("engines") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a.clone(),
+        // As sonarad's reload: never taken for "no engines".
+        Some(_) => {
+            return Err(format!(
+                "'engines' in {} is not a list: fix it or move it away first",
+                file.display()
+            ))
+        }
+    };
     match engines.iter().position(|e| e["id"] == id) {
         Some(_) if !replace => return Err(format!("engine '{id}' exists; add --replace")),
         Some(i) => engines[i] = profile.clone(),
@@ -326,6 +333,37 @@ mod tests {
         let e = write(&h, &piper("say", json!([exe()])), false).unwrap_err();
         assert!(e.contains("cannot read"), "{e}");
         assert_eq!(std::fs::read(h.join(FILE)).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn a_file_whose_engines_is_not_a_list_is_not_replaced() {
+        let h = home("not-a-list");
+        for text in [
+            r#"{"format": 2, "engines": {"mine": {"kind": "elevenlabs"}}}"#,
+            r#"{"format": 2, "engines": null}"#,
+        ] {
+            std::fs::write(h.join(FILE), text).unwrap();
+            let e = write(&h, &piper("say", json!([exe()])), false).unwrap_err();
+            assert!(e.contains("is not a list"), "{e}");
+            assert_eq!(std::fs::read_to_string(h.join(FILE)).unwrap(), text);
+        }
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn a_file_with_a_byte_order_mark_is_read_as_the_runtime_reads_it() {
+        let h = home("bom");
+        std::fs::write(
+            h.join(FILE),
+            "\u{feff}{\"format\": 2, \"engines\": [{\"id\": \"oa\"}]}",
+        )
+        .unwrap();
+        write(&h, &piper("say", json!([exe()])), false).unwrap();
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(h.join(FILE)).unwrap()).unwrap();
+        assert_eq!(v["engines"][0]["id"], "oa");
+        assert_eq!(v["engines"][1]["id"], "say");
         let _ = std::fs::remove_dir_all(&h);
     }
 
