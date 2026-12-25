@@ -155,10 +155,10 @@ fn agent_text(item: &Value) -> Option<String> {
 
 /// Whether `script`, the JavaScript the `exec` tool runs, calls a question
 /// tool: outside its quotes and comments, where the name may be what the
-/// agent searches for (a template literal may hold a call). `Some(false)`: it may not have got there, or have
-/// caught the error.
+/// agent searches for (a template literal may hold a call). `Some(false)`:
+/// it may not have got there, or have caught the error.
 fn asks(script: &str) -> Option<bool> {
-    let mut code = String::new();
+    let (mut code, mut literals) = (String::new(), String::new());
     let mut chars = script.chars().peekable();
     while let Some(c) = chars.next() {
         match (c, chars.peek()) {
@@ -167,8 +167,8 @@ fn asks(script: &str) -> Option<bool> {
                     if d == '\\' {
                         chars.next();
                     } else if c == '`' && !d.is_whitespace() {
-                        // `${...}` in it is code, so all of it counts.
-                        code.push(d);
+                        // `${...}` in it is code, so a call in it counts.
+                        literals.push(d);
                     }
                 }
                 code.push(c);
@@ -190,7 +190,8 @@ fn asks(script: &str) -> Option<bool> {
     }
     let calls = ["", "_async"]
         .iter()
-        .any(|end| code.contains(&format!("tools.request_user_input{end}(")));
+        .map(|end| format!("tools.request_user_input{end}("))
+        .any(|call| code.contains(&call) || literals.contains(&call));
     calls.then(|| !code.contains("catch") && !code.contains("typeof"))
 }
 
@@ -585,6 +586,8 @@ mod tests {
             "text(await tools.request_user_input({questions: []}))",
             "const t = \"it's\";\nawait tools\n  .request_user_input_async({questions: []})",
             "text(`It's: ${JSON.stringify(await tools.request_user_input({questions: []}))}`)",
+            // `catch` in the question's own words, not in the code.
+            "text(await tools.request_user_input({questions: [{question: `Show the topic at checkout?`}]}))",
         ] {
             // `running`: the script still waits for the user.
             for state in ["Script completed", "Script running with cell ID 1"] {
