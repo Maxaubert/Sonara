@@ -2678,8 +2678,13 @@ impl Rules {
         self.turns.get(channel).is_some_and(|c| !c.ended)
     }
 
-    /// A tool or a decision came after the channel's turn ended, with no
-    /// `turn_start` (a background task or a subagent woke the agent): a
+    /// Whether a message of `turn` and `t` belongs to an earlier turn.
+    pub fn stale(&self, channel: &str, turn: Option<&str>, t: Option<f64>) -> bool {
+        self.turns.get(channel).is_some_and(|c| c.stale(turn, t))
+    }
+
+    /// A tool, a decision or a woken `turn_start` came after the channel's
+    /// turn ended, with no `turn_start` of the user (a background task or a subagent woke the agent): a
     /// new turn, so the driver starts a new batch (#243). True once per
     /// `turn_end`. The new reply starts fresh as after a `turn_start` (a
     /// flush of the last one does not skip it, it is held and still being

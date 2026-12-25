@@ -123,9 +123,14 @@ pub fn stream(a: &Agent, m: &Map<String, Value>) -> Handled {
 
 pub fn turn_start(a: &Agent, m: &Map<String, Value>) -> Handled {
     let ch = channel(m)?;
-    let applied = a
-        .turn_start(ch, opt_str(m, "turn")?, opt_t(m)?)
-        .map_err(failure)?;
+    let (turn, t) = (opt_str(m, "turn")?, opt_t(m)?);
+    // Not the user's prompt (protocol 1.18).
+    let applied = if opt_bool(m, "woken", false)? {
+        a.woken(ch, turn, t)
+    } else {
+        a.turn_start(ch, turn, t)
+    }
+    .map_err(failure)?;
     stale(applied)
 }
 

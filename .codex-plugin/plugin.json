@@ -1,6 +1,6 @@
 {
   "name": "sonara",
-  "version": "0.40.0",
+  "version": "0.40.1",
   "description": "Text-to-speech for Codex CLI on Windows and macOS.",
   "author": {
     "name": "Max Aubert"

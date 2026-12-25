@@ -49,9 +49,9 @@
 //!   one read or stored (the turn could not end with one pending), never
 //!   an unread one. Until then a decided permission that was stored while
 //!   muted is still in the batch.
-//! - **New turn without `turn_start`** (#243): the first `tool` or `ask`
-//!   after a `turn_end` (a background task or subagent woke the agent)
-//!   ends the batch (`Channels::end_batch`), so that turn's text is a new
+//! - **New turn without `turn_start`** (#243): a `turn_start` with `woken`
+//!   (`Agent::woken`), else the first `tool` or `ask`, after a `turn_end`
+//!   (a background task or subagent woke the agent) ends the batch (`Channels::end_batch`), so that turn's text is a new
 //!   latest message. Prose streamed before that first tool or decision
 //!   still joins the previous batch (L3 cannot tell it from late prose of
 //!   the ended turn).
@@ -567,6 +567,25 @@ impl Agent {
         self.apply("turn_start", Some(channel), |r| {
             r.turn_start(channel, turn, t)
         })
+    }
+
+    /// A new turn the user did not start (`turn_start` with `woken`): after
+    /// a `turn_end` the next text is read after what is left of the last
+    /// reply, or is a new latest message when that was read to its end;
+    /// nothing is dropped and a pause stays on.
+    /// While a turn runs it changes nothing. Returns false when stale.
+    pub fn woken(&self, channel: &str, turn: Option<&str>, t: Option<f64>) -> Result<bool> {
+        check(channel)?;
+        let mut rules = self.lock();
+        self.inner.seen(&mut rules, Some(channel));
+        if rules.stale(channel, turn, t) {
+            self.inner.trace("turn_start", Some(channel), Traced::Late);
+            return Ok(false);
+        }
+        if rules.take_new_turn(channel) {
+            self.inner.channels.end_batch(channel);
+        }
+        Ok(true)
     }
 
     /// The final reply of the turn, sent with its `turn_end` (`read_mode`

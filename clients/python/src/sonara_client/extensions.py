@@ -88,7 +88,8 @@ class Agent:
                                               "index": index, "final": final, "t": t}))
 
     def turn_start(self, channel: str, turn: Turn, **extra: Any) -> dict:
-        """``turn_start``."""
+        """``turn_start``. ``woken`` (protocol 1.18, runtime 0.40.1): true for
+        a turn the user did not start; it is read after the last reply."""
         return self._send("turn_start", _defined({**extra, "channel": channel, "turn": turn}))
 
     def turn_end(self, channel: str, turn: Turn, **extra: Any) -> dict:

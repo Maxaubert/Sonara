@@ -1000,3 +1000,53 @@ def test_question_shown_with_a_number_only_takes_the_one_session_it_fits(rt):
     assert shown("", 2, 3)["moved"] is False, "two sessions fit"
     r = shown("Pick 3?", 2, 3)
     assert (r["moved"], r["channel"], r["question"]) == (True, "codex", 3)
+
+
+def test_a_woken_turn_drops_nothing_and_its_reply_is_the_latest_message(rt):
+    # turn_start with woken (protocol 1.18): text that is still unread is
+    # read first; a reply that was read to its end is not replayed with it.
+    c = agent_client(rt)
+    ok(c, {"type": "turn_start", "channel": "a", "t": 1.0})
+    stream(c, "a", "First reply.")
+    stream(c, "a", "Its second part.")
+    ok(c, {"type": "turn_end", "channel": "a", "t": 2.0})
+    ok(c, {"type": "turn_start", "channel": "a", "t": 3.0, "woken": True})
+    stream(c, "a", "Woken reply.")
+    ok(c, {"type": "turn_end", "channel": "a", "t": 4.0})
+    assert heard(c, 3) == [("First reply.", "a"), ("Its second part.", "a"), ("Woken reply.", "a")]
+    c.state(lambda s: s["now_playing"] is None)
+    ok(c, {"type": "turn_start", "channel": "a", "t": 5.0, "woken": True})
+    stream(c, "a", "Woken again.")
+    assert heard(c, 1) == [("Woken again.", "a")]
+    c.state(lambda s: s["now_playing"] is None)
+    ok(c, {"type": "control", "action": "restart"})
+    assert heard(c, 1) == [("Woken again.", "a")]
+
+
+def test_a_woken_reply_of_prose_only_is_read_after_a_flush(rt):
+    # #343: the flushed reply stays flushed, the woken one is read.
+    c = agent_client(rt)
+    ok(c, {"type": "turn_start", "channel": "a"})
+    stream(c, "a", TWO_LONG)
+    assert starts_long(heard(c, 1)[0], "a")
+    ok(c, {"type": "turn_end", "channel": "a"})
+    ok(c, {"type": "control", "action": "flush"})
+    ok(c, {"type": "turn_start", "channel": "a", "woken": True})
+    stream(c, "a", "Woken reply.")
+    assert heard(c, 1) == [("Woken reply.", "a")]
+
+
+def test_a_woken_turn_while_the_agent_works_changes_nothing(rt):
+    c = agent_client(rt)
+    ok(c, {"type": "turn_start", "channel": "a"})
+    stream(c, "a", TWO_LONG)
+    assert starts_long(heard(c, 1)[0], "a")
+    ok(c, {"type": "control", "action": "flush"})
+    ok(c, {"type": "turn_start", "channel": "a", "woken": True})
+    stream(c, "a", "The rest of the flushed reply.")
+    quiet(c)
+    ok(c, {"type": "turn_start", "channel": "a"})
+    stream(c, "a", "Next reply.")
+    assert heard(c, 1) == [("Next reply.", "a")]
+    r = c.request({"type": "turn_start", "channel": "a", "woken": "yes"})
+    assert r["error"]["code"] == "E_BAD_REQUEST"

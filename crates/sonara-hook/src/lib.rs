@@ -651,6 +651,13 @@ fn map_unlabelled(
         // wrote until then is read. No `reply`: `last_assistant_message`
         // holds the error's text here.
         "StopFailure" if !subagent => vec![Value::Object(msg("turn_end", channel))],
+        // Claude Code woke the agent, not the user: what is being read
+        // goes on, and the user stays in the session they are in.
+        "UserPromptSubmit" if background_event(text(payload, "prompt")) => {
+            let mut m = msg("turn_start", channel);
+            m.insert("woken".into(), json!(true));
+            vec![open(channel, label().as_deref(), env), Value::Object(m)]
+        }
         "UserPromptSubmit" => vec![
             open(channel, label().as_deref(), env),
             Value::Object(msg("focus", channel)),
@@ -669,6 +676,32 @@ fn map_unlabelled(
         "SessionEnd" => vec![Value::Object(msg("channel_close", channel))],
         _ => Vec::new(),
     }
+}
+
+/// Whether a prompt is only Claude Code's report that background work
+/// ended: `<task-notification>` blocks, with `<system-reminder>` blocks it
+/// may add. Any other text is the user's.
+fn background_event(prompt: &str) -> bool {
+    let mut rest = prompt.trim();
+    let mut found = false;
+    while !rest.is_empty() {
+        let after = |tag: &str| {
+            let body = rest.strip_prefix(&format!("<{tag}>"))?;
+            body.split_once(&format!("</{tag}>")).map(|(_, r)| r)
+        };
+        let next = match after("task-notification") {
+            Some(r) => {
+                found = true;
+                r
+            }
+            None => match after("system-reminder") {
+                Some(r) => r,
+                None => return false,
+            },
+        };
+        rest = next.trim_start();
+    }
+    found
 }
 
 /// Whether text and payloads go to the log: `debug_log` in the home's
