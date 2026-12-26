@@ -320,6 +320,10 @@ it does not read (4096 events wait), this runtime carries out what was not ackno
 turn that has not ended, from its start: a reply is read on one computer, and is not lost with the
 link.
 
+A name in `remote_hosts` is trusted like a local hook: its session messages, and only those, are
+carried out as they are. A channel keeps its id, so a session that moves from one computer to the
+other goes on as the same channel. Nothing but acknowledgements goes back.
+
 ## Events
 
 ```json

@@ -117,7 +117,8 @@ and receives nothing.
 When you add a computer under *Other computers* on the settings page (`remote_hosts`, empty by
 default), Sonara keeps one ssh connection to it, with your own ssh keys and settings. What the hooks
 there tell Sonara (the same text as on this computer) then comes here over that connection and is
-read aloud here. It goes to no one else, no port is opened, and neither Sonara's token leaves its
+read aloud here. Add only computers you trust: what
+such a computer sends is read like a local session. It goes to no one else, no port is opened, and neither Sonara's token leaves its
 computer. The troubleshooting logs of both computers hold that text, as described above.
 
 ## External voices (opt-in)
