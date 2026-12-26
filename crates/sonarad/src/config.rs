@@ -54,6 +54,8 @@ enum Kind {
     Pronunciations,
     /// A voice of any engine, `{engine, voice}`, or null.
     VoicePick,
+    /// The ssh names of other computers (`crate::remote`).
+    Hosts,
 }
 
 /// One persisted setting.
@@ -233,6 +235,12 @@ pub const SCHEMA: &[Setting] = &[
         kind: Kind::Pronunciations,
         default: "[]",
     },
+    // Other computers whose sessions are read here (`crate::remote`).
+    Setting {
+        key: crate::remote::HOSTS_KEY,
+        kind: Kind::Hosts,
+        default: "[]",
+    },
 ];
 
 pub fn setting(key: &str) -> Option<&'static Setting> {
@@ -305,6 +313,7 @@ pub fn validate(key: &str, v: &Value) -> Result<Value, String> {
             .map(Value::Bool)
             .ok_or_else(|| format!("'{key}' is true or false")),
         Kind::Pronunciations => validate_pronunciations(v),
+        Kind::Hosts => validate_hosts(v),
         Kind::VoicePick => match v {
             Value::Null => Ok(Value::Null),
             Value::Object(o) => match (
@@ -321,6 +330,23 @@ pub fn validate(key: &str, v: &Value) -> Result<Value, String> {
             )),
         },
     }
+}
+
+/// `remote_hosts`: up to 8 plain ssh names, each once.
+fn validate_hosts(v: &Value) -> Result<Value, String> {
+    use crate::remote::{valid_host, HOSTS_MAX};
+    let why = "'remote_hosts' is a list of ssh names (letters, digits, '.', '_', '-' and '@')";
+    let mut out: Vec<String> = Vec::new();
+    for h in v.as_array().ok_or(why)? {
+        let h = non_blank(h).filter(|h| valid_host(h)).ok_or(why)?;
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    if out.len() > HOSTS_MAX {
+        return Err(format!("'remote_hosts' holds at most {HOSTS_MAX} names"));
+    }
+    Ok(json!(out))
 }
 
 /// The most pronunciations kept.
@@ -1288,6 +1314,13 @@ mod tests {
             ("background_policy", json!("silent")),
             ("channel_announce", json!(true)),
             ("debug_log", json!("on")),
+            ("remote_hosts", json!("mac")),
+            ("remote_hosts", json!(["-oProxyCommand=x"])),
+            ("remote_hosts", json!([1])),
+            (
+                "remote_hosts",
+                json!(["a", "b", "c", "d", "e", "f", "g", "h", "i"]),
+            ),
             ("summaries", json!({"timeout": 5})),
             ("summaries", json!({"style": "long"})),
             ("summaries", json!({"prompts": {"poem": "x"}})),

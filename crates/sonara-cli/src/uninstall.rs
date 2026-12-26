@@ -85,6 +85,8 @@ const OWN: &[&str] = &[
     "engines.json",
     "earcons",
     "fake-keys.json",
+    "relay.cmd",
+    "relay.sh",
 ];
 
 /// Whether `name` is one of `OWN`, or a file Sonara writes next to one: a

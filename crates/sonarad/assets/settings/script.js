@@ -136,7 +136,8 @@ async function change(key, value, label, done) {
 
 const KEYS = ["volume", "rate", "voice", "engine", "audio_mode", "duck_level", "hotkeys", "runtime",
               "mute_level", "verbosity", "read_mode", "read_mode_before_final", "flush_scope", "minqueue", "background_policy", "summaries", "channel_announce", "announce_voice",
-              "channel_prefs", "earcons", "debug_log", "code_speed", "code_pause", "code_step", "question_step", "paths", "pronunciations"];
+              "channel_prefs", "earcons", "debug_log", "code_speed", "code_pause", "code_step", "question_step", "paths", "pronunciations",
+              "remote_hosts", "remote_status"];
 let voices = [];
 let engineData = null;   // the engine_list reply, when this runtime allows external engines
 const profileVoices = {}; // added engine id -> its voices as last fetched (null: the fetch failed)
@@ -400,6 +401,7 @@ function render() {
   if (s.debug_log !== undefined) setSwitch("debuglog-switch", s.debug_log === true);
   setSegments("paths-seg", s.paths);
   if (s.pronunciations !== undefined) renderPronunciations(s.pronunciations);
+  if (s.remote_hosts !== undefined) renderRemotes(s.remote_hosts, s.remote_status || []);
   if (s.hello) {
     setText("rt-version", s.hello.version);
     setText("rt-protocol", s.hello.protocol.major + "." + s.hello.protocol.minor);
@@ -904,6 +906,51 @@ async function addPronunciation() {
     $("pron-word").value = "";
     $("pron-say").value = "";
     $("pron-word").focus();
+  }
+}
+
+// Other computers whose sessions are read here (protocol 1.19), each with
+// how its link does and a remove button.
+const LINK_TEXT = {connecting: "Connecting", connected: "Connected", waiting: "Connected", failed: "Not connected"};
+let remoteSig = null;
+function renderRemotes(hosts, links) {
+  const rows = hosts.map(host => {
+    const l = links.find(x => x.host === host) || {status: "connecting"};
+    return [host, (LINK_TEXT[l.status] || l.status) + (l.message ? ": " + l.message : "")];
+  });
+  const sig = JSON.stringify(rows);
+  if (sig === remoteSig) return;
+  remoteSig = sig;
+  const ul = $("remote-list");
+  // Keep the keyboard where it was: on the next Remove, else the name field.
+  const ae = document.activeElement;
+  const was = ae && ul.contains(ae) ? [...ul.querySelectorAll("button")].indexOf(ae) : -1;
+  ul.replaceChildren();
+  if (!rows.length) {
+    ul.append(el("li", "empty", "None yet. Add the SSH name of a computer whose sessions you use from here."));
+  }
+  rows.forEach(([host, text]) => {
+    const li = el("li");
+    li.append(el("span", "w", host), el("span", "s", text),
+      actionButton("ghost", "Remove", "Remove " + host, () =>
+        change("remote_hosts", hosts.filter(h => h !== host), "Other computers")));
+    ul.append(li);
+  });
+  if (was >= 0) {
+    const buttons = ul.querySelectorAll("button");
+    (buttons[Math.min(was, buttons.length - 1)] || $("remote-host")).focus();
+  }
+}
+async function addRemote() {
+  const host = $("remote-host").value.trim();
+  if (!host) {
+    showState("Type the SSH name of the computer", true);
+    return;
+  }
+  const list = (state.remote_hosts || []).filter(h => h !== host).concat([host]);
+  if (await change("remote_hosts", list, "Other computers") !== undefined) {
+    $("remote-host").value = "";
+    $("remote-host").focus();
   }
 }
 
@@ -2091,6 +2138,8 @@ $("mq-plus").addEventListener("click", () => { if (state.minqueue !== undefined)
 setText("minqueue-out", String(SCHEMA.minqueue.default));
 $("announce-switch").addEventListener("click", () => change("channel_announce", state.channel_announce === "on" ? "off" : "on", "Announcements"));
 $("debuglog-switch").addEventListener("click", () => change("debug_log", state.debug_log !== true, "Troubleshooting log"));
+$("remote-add").addEventListener("click", addRemote);
+$("remote-host").addEventListener("keydown", e => { if (e.key === "Enter") addRemote(); });
 $("pron-add").addEventListener("click", addPronunciation);
 $("pron-say").addEventListener("keydown", e => { if (e.key === "Enter") addPronunciation(); });
 

@@ -199,6 +199,9 @@ async fn connection(
                             break Err(e);
                         }
                     }
+                    // A viewer that did not read in time is gone: closing
+                    // tells it to attach again.
+                    None if session.relay.is_some() => break Ok(()),
                     None => events = None,
                 }
             }
@@ -208,6 +211,11 @@ async fn connection(
         reader_task.abort();
     }
     let _ = wr.shutdown().await;
+    if let Some(id) = session.relay {
+        // The sessions it read are read here again.
+        let srv = server.clone();
+        let _ = tokio::task::spawn_blocking(move || srv.relay_end(id)).await;
+    }
     if let Some(hold) = system_hold {
         // The last client that needed `system` left: other apps are
         // restored and the hotkeys released (joins their threads).

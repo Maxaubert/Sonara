@@ -1,6 +1,6 @@
 # Sonara privacy policy
 
-_Last updated: 2026-12-25 (0.40.0: the Codex CLI plugin; the troubleshooting log keeps no tool's command, except the one in an approval Codex asks for; what the hooks read from the session's transcript, at every reply and question, and the Antigravity CLI plugin, since 0.38.5; 0.22.0: the hook reads the end of the session's transcript when Claude asks a question; 0.19.0: Gemini as an external speech engine, model lists fetched from the provider; 0.18.0: the Engines section of the settings page; 0.17.0: Cartesia, Deepgram and a program of your own as external
+_Last updated: 2026-12-26 (0.41.0: sessions on other computers, over your own ssh; 0.40.0: the Codex CLI plugin; the troubleshooting log keeps no tool's command, except the one in an approval Codex asks for; what the hooks read from the session's transcript, at every reply and question, and the Antigravity CLI plugin, since 0.38.5; 0.22.0: the hook reads the end of the session's transcript when Claude asks a question; 0.19.0: Gemini as an external speech engine, model lists fetched from the provider; 0.18.0: the Engines section of the settings page; 0.17.0: Cartesia, Deepgram and a program of your own as external
 speech engines; 0.16.0: ElevenLabs, Azure and Google as external speech engines;
 0.15.0: external speech engines you add, their keys in Windows Credential Manager)_
 
@@ -31,6 +31,8 @@ your computer and what, if anything, leaves it.
   ElevenLabs, Azure AI Speech, Google Cloud Text-to-Speech, Gemini, Cartesia or Deepgram), or to a speech
   server or a speech program on your own PC, which keeps it local. Nothing is sent before
   you add an engine **and** select it. Its key stays in Windows Credential Manager.
+- With a computer you added under **Other computers** (none by default), what Sonara there gets
+  comes here over your own ssh connection (see Sessions on other computers).
 - It downloads software, never your data: its runtime from Sonara's GitHub releases and the
   Kokoro voice model, once each (see Downloads).
 
@@ -109,6 +111,14 @@ so its recap can be read before the question:
 
 The recap that comes back is spoken and kept in memory only. Sonara itself operates no service
 and receives nothing.
+
+## Sessions on other computers (opt-in)
+
+When you add a computer under *Other computers* on the settings page (`remote_hosts`, empty by
+default), Sonara keeps one ssh connection to it, with your own ssh keys and settings. What the hooks
+there tell Sonara (the same text as on this computer) then comes here over that connection and is
+read aloud here. It goes to no one else, no port is opened, and neither Sonara's token leaves its
+computer. The troubleshooting logs of both computers hold that text, as described above.
 
 ## External voices (opt-in)
 
@@ -228,6 +238,7 @@ below use `/` there instead of `\`, and the programs have no `.exe`.
 |---|---|
 | `runtime.json` | The running runtime's process id, local ports and access token, readable only by you (removed when it stops) |
 | `sonarad.lock` | macOS only: empty, readable only by you; the runtime locks it so only one runs per home |
+| `relay.cmd` (`relay.sh` on macOS) | One line that starts `sonara relay`, for the Sonara of another computer you use this one from (see Sessions on other computers) |
 | `stopped` | Present while Sonara is stopped (`sonara stop`, `/sonara:uninstall`): the hooks then do not start or install it |
 | `state\duck_state.json` | Which apps Sonara lowered and their original volume, so they are restored after a crash |
 | `state\pause_state.json` | Which media apps Sonara paused, so they are resumed after a crash |

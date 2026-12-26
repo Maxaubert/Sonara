@@ -27,18 +27,20 @@ use tokio::sync::mpsc;
 mod extensions;
 mod messages;
 mod profiles;
+mod relay;
 #[cfg(test)]
 mod tests;
 
 pub const PROTOCOL_MAJOR: u64 = 1;
-pub const PROTOCOL_MINOR: u64 = 18;
+pub const PROTOCOL_MINOR: u64 = 19;
 
 /// What this host offers (`hello.capabilities`, `runtime.json`): `core` plus
 /// each core message type and event stream, so a later minor can add one
 /// and a client can `require` it. 1.1 added `engine_status` (readiness and
 /// model download progress in `state.engine_status`). 1.2 added `engines`
 /// (external engine profiles, `ENGINES_CAPABILITY`), offered only by a host
-/// that allows external engines (`Server::capabilities`).
+/// that allows external engines (`Server::capabilities`). 1.19 added
+/// `relay` (remote sessions, `crate::relay`).
 pub const CAPABILITIES: &[&str] = &[
     "core",
     "speak",
@@ -51,6 +53,7 @@ pub const CAPABILITIES: &[&str] = &[
     "events.items",
     "events.log",
     "engine_status",
+    crate::relay::CAPABILITY,
 ];
 
 /// The capability of the `engine_*` messages (protocol 1.2).
@@ -123,6 +126,11 @@ pub struct Session {
     /// A `hello` on this connection asked for the `system` extension: the
     /// TCP transport holds it armed while the connection lives.
     pub system: bool,
+    /// This connection is the relay's viewer (`relay`).
+    pub relay: Option<u64>,
+    /// The messages come from another computer (`crate::remote`): they are
+    /// carried out here and never relayed on.
+    pub remote: bool,
 }
 
 impl Session {
@@ -131,6 +139,17 @@ impl Session {
             transport: Transport::Tcp,
             authed: false,
             system: false,
+            relay: None,
+            remote: false,
+        }
+    }
+
+    /// The session of a remote computer's messages.
+    pub fn remote() -> Self {
+        Session {
+            authed: true,
+            remote: true,
+            ..Session::tcp()
         }
     }
 
@@ -139,6 +158,8 @@ impl Session {
             transport: Transport::Http,
             authed: true,
             system: false,
+            relay: None,
+            remote: false,
         }
     }
 }
@@ -198,6 +219,12 @@ pub struct Server {
     quiet: Quiet,
     /// Told the current engine at every `turn_start` (`with_turn_start`).
     on_turn_start: Option<TurnStartFn>,
+    /// The session messages a viewer reads instead of this runtime.
+    relay: Mutex<crate::relay::Relay>,
+    /// This process, for a viewer: `seq` starts again with it.
+    run: String,
+    /// The links to other computers (`remote_hosts`), once started.
+    remotes: OnceLock<crate::remote::Remotes>,
 }
 
 /// Called with the current engine's id when a turn starts; must not block.
@@ -207,6 +234,14 @@ pub(crate) type Handled = Result<(Map<String, Value>, After), Failure>;
 
 pub(crate) fn bad(message: impl Into<String>) -> Failure {
     Failure::new(Code::BadRequest, message)
+}
+
+/// A message of an extension that is not enabled.
+fn off(kind: &str) -> Failure {
+    Failure::new(
+        Code::Unsupported,
+        format!("'{kind}' belongs to an extension this host does not offer"),
+    )
 }
 
 pub(crate) fn reader_failure(e: sonara_reader::Error) -> Failure {
@@ -296,6 +331,15 @@ fn parse_control(action: &str) -> Option<Control> {
     })
 }
 
+/// A name for this run of the process.
+fn run_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{now}", std::process::id())
+}
+
 impl Server {
     pub fn new(reader: ReaderHandle, token: String, lifetime: Arc<Lifetime>) -> Self {
         let engine = match reader.get(Key::Engine) {
@@ -321,6 +365,9 @@ impl Server {
             engines: None,
             quiet,
             on_turn_start: None,
+            relay: Mutex::default(),
+            run: run_id(),
+            remotes: OnceLock::new(),
         }
     }
 
@@ -611,45 +658,16 @@ impl Server {
             "voices" => self.voices(m),
             "subscribe" => self.subscribe(session, m),
             k if ENGINE_TYPES.contains(&k) => self.engine_message(k, m),
-            k if channels_ext::TYPES.contains(&k) && self.channels.get().is_some() => {
-                let ch = self.channels.get().expect("checked");
+            k if crate::relay::TYPES.contains(&k) => self.relay_message(session, k, m),
+            k if relay::is_session(k) && self.session_layer(k) => {
                 let _admitted = self.admit()?;
-                match (kind, self.agent.get()) {
-                    ("channel_open", _) => channels_ext::open(ch, &self.store, m),
-                    ("channel_close", Some(a)) => agent_ext::close(a, m),
-                    ("channel_close", None) => channels_ext::close(ch, m),
-                    _ => channels_ext::focus(ch, m),
-                }
-            }
-            k if agent_ext::TYPES.contains(&k) && self.agent.get().is_some() => {
-                let a = self.agent.get().expect("checked");
-                let _admitted = self.admit()?;
-                // `label` names the message's channel; `earcon` has none.
-                if let Some(id) = m.get("channel").and_then(Value::as_str) {
-                    let label = opt_str(m, "label")?;
-                    channels_ext::apply_label(a.channels(), &self.store, id, label);
-                }
-                match k {
-                    "stream" => agent_ext::stream(a, m),
-                    "turn_start" => {
-                        if let Some(f) = &self.on_turn_start {
-                            f(&self.current_engine());
-                        }
-                        agent_ext::turn_start(a, m)
+                // The agent layer's messages go to a viewer, if one reads.
+                if !session.remote && self.agent.get().is_some() {
+                    if let Some(done) = self.relayed(k, m) {
+                        return done;
                     }
-                    "turn_end" => agent_ext::turn_end(a, m),
-                    "ask" => {
-                        let r = agent_ext::ask(a, m);
-                        if r.is_ok() {
-                            self.note(&agent_ext::ask_line(a, m));
-                        }
-                        r
-                    }
-                    "earcon" => agent_ext::earcon(a, m),
-                    "tool" => agent_ext::tool(a, m),
-                    "question_shown" => agent_ext::question_shown(a, m),
-                    _ => agent_ext::answered(a, m),
                 }
+                self.session_message(k, m)
             }
             k if system_ext::TYPES.contains(&k)
                 && self.system.as_ref().is_some_and(|s| s.is_enabled()) =>
@@ -660,14 +678,60 @@ impl Server {
                     _ => s.preview(&self.reader, m),
                 }
             }
-            k if EXTENSION_TYPES.iter().any(|t| t.contains(&k)) => Err(Failure::new(
-                Code::Unsupported,
-                format!("'{k}' belongs to an extension this host does not offer"),
-            )),
+            k if EXTENSION_TYPES.iter().any(|t| t.contains(&k)) => Err(off(k)),
             k => Err(Failure::new(
                 Code::UnknownType,
                 format!("unknown message type '{k}'"),
             )),
+        }
+    }
+
+    /// Whether the layer that carries out session message `kind` is on.
+    fn session_layer(&self, kind: &str) -> bool {
+        if channels_ext::TYPES.contains(&kind) {
+            self.channels.get().is_some()
+        } else {
+            self.agent.get().is_some()
+        }
+    }
+
+    /// Carry out a session message; the caller holds the admission lock.
+    fn session_message(&self, kind: &str, m: &Map<String, Value>) -> Handled {
+        if channels_ext::TYPES.contains(&kind) {
+            let ch = self.channels.get().ok_or_else(|| off(kind))?;
+            return match (kind, self.agent.get()) {
+                ("channel_open", _) => channels_ext::open(ch, &self.store, m),
+                ("channel_close", Some(a)) => agent_ext::close(a, m),
+                ("channel_close", None) => channels_ext::close(ch, m),
+                _ => channels_ext::focus(ch, m),
+            };
+        }
+        let a = self.agent.get().ok_or_else(|| off(kind))?;
+        // `label` names the message's channel; `earcon` has none.
+        if let Some(id) = m.get("channel").and_then(Value::as_str) {
+            let label = opt_str(m, "label")?;
+            channels_ext::apply_label(a.channels(), &self.store, id, label);
+        }
+        match kind {
+            "stream" => agent_ext::stream(a, m),
+            "turn_start" => {
+                if let Some(f) = &self.on_turn_start {
+                    f(&self.current_engine());
+                }
+                agent_ext::turn_start(a, m)
+            }
+            "turn_end" => agent_ext::turn_end(a, m),
+            "ask" => {
+                let r = agent_ext::ask(a, m);
+                if r.is_ok() {
+                    self.note(&agent_ext::ask_line(a, m));
+                }
+                r
+            }
+            "earcon" => agent_ext::earcon(a, m),
+            "tool" => agent_ext::tool(a, m),
+            "question_shown" => agent_ext::question_shown(a, m),
+            _ => agent_ext::answered(a, m),
         }
     }
 

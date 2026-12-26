@@ -100,6 +100,19 @@ pub fn engine_row(status: &Value) -> Row {
     }
 }
 
+/// The row of one computer in `remote_hosts`, from `get remote_status`.
+pub fn remote_row(link: &Value) -> Row {
+    let host = link["host"].as_str().unwrap_or("?");
+    let label = format!("remote {host}");
+    let message = link["message"].as_str().unwrap_or("");
+    match link["status"].as_str().unwrap_or("") {
+        "connected" => Row::new(Status::Ok, &label, "connected; its sessions are read here"),
+        "failed" => Row::new(Status::Warn, &label, format!("not connected ({message})")),
+        "waiting" => Row::new(Status::Info, &label, format!("connected, but {message}")),
+        _ => Row::new(Status::Info, &label, "connecting"),
+    }
+}
+
 /// Said when only Kokoro lists voices: the system's own voices are missing.
 #[cfg(target_os = "macos")]
 const NO_OS_VOICE: &str = " (macOS lists no system voice for Sonara on this Mac; Kokoro only)";

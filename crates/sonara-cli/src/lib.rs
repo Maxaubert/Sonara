@@ -33,6 +33,7 @@ pub mod engines;
 pub mod engines_file;
 pub mod lifecycle;
 pub mod paths;
+pub mod relay;
 pub mod uninstall;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

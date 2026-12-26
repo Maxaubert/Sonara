@@ -101,8 +101,9 @@ class Client:
     def set(self, key: str, value: Any) -> Any:
         """Change ``volume``, ``rate``, ``voice``, ``engine``, ``debug_log``
         (``True`` or ``False``: the troubleshooting log records text), ``paths``
-        (protocol 1.9: ``"short"``, ``"last_two"``, ``"last_three"`` or ``"full"``) or
-        ``pronunciations`` (protocol 1.8: a list of ``{"word", "say"}``); the value now in force."""
+        (protocol 1.9: ``"short"``, ``"last_two"``, ``"last_three"`` or ``"full"``),
+        ``pronunciations`` (protocol 1.8: a list of ``{"word", "say"}``) or ``remote_hosts``
+        (protocol 1.19: a list of ssh names); the value now in force."""
         return self.request("set", {"key": key, "value": value})["value"]
 
     def get(self, key: str) -> Any:

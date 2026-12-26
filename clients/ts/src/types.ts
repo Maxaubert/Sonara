@@ -17,8 +17,20 @@ export type ControlAction =
   | "next_line"
   | "previous_line";
 
-/** Core setting keys (protocol v1, `set` / `get`). */
-export type SettingKey = "volume" | "rate" | "voice" | "engine" | "debug_log" | "paths" | "pronunciations";
+/**
+ * Core setting keys (protocol v1, `set` / `get`). `remote_hosts` (protocol
+ * 1.19) is a list of ssh names; `remote_status` is read-only.
+ */
+export type SettingKey =
+  | "volume"
+  | "rate"
+  | "voice"
+  | "engine"
+  | "debug_log"
+  | "paths"
+  | "pronunciations"
+  | "remote_hosts"
+  | "remote_status";
 
 export interface SpeakOptions {
   /** `append` (default) or `replace` (drop unread items, never the current one). */

@@ -26,6 +26,8 @@ const USAGE: &str = "usage: sonara <command>
                      none (default: settings; settings include the engines
                      you added and their keys)
   engines ...        the speech engines you added (sonara engines help)
+  relay              print this computer's sessions for the Sonara of
+                     another one, which runs it over ssh
   version            print the version
 
 Environment: SONARA_HOME (the home, default %LOCALAPPDATA%\\Sonara, on macOS
@@ -77,6 +79,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        "relay" => sonara_cli::relay::run(&paths.home),
         "version" | "--version" | "-V" => {
             println!("sonara {VERSION}");
             Ok(())
@@ -535,6 +538,9 @@ fn doctor(paths: &Paths) -> ExitCode {
                     "off: replies are read as they are".to_string()
                 },
             ));
+        }
+        if let Some(Value::Array(links)) = c.get("remote_status") {
+            rows.extend(links.iter().map(doctor::remote_row));
         }
         if let Some(Value::Number(n)) = c.get("mute_level") {
             rows.push(Row::new(Status::Info, "mute level", n.to_string()));

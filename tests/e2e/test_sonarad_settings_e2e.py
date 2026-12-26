@@ -40,13 +40,13 @@ class Live:
     """One runtime plus a TCP client that enabled the extensions (as the
     Claude plugin would), and its settings_url."""
 
-    def __init__(self, home: Path, extensions=("agent", "system"), world=None):
+    def __init__(self, home: Path, extensions=("agent", "system"), world=None, env=None):
         self.home = home
         if world is not None:
             # The fake platform reads its world (no_duck) when it starts.
             home.mkdir(parents=True, exist_ok=True)
             (home / "fake-system.json").write_text(json.dumps(world), encoding="utf-8")
-        self.rt = harness.Runtime(EXE, home)
+        self.rt = harness.Runtime(EXE, home, env=env)
         self.client = self.rt.tcp(extensions=list(extensions))
         r = self.client.request({"type": "get", "key": "settings_url"})
         assert r["ok"], r
@@ -204,6 +204,27 @@ def test_pronunciations_are_added_saved_and_removed(live, browser):
     assert eventually(lambda: lv.saved().get("pronunciations") == [])
     pw.expect(page.locator("#pron-list")).to_contain_text("None yet")
     pw.expect(page.locator("#pron-word")).to_be_focused()
+    page.close()
+
+
+def test_other_computers_are_added_with_their_state_and_removed(live, browser):
+    # Protocol 1.19. No ssh program is there, so the link says why.
+    lv = live(env={"SONARA_SSH": "no-such-ssh-program"})
+    page = open_page(browser, lv.url)
+    page.click("nav [data-page=sessions]")
+    pw.expect(page.locator("#remote-list")).to_contain_text("None yet")
+    page.locator("#remote-host").fill("-oBad=x")
+    page.click("#remote-add")
+    pw.expect(page.locator("#toast-text")).to_contain_text("ssh names")
+    page.locator("#remote-host").fill("study-pc")
+    page.keyboard.press("Enter")
+    assert eventually(lambda: lv.saved().get("remote_hosts") == ["study-pc"])
+    pw.expect(page.locator("#remote-host")).to_have_value("")
+    pw.expect(page.locator("#remote-list li")).to_contain_text("study-pc")
+    pw.expect(page.locator("#remote-list li")).to_contain_text("Not connected: cannot start ssh")
+    page.click("#remote-list button")
+    assert eventually(lambda: lv.saved().get("remote_hosts") == [])
+    pw.expect(page.locator("#remote-list")).to_contain_text("None yet")
     page.close()
 
 
