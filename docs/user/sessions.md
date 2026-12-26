@@ -74,6 +74,23 @@ Rebind the key on the Hotkeys page: [Hotkeys](hotkeys.md).
 
 A session still writing its reply keeps it either way. To silence everything, mute.
 
+## Sessions on another computer
+
+Some terminals (Flare, for example) open tabs that run on another computer. Claude Code and Sonara then run there, so you hear nothing here. Let this computer read them:
+
+1. Install Sonara 0.41.0 or newer on both computers.
+2. Check that `ssh <name>` logs in from this computer without a question. Sonara uses your own ssh keys and `~/.ssh/config`.
+3. On this computer, open the **Sessions** page of the settings page, type that name under **Other computers** and press **Add**.
+
+The row says **Connected**. Those sessions now use this computer's voice, chimes, settings and hotkeys.
+
+- **It works per computer, not per tab.** While this computer is connected, every session on the other one is read here, also those you use at the other computer itself.
+- When this computer sleeps or the connection ends, the other computer reads its sessions itself again. A reply that was not finished is read there.
+- Sonara must run here. It starts with the first Claude Code session on this computer.
+- One computer at a time can read another one's sessions.
+
+The row says **Not connected** with the reason when it does not work. `/sonara:doctor` shows the same.
+
 ## See also
 
 - [Hotkeys](hotkeys.md)

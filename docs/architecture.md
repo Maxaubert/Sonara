@@ -39,7 +39,7 @@ crates each crate may depend on, read against `cargo metadata`, so a new depende
 | `sonara-system` | L4 | Windows and macOS extras: duck or pause other apps while speech plays (with crash restore; no duck on macOS), global hotkeys, the keymap and AltGr check, activity log lines; all OS access behind `platform::Platform` | `sonara-reader` | `audio.rs`, `ducking.rs`, `pausing.rs`, `hotkeys.rs`, `keymap.rs`, `state_file.rs` (small JSON files in the home), `platform.rs`, `win.rs`, `mac.rs` (Carbon hotkeys on the main-thread event pump, AppleScript pause, SIGTERM session end), `fake.rs`, `log.rs` | `tests/audio.rs`, `ducking.rs`, `pausing.rs`, `hotkeys.rs`, `keymap.rs`, `activity_log.rs`, `mac_seams.rs`; opt-in live: `win_live`, `mac_live` |
 | `sonara-client` | L5 support (leaf) | The protocol v1 client of a local `sonarad` (#255): the home (`SONARA_HOME`, else `%LOCALAPPDATA%\Sonara`), `runtime.json` and the stop sentinel, connect, `hello`, a fire-and-forget batch that starts the runtime when none answers (`deliver`), request and reply with events (`Conn`, `attach`), the runtime started detached (`start_runtime`). Only `serde_json` | none | `home.rs`, `runtime.rs`, `hello.rs`, `batch.rs`, `conn.rs` | unit tests; the hook's `tests/binary.rs` and conformance end to end |
 | `sonara-hook` | L5 | `sonara-hook.exe`: maps a hook event of Claude Code, the Antigravity CLI (`agy.rs`) or the Codex CLI (`codex.rs`, chosen by `--host`) to protocol v1 `channels` and `agent` messages (only the mapping, its `hello` and its log; `sonara-client` delivers them as one batch and starts `sonarad` when none answers); never fails the session | `sonara-client`, `sonara-log` (no runtime crate) | `lib.rs` (`map_event`, `HELLO`, `log_line`), `project.rs` (session names), `transcript.rs` (the lead-in of a question whose message has no text), `main.rs` | `tests/golden.rs` (cases in `tests/golden/`), `binary.rs` |
-| `sonara-cli` | L5 | `sonara.exe`: `start`, `stop`, `settings`, `doctor`, `uninstall`, `engines`, `version`; a protocol v1 client through `sonara-client` | `sonara-client` | `main.rs`, `client.rs` (its `hello`), `lifecycle.rs`, `doctor.rs`, `uninstall.rs`, `engines.rs`, `engines_file.rs`, `paths.rs` | unit tests; conformance `conformance/plugin/` |
+| `sonara-cli` | L5 | `sonara.exe`: `start`, `stop`, `settings`, `doctor`, `uninstall`, `engines`, `relay`, `version`; a protocol v1 client through `sonara-client` | `sonara-client` | `main.rs`, `client.rs` (its `hello`), `lifecycle.rs`, `doctor.rs`, `uninstall.rs`, `engines.rs`, `engines_file.rs`, `paths.rs` | unit tests; conformance `conformance/plugin/` |
 | `sonarad` | host | The runtime process: one reader, protocol v1 over TCP and HTTP, the extensions, persisted settings, external engine profiles, the settings page, the logs | `sonara-core`, `sonara-reader`, `sonara-engine`, `sonara-audio`, `sonara-channels`, `sonara-agent`, `sonara-system`, `sonara-log`, `sonara-client` (the home and the `runtime.json` name, shared with the clients) | see [Inside sonarad](#inside-sonarad) | `tests/*.rs`, unit tests, and the black-box `conformance/` suite |
 
 Pure rules and drivers: L1 (`sonara_core::reader`), L2 (`router.rs`) and L3 (`rules.rs`) keep their
@@ -91,6 +91,8 @@ plugin once, `migrate.rs`), builds the engines and the `ReaderHandle`, writes `r
 | `events.rs` | Relays reader, earcon and cue events to one client through a bounded queue |
 | `cues.rs` | Spoken control cues ("Paused.", "Rate 250.") on one worker, mixed over speech as clips |
 | `quiet.rs` | Muted means no request reaches an external engine (#227) |
+| `relay.rs`, `protocol/relay.rs` | The host of remote sessions: session messages go to a viewer (another computer's Sonara) instead of being read here, and come back when it goes (`relay`, protocol 1.19) |
+| `remote.rs` | The viewer: one ssh per name in `remote_hosts`, running `sonara relay` there (through `relay.cmd` or `relay.sh`, written at the start); its messages are handled like a local hook's |
 | `config.rs` | `SCHEMA` of persisted settings, `Store` (`config.json`, `session_prefs.json`), `apply_reader` |
 | `home.rs` | The home folder: `--home`, else `SONARA_HOME`, else `%LOCALAPPDATA%\Sonara` |
 | `lifetime.rs` | Clients, activity and the idle exit |
@@ -121,6 +123,7 @@ plugin once, `migrate.rs`), builds the engines and the `ReaderHandle`, writes `r
 | `sonara-hotkey-actions` | system | Hands each press to the host, so a busy host never stalls hotkey capture |
 | `sonarad-events`, `sonarad-earcons`, `sonarad-cues-relay` | `sonarad` | One set per subscription: drains reader, earcon and cue events into the client's queue |
 | `sonarad-cues` | `sonarad` | The cue worker |
+| `sonarad-remote` | `sonarad` | One per computer in `remote_hosts`: runs ssh and reads its output; helper threads write the acknowledgements and read ssh's errors |
 | `sonarad-support-log`, `sonarad-cue-log`, `sonarad-read-log` | `sonarad` | Write engine readiness, cue and read-text lines to the log |
 | `sonara-kokoro-prepare` | engine | Kokoro model download and load |
 | `sonara-external-request`, `sonara-external-stream` | engine | One HTTP request (a wait that `cancel` ends), and a streamed answer's server-sent events |
@@ -181,6 +184,7 @@ Host locks in `sonarad` are taken at the start of handling a request, before any
 - `retiring` (the admission lock, `Server::admit`): held while `speak`, `control` and the
   extension messages reach the reader, so the idle exit or a takeover cannot drop an accepted
   request (#194).
+- `relay`: taken under `retiring`, for the bookkeeping only; let go before a message is carried out.
 - `setting`: one `set` at a time, the change and its record in `config.json` together. Under it,
   `Quiet::change` serializes mute changes.
 - `enabling`: one extension enabled at a time.

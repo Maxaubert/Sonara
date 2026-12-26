@@ -394,6 +394,9 @@ impl Server {
         if let Some(done) = self.words_setting(m, true) {
             return done;
         }
+        if let Some(done) = self.remote_setting(m, true) {
+            return done;
+        }
         if let Some(done) = self.extension_setting(m, true) {
             return done;
         }
@@ -418,6 +421,9 @@ impl Server {
             return done;
         }
         if let Some(done) = self.words_setting(m, false) {
+            return done;
+        }
+        if let Some(done) = self.remote_setting(m, false) {
             return done;
         }
         if let Some(done) = self.extension_setting(m, false) {

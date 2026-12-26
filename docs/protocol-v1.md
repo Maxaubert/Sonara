@@ -27,6 +27,7 @@ protocol was removed with its package (#248); it stays in the git history before
   - [`set` / `get`](#set--get)
   - [`voices`](#voices)
   - [`subscribe` (TCP)](#subscribe-tcp)
+  - [Relay](#relay)
 - [Events](#events)
 - [Errors](#errors)
 - [Lifetime](#lifetime)
@@ -221,6 +222,8 @@ reply `{ok: true, key, value}` with the value now in force.
 | `debug_log` | `true` or `false` (default `true`, runtime 0.13.2, #219): the troubleshooting log records text (what was read, the messages received, the hooks' raw input); `false` keeps every text out of `logs\` (see [Saved settings](#saved-settings)). A host key: it needs no extension |
 | `paths` | protocol 1.9 (runtime 0.27.0): how much of a file path is read: `"short"` (default: without the leading common folders, the drive, `Users\<name>`, `home/<name>`, `AppData`, `Local`, `Roaming`, `ProgramData`, then at most the last three parts), `"last_two"`, `"last_three"` or `"full"` (every folder). See How text is read |
 | `pronunciations` | protocol 1.8 (runtime 0.26.0, #294): the user's own words, a list of at most 200 `{word, say}` (a word up to 60 characters, what to say up to 200, both non-blank; a word given twice keeps its last `say`). Each `word` (exact case, a whole word, not inside a path, URL or address) is read as its `say`, as written: before every other text rule, which never change the `say`. Default `[]`. See How text is read |
+| `remote_hosts` | protocol 1.19 (runtime 0.41.0): the ssh names of at most 8 other computers whose sessions are read here (see [Relay](#relay)). A name is letters, digits, `.`, `_`, `-` and `@`, and starts with a letter, a digit or `_`. Default `[]` |
+| `remote_status` | protocol 1.19, read-only: `[{host, status, message}]`, one per entry of `remote_hosts`; `status` is `connecting`, `connected`, `waiting` (Sonara does not run there) or `failed`; `message` says why, or is null |
 
 A rate, voice or engine change applies to chunks synthesized from then on. Out-of-range or wrongly
 typed values are `E_BAD_REQUEST`; an unknown voice or engine is `E_NOT_FOUND`; an unknown key is
@@ -292,6 +295,34 @@ state.
 A client that does not read its events never slows the reader: past 256 unread events, events are
 dropped for that client. Each `state` event is a full snapshot, so the next one brings a player up
 to date.
+
+### Relay
+
+Protocol 1.19 (runtime 0.41.0), capability `relay`, TCP only. One client, the **viewer**, reads the
+sessions of this runtime instead of it: the Sonara of the computer the user sits at, for agents that
+run here and are used from there (remote tabs of a terminal). Sonara itself is that client: with a
+name in `remote_hosts` it runs `sonara relay` on that computer over ssh, which attaches there. No
+port is opened and no token leaves its computer.
+
+- `{"type": "relay"}` replies `{ok: true, run, open}` and starts the events. It enables the `agent`
+  extension. `run` names this process (`seq` starts again with another one); `open` lists the
+  channels with a turn that has not ended. `E_BUSY` while another viewer is attached;
+  `E_BAD_REQUEST` over HTTP. It replaces the connection's `subscribe` stream.
+- `{"event": "relay", "seq": 12, "message": {...}}` is one session message, as this runtime got it:
+  `channel_open`, `channel_close`, `focus` and the `agent` messages, never a setting or a `control`.
+  The running turns come first, from their `turn_start` (their `channel_open` again with `seq` 0).
+  Skip a `seq` handled before (the same `run`, after a new connection).
+- `{"type": "relay_ack", "seq": 12}`: everything up to `seq` was handled.
+
+While a viewer is attached such a message is not carried out here, and its reply has
+`relayed: true` (a `question_shown` then has `moved: false`). When the viewer's connection ends, or
+it does not read (4096 events wait), this runtime carries out what was not acknowledged and every
+turn that has not ended, from its start: a reply is read on one computer, and is not lost with the
+link.
+
+A name in `remote_hosts` is trusted like a local hook: its session messages, and only those, are
+carried out as they are. A channel keeps its id, so a session that moves from one computer to the
+other goes on as the same channel. Nothing but acknowledgements goes back.
 
 ## Events
 
@@ -383,7 +414,7 @@ When a client finds an instance it cannot use (another protocol major, a missing
 Semantic versioning on `protocol: {major, minor}`. A minor only adds optional fields, message types,
 capabilities and events; it never changes the meaning of what exists. Clients ignore unknown fields
 and event types. A new major is a new protocol: a client that needs it takes over an idle older
-runtime. The runtime speaks 1.18 (`PROTOCOL_MINOR` in `crates/sonarad/src/protocol/mod.rs`).
+runtime. The runtime speaks 1.19 (`PROTOCOL_MINOR` in `crates/sonarad/src/protocol/mod.rs`).
 
 | Minor | Runtime | Issue | What it added |
 |---|---|---|---|
@@ -406,6 +437,7 @@ runtime. The runtime speaks 1.18 (`PROTOCOL_MINOR` in `crates/sonarad/src/protoc
 | 1.16 | 0.37.0 | #360 | `ask` `lead_in_pending?`, `lead_in_id?` and `stream` `lead_in_id?`: the question waits up to 2 s for a `stream` `lead_in` with its id that comes after it; an empty one says there is none |
 | 1.17 | 0.40.0 | | `ask` kind `message` (words to the user while the agent works on) and `standalone?` on a `permission`; `question_shown` with a `host_tab` also finds the one session without a `host_tab` that asks the text, and its fields `set_index?` and `set_size?` find the question by its number |
 | 1.18 | 0.40.1 | #343 | `turn_start` `woken?`: a turn the user did not start (a background task ended) drops nothing and is read after the last reply |
+| 1.19 | 0.41.0 | | [Relay](#relay): the capability `relay`, the messages `relay` and `relay_ack`, the event `relay`, the reply field `relayed`, and the core keys `remote_hosts` and `remote_status` |
 
 Changes with no minor bump: runtime 0.13.0 (#214) narrowed `verbosity` to `everything` and
 `skip_code` (old values are accepted as aliases) and added `engine_status` to `runtime`; no shipped

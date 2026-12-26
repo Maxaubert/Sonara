@@ -16,6 +16,7 @@ use sonarad::instance::{self, AcquireError};
 use sonarad::lifetime::{self, ExitReason, Lifetime};
 use sonarad::migrate;
 use sonarad::protocol::{self, Server};
+use sonarad::remote;
 use sonarad::runtime_file::{self, RuntimeInfo};
 use sonarad::system_ext::SystemHost;
 use sonarad::{
@@ -532,6 +533,19 @@ async fn run(
     if stopped() {
         life.request_exit(ExitReason::Stopped);
     }
+    // Sessions on other computers, both ways: how another computer starts
+    // the relay here, and the links from here. Off the start's way.
+    let (remote_server, remote_home) = (server.clone(), home.clone());
+    let standalone = args.standalone;
+    tokio::task::spawn_blocking(move || {
+        let exe = std::env::current_exe().ok();
+        if let (true, Some(dir)) = (standalone, exe.as_deref().and_then(|e| e.parent())) {
+            if let Err(e) = remote::write_relay_file(&remote_home.dir, dir) {
+                remote_home.log(&format!("cannot write {}: {e}", remote::RELAY_FILE));
+            }
+        }
+        remote_server.start_remotes();
+    });
     // The idle countdown starts once clients can find the runtime: a slow
     // start (the startup sweep, the migration) must not use up the idle
     // time before the first client could connect (#194).
@@ -568,6 +582,9 @@ async fn run(
     // `start` removes runtime.json once speech stopped and the instance
     // lock is released.
     eprintln!("sonarad: exiting ({why:?})");
+    if let Some(r) = server.remotes() {
+        r.stop();
+    }
     // Release the hotkeys and put other apps' audio back before exiting.
     if let Some(s) = server.system().cloned() {
         let _ = tokio::task::spawn_blocking(move || s.shutdown()).await;

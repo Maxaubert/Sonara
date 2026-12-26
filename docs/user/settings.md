@@ -106,6 +106,7 @@ Each finished AI summary costs one small call on your Claude or Codex login. See
 |---|---|---|---|---|
 | Announce switches | `channel_announce` | `on` | `on`, `off` | Say the folder name ("*folder*.") when the voice moves to another session. Off keeps the chime only |
 | Announce voice | `announce_voice` | Same as reading voice | any installed voice of any engine | The voice the folder name is said in. A voice that is no longer installed falls back to the reading voice |
+| Other computers | `remote_hosts` | none | up to 8 SSH names | Sessions that run on these computers are read here, not there. See [sessions.md](sessions.md#sessions-on-another-computer) |
 
 The session list (name and Audio switch per session) is stored in `session_prefs.json`, not in `config.json`. See [sessions.md](sessions.md).
 
@@ -152,6 +153,7 @@ The bindings themselves are in `keymap.json`. See [hotkeys.md](hotkeys.md).
 | `debug_log` | true or false | `true` | System |
 | `paths` | `short`, `last_two`, `last_three`, `full` | `short` | Speech |
 | `pronunciations` | list of word and say | empty | Speech |
+| `remote_hosts` | list of SSH names, up to 8 | empty | Sessions |
 
 Older names still load: the verbosity values `all` (now `everything`), and `medium` and `quiet` (now `skip_code`).
 

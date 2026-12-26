@@ -16,6 +16,8 @@ pub struct Conn {
     reader: BufReader<TcpStream>,
     next_id: u64,
     events: Vec<Value>,
+    /// The start of a line whose rest had not come when a wait ended.
+    partial: Vec<u8>,
 }
 
 impl Conn {
@@ -26,6 +28,7 @@ impl Conn {
             reader: BufReader::new(s),
             next_id: 1,
             events: Vec::new(),
+            partial: Vec::new(),
         })
     }
 
@@ -76,14 +79,15 @@ impl Conn {
                 return Err(Error::new(ErrorKind::TimedOut, "no reply from the runtime"));
             }
             self.reader.get_ref().set_read_timeout(Some(left))?;
-            let mut line = String::new();
-            if self.reader.read_line(&mut line)? == 0 {
+            // On a timeout what came of the line stays in `partial`.
+            if self.reader.read_until(b'\n', &mut self.partial)? == 0 {
                 return Err(Error::new(
                     ErrorKind::UnexpectedEof,
                     "the runtime closed the connection",
                 ));
             }
-            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+            let line = std::mem::take(&mut self.partial);
+            if let Ok(v) = serde_json::from_slice::<Value>(&line) {
                 return Ok(v);
             }
         }
@@ -104,4 +108,26 @@ pub fn attach(home: &Path, hello: &Hello) -> Option<(Runtime, Conn, Value)> {
     let mut c = Conn::open(&rt, PROBE).ok()?;
     let h = c.request(hello.message(&rt.token)).ok()?;
     (h["ok"] == true).then_some((rt, c, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_that_comes_in_two_parts_survives_a_timeout_between_them() {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut other, _) = l.accept().unwrap();
+        let mut c = Conn {
+            reader: BufReader::new(s),
+            next_id: 1,
+            events: Vec::new(),
+            partial: Vec::new(),
+        };
+        other.write_all(b"{\"event\": \"re").unwrap();
+        assert!(c.event(Duration::from_millis(100)).is_err());
+        other.write_all(b"lay\"}\n").unwrap();
+        assert_eq!(c.event(TIMEOUT).unwrap()["event"], "relay");
+    }
 }
