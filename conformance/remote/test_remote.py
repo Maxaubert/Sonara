@@ -4,7 +4,9 @@ and a script for ssh: it runs the relay file the other runtime wrote."""
 from __future__ import annotations
 
 import json
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -17,13 +19,13 @@ TEXT = "The answer is forty two."
 @pytest.fixture
 def fake_ssh(tmp_path):
     """``$SONARA_SSH``: an ssh that always reaches the home ``far``."""
-    home = tmp_path / "far"
+    script, home = Path(__file__).with_name("fake_ssh.py"), tmp_path / "far"
     if harness.WINDOWS:
         p = tmp_path / "ssh.cmd"
-        p.write_text(f'@set "SONARA_HOME={home}"\r\n@call "{home}\\relay.cmd"\r\n')
+        p.write_text(f'@"{sys.executable}" "{script}" "{home}"\r\n')
     else:
         p = tmp_path / "ssh.sh"
-        p.write_text(f'#!/bin/sh\nexport SONARA_HOME="{home}"\nexec /bin/sh "{home}/relay.sh"\n')
+        p.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "{home}"\n')
         p.chmod(0o755)
     return p
 
@@ -133,6 +135,53 @@ def test_a_reply_read_here_is_not_read_again_there(pair):
     assert wait_until(lambda: "viewer is gone; 0 message(s)" in log.read_text(encoding="utf-8")), \
         log.read_text(encoding="utf-8")
     silent(hook)
+
+
+def cut(far, here):
+    """Only the connection ends: both runtimes go on."""
+    (far.home.parent / "down").touch()
+    log = far.home / "logs" / "sonarad.log"
+    assert wait_until(lambda: "the viewer is gone" in log.read_text(encoding="utf-8"))
+    assert wait_until(lambda: ok(here, {"type": "get", "key": "remote_status"})["value"][0]["status"] != "connected")
+
+
+def test_a_turn_that_ends_after_a_reconnect_is_read_once_here(pair):
+    far, near = pair
+    hook, here = agent(far), agent(near())
+    connected(here)
+    begin(hook)
+    cut(far, here)
+    (far.home.parent / "down").unlink()
+    connected(here)
+    assert ok(hook, {"type": "turn_end", "channel": "s1"})["relayed"] is True
+    seen, end = [], time.monotonic() + 2.5
+    while (left := end - time.monotonic()) > 0:
+        try:
+            seen.append(here.next_event(timeout=left))
+        except AssertionError:
+            break
+    assert [e["kind"] for e in seen if e["event"] == "earcon"] == ["turn_done"]
+    items = {e["now_playing"]["item_id"]: e["now_playing"]["text"]
+             for e in seen if e["event"] == "state" and e["now_playing"]}
+    assert list(items.values()) == [TEXT], seen
+    silent(hook)
+
+
+def test_a_turn_that_ends_while_the_link_is_down_is_read_only_there(pair):
+    far, near = pair
+    hook, here = agent(far), agent(near())
+    connected(here)
+    begin(hook)
+    cut(far, here)
+    assert "relayed" not in ok(hook, {"type": "turn_end", "channel": "s1"})
+    read(hook)
+    (far.home.parent / "down").unlink()
+    connected(here)
+    silent(here, 2)
+    # The next turn is read here again.
+    begin(hook, text="A second answer.")
+    ok(hook, {"type": "turn_end", "channel": "s1"})
+    read(here, "A second answer.")
 
 
 def test_a_removed_computer_reads_its_sessions_itself(pair):
